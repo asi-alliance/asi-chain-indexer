@@ -1,15 +1,123 @@
-from decimal import Decimal, localcontext
+import asyncio
+from decimal import Decimal, Inexact, Rounded, localcontext
+import random
+import sys
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
-from src.amounts import MAX_AMOUNT, amount, integer_json, token_decimal
+from src.amounts import (
+    MAX_AMOUNT,
+    amount,
+    canonical_signed_decimal,
+    integer_json,
+    signed_integer_text,
+    signed_integer_text_off_loop,
+    token_decimal,
+)
 from src.block_indexer import BlockIndexer
-from src.grpc_node_client import GrpcNodeClient, _to_dict, common
+from src.grpc_node_client import PROFILE, GrpcNodeClient, _to_dict, common
 from src.models import Amount
 from src.monitoring import MonitoringServer
 import DeployServiceV1_pb2 as service
+
+
+@pytest.mark.parametrize("digits", [4300, 4301, 10000])
+@pytest.mark.parametrize("sign", [1, -1], ids=["positive", "negative"])
+def test_signed_persistence_conversions_ignore_context_precision_and_digit_limit(
+    digits, sign
+):
+    raw = sign * (10 ** (digits - 1) + 7)
+    text = ("-" if sign < 0 else "") + "1" + "0" * (digits - 2) + "7"
+    digit_limit = sys.get_int_max_str_digits()
+    with localcontext() as context:
+        context.prec = 2
+        context.traps[Inexact] = True
+        context.traps[Rounded] = True
+        assert signed_integer_text(raw) == text
+        assert canonical_signed_decimal(text) == text
+    assert sys.get_int_max_str_digits() == digit_limit
+
+
+def unlimited_str(value):
+    limit = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(0)
+    try:
+        return str(value)
+    finally:
+        sys.set_int_max_str_digits(limit)
+
+
+def unlimited_int(text):
+    limit = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(0)
+    try:
+        return int(text)
+    finally:
+        sys.set_int_max_str_digits(limit)
+
+
+@pytest.mark.parametrize(
+    "bits", [1, 2, 4095, 4096, 4097, 8191, 8192, 8193, 65536, 65537, 200003]
+)
+@pytest.mark.parametrize("sign", [1, -1], ids=["positive", "negative"])
+def test_signed_integer_text_is_exact_across_split_boundaries(bits, sign):
+    rng = random.Random(bits)
+    for value in (
+        (1 << bits) - 1,
+        1 << (bits - 1),
+        rng.getrandbits(bits) | (1 << (bits - 1)),
+    ):
+        assert signed_integer_text(sign * value) == unlimited_str(sign * value)
+    assert signed_integer_text(0) == "0"
+
+
+def test_two_million_digit_conversion_time_is_recorded(record_testsuite_property):
+    digits = "9" + "".join(random.Random(28).choices("0123456789", k=1_999_999))
+    value = -unlimited_int(digits)
+    start = time.perf_counter()
+    text = signed_integer_text(value)
+    elapsed = time.perf_counter() - start
+    record_testsuite_property(
+        "signed_integer_text_2m_digits_seconds", round(elapsed, 3)
+    )
+    assert text == "-" + digits
+    # The former Decimal(int) conversion took about a minute for this value.
+    assert elapsed < 10
+
+
+@pytest.mark.asyncio
+async def test_large_conversion_keeps_the_event_loop_responsive():
+    value = -(10 ** 1_999_999 + 7)
+    loop = asyncio.get_running_loop()
+    conversion = asyncio.ensure_future(signed_integer_text_off_loop(value))
+    ticks, worst, last = 0, 0.0, loop.time()
+    while not conversion.done():
+        await asyncio.sleep(0.01)
+        now = loop.time()
+        worst, last, ticks = max(worst, now - last), now, ticks + 1
+    assert await conversion == "-1" + "0" * 1_999_998 + "7"
+    assert ticks > 1
+    assert worst < 0.25
+    assert await signed_integer_text_off_loop(-5) == "-5"
+    with pytest.raises(ValueError, match="exact integer"):
+        await signed_integer_text_off_loop(True)
+
+
+@pytest.mark.parametrize(
+    "text", ["1e5", "01", "-0", "+1", "NaN", "Infinity", "1.2", " 1"]
+)
+def test_persisted_signed_amounts_require_canonical_integer_text(text):
+    with pytest.raises(ValueError, match="canonical signed integer"):
+        canonical_signed_decimal(text)
+
+
+@pytest.mark.parametrize("value", [True, 1.0, Decimal(1)])
+def test_signed_integer_text_rejects_non_integer_inputs(value):
+    with pytest.raises(ValueError, match="exact integer"):
+        signed_integer_text(value)
 
 
 @pytest.mark.parametrize("raw", [0, 2**53 + 1, 2**63, 2**64, 2**128, MAX_AMOUNT])
@@ -58,12 +166,20 @@ def test_invalid_precision_rejected(decimals):
         token_decimal(1, decimals)
 
 
+@pytest.mark.skipif(PROFILE != "classic", reason="classic wire fields")
 def test_published_int64_protobuf_amounts_remain_exact():
     raw = 2**63 - 1
     assert _to_dict(common.BondInfo(stake=raw))["stake"] == raw
-    assert _to_dict(common.TransferInfo(amount=raw))["amount"] == raw
-    assert _to_dict(common.TransferInfo(amount=0))["amount"] == 0
-    # Widening storage does not invent new fields in the node's wire protocol.
+    deploy = _to_dict(
+        common.DeployInfo(
+            transfers=[common.TransferInfo(amount=raw), common.TransferInfo(amount=0)]
+        )
+    )
+    assert [(t["amount"], t["amountRaw"]) for t in deploy["transfers"]] == [
+        (raw, str(raw)),
+        (0, "0"),
+    ]
+    # The legacy field remains int64; wider values use amountRaw.
     with pytest.raises(ValueError):
         common.TransferInfo(amount=2**63)
 
@@ -86,6 +202,8 @@ async def test_precision_checked_against_node_metadata(actual, expected, valid):
         if actual is None
         else {"nativeTokenSymbol": "ASI", "nativeTokenDecimals": actual}
     )
+    if PROFILE == "uint256":
+        metadata["minPhloPrice"] = "1"
     response = service.StatusResponse(status=common.Status(**metadata))
     client = GrpcNodeClient.__new__(GrpcNodeClient)
     client.timeout = 1

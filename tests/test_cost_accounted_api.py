@@ -6,12 +6,16 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from src.grpc_node_client import GrpcNodeClient, _to_dict, common
+from src.grpc_node_client import PROFILE, GrpcNodeClient, _to_dict, common
 from src.transfer_reports import ReportUnavailable, transfer_results
 import CasperMessage_pb2 as models
 import DeployServiceV1_pb2 as service
 import RhoTypes_pb2 as rho
 from test_transfer_reports import payment
+
+pytestmark = pytest.mark.skipif(
+    PROFILE != "cost-accounted-rho", reason="cost-accounting wire profile fixture"
+)
 
 
 PUBLIC_KEY = bytes.fromhex("04" + "11" * 64)

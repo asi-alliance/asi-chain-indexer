@@ -1,30 +1,54 @@
-# Cost-accounting protocol source
+# Node wire profiles
 
-This branch vendors `CasperMessage.proto`, `DeployServiceCommon.proto`,
-`DeployServiceV1.proto` and `RhoTypes.proto` from maintained
-[f1r3node-rust #216 at 1b5a92f13ca7e23605150aa66fd795a36a7ae8f1](https://github.com/F1R3FLY-io/f1r3node-rust/tree/1b5a92f13ca7e23605150aa66fd795a36a7ae8f1/models/src/main/protobuf).
-Regenerate bindings with the repository Dockerfile or `make protos`.
+Generate each profile as a complete set with `scripts/generate-protos.py`.
+The generated directory is ignored and includes a build-profile marker.
+Never mix messages from different profiles in one descriptor pool or process.
 
-The four schemas form one cost-accounting wire contract. In particular,
-`DeployDataProto.cosigners` uses field 14 and `parameters` uses field 22.
-Classic node dev instead uses field 14 for parameters. Do not concatenate both
-definitions or describe the cost schema as wire-compatible with every classic
-node payload. Use the matching cost-accounted node/revision for deployment.
-Common API deploy parameters and reporting phases from the merged dev are retained.
+- `classic`: root definitions synchronized with node development schemas by
+  indexer #23; exact-transfer fields from node #896 at
+  `92903a1d81c49fa0a035fb7ee729002e38428280`, as used by indexer #22.
+- `uint256`: all six definitions under `uint256/` are byte-preserved copies from
+  [node #881](https://github.com/F1R3FLY-io/f1r3node-rust/pull/881) final head
+  [`6233501064492d0cac9c7ebc598daf70c501a215`](https://github.com/F1R3FLY-io/f1r3node-rust/tree/6233501064492d0cac9c7ebc598daf70c501a215/models/src).
+  Five files come from `models/src/main/protobuf/`; `scalapb/scalapb.proto`
+  comes from `models/src/scalapb/scalapb.proto`. They retain upstream notices
+  and options and are regenerated together with the locked generator.
 
-Serialization respects message presence because signature messages are recursive.
-Pending offers use deployId and the first allOf authorization member as the
-displayed deployer; empty/threshold-only policies have no inferred deployer.
-Legacy signature/deployer fields remain readable when deployId is absent. This
-fallback does not reconcile the incompatible parameter tags above or verify
-an authorization policy.
+- `cost-accounted-rho`: all six definitions under `cost-accounted-rho/` come from
+  [node #216 at `1b5a92f13ca7e23605150aa66fd795a36a7ae8f1`](https://github.com/F1R3FLY-io/f1r3node-rust/tree/1b5a92f13ca7e23605150aa66fd795a36a7ae8f1/models/src).
+  This is the previous handoff schema baseline. Final acceptance and the next
+  node pin remain pending. The profile uses `cosigners` at field 14 and
+  `parameters` at field 22. Classic and uint256 schemas use different definitions.
+  Pending offers use their canonical `deployId`. The first `allOf` member supplies
+  the displayed deployer. Empty or threshold-only policies have no inferred deployer.
+  Legacy pending entries retain their signature and deployer fields.
+  This profile has no `exactTransferAmounts` flags or `amountRaw` wire field.
+  Available int64 summaries retain their value. The ambiguous `-1` summary stays
+  unknown. Successful transfer records still require USER execution events.
+  Cost settlement receipts alone do not identify token movements.
 
-The pinned node implementation emits USER event batches for offered deploys as
-well as native cost evidence/settlement receipts. An older schema comment says
-offers have no event batches; the implementation is authoritative. Successful
-native movements still require execution events. Settlement amounts are not a
-replacement transfer ledger, and an unavailable trace must fail/retry.
+The uint256 profile includes #896/#947's reconciled contract: transfer amounts
+use signed canonical `amountRaw` text at field 6, old field 3 is reserved, and
+exact-transfer request flags are reserved/absent. BondInfo.stake is string field 3;
+DeployInfo.phloPrice is string field 16; Status.minPhloPrice is string field 18.
+DeployDataProto.phloPrice is exactly 32 big-endian bytes at field 15, including
+pending deploys; BondProto.stake uses the same encoding at field 3.
 
-Indexer #22/node #896 and node #881 introduce separate amount/API changes.
-They are not silently incorporated into this schema refresh. No additional
-database migration is added beyond merged dev migrations 000–003.
+The indexer converts unsigned monetary strings/bytes to checked Python integers.
+Other bytes retain their original handling (pending deployer/signature as hex).
+Compact signed attempts retain text, and unavailable summaries stay unknown.
+Replay reports still determine successful ledger movements. Block/deploy/bond
+reads, both light-block streams, finalized snapshots, status and pending snapshots
+share the selected definitions. Report event definitions and typed parameters
+(including `big_int_value`) come from the same pinned set. No peer writes, deploy
+signing or stored-node-state migration are performed by the indexer.
+
+Select `NODE_PROTOCOL_PROFILE=uint256` for generation/build and runtime together.
+Default `classic` remains compatible with the pre-#881 contract; an explicit
+profile does not select token precision or the separate cost-accounting schema.
+See the main README for SQL migration 004 and the remaining live acceptance gate.
+
+Select `NODE_PROTOCOL_PROFILE=cost-accounted-rho` for cost-accounting generation,
+Docker builds, and runtime. The existing migrations, including 004, also apply.
+This profile adds no database migration. Unset recursive signature messages retain
+presence checks. A profile change requires regenerated bindings and a rebuilt image.
