@@ -337,6 +337,34 @@ Do not use `docker compose down -v`, `deploy.sh --clean`, `make docker-reset`
 or `python -m src.main --reset` as an upgrade procedure. These can delete data;
 ORM table recreation also does not replace the SQL views, functions and triggers.
 
+## Block finality and historical backfill
+
+The indexer checks each stored `unfinalized` block hash with the observer's
+`isFinalized` gRPC method. Siblings at the same height can finalize at different
+times, including blocks without deploys. Only a positive verdict promotes a row.
+The existing database trigger updates the finalized count served by Hasura.
+Two background sweeps cover the most recent 64 indexed heights and the older
+history independently. Each checks up to 16 hashes per batch and pauses between
+batches. Unavailable hashes and negative verdicts are eligible on later sweeps.
+
+To audit or repair an existing database using the configured observer, run
+the following commands from the matching Compose project:
+
+```sh
+docker compose run --rm --no-deps indexer python -m src.backfill_block_finality --dry-run
+docker compose run --rm --no-deps indexer python -m src.backfill_block_finality
+```
+
+Each command makes one pass through the highest stored height at startup.
+Use inclusive `--from-height` and `--to-height` to limit the range and
+`--batch-size` to set the maximum hashes per commit (default 16). The summary
+counts checked hashes, positive verdicts, updated rows, negative verdicts and
+unavailable reads. A read error leaves that hash eligible for retry and returns
+a nonzero exit code after the pass. Completed batches are committed independently.
+An interrupted command can be rerun alongside the worker. Both update only rows
+still marked unfinalized. The backfill reads and writes block finality without
+moving the sync cursor or replaying deploys.
+
 ## Configuration
 
 [.env.example](.env.example), [src/config.py](src/config.py) and

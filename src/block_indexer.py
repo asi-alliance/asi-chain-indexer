@@ -18,6 +18,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import InterfaceError, OperationalError
 
 from src.addr import convert_to_asi_address, public_key_to_asi_address
+from src.block_finality import watch_block_finality
 from src.alerts import AlertedError, AlertEvent, AlertKind, AlertService, describe_error
 from src.block_coverage import (
     BlocksByHeightPage,
@@ -286,6 +287,7 @@ class BlockIndexer:
         self.node_reachable = False
         self.pending_deploys: Optional[PendingDeploysPoller] = None
         self._pending_task: Optional[asyncio.Task] = None
+        self._finality_task: Optional[asyncio.Task] = None
         # Bounded ledger of bodies this observer permanently pruned, plus the
         # in-memory hash set the parent checks consult. Loaded on the first
         # sync cycle so a restart resumes with the same knowledge.
@@ -341,6 +343,9 @@ class BlockIndexer:
         # Get current indexer state
         last_indexed = await db.get_last_indexed_block()
         logger.info("📈 Current indexer state", last_indexed_block=last_indexed)
+        self._finality_task = asyncio.create_task(
+            watch_block_finality(db, self.client), name="block-finality"
+        )
 
         # Run sync loop
         logger.info("🔄 Starting continuous sync loop...")
@@ -593,6 +598,13 @@ class BlockIndexer:
         """Stop the indexer."""
         logger.info("Stopping enhanced indexer")
         self.running = False
+        if self._finality_task is not None:
+            self._finality_task.cancel()
+            try:
+                await self._finality_task
+            except asyncio.CancelledError:
+                pass
+            self._finality_task = None
         await self._stop_pending_deploys()
         await db.disconnect()
 
@@ -997,12 +1009,8 @@ class BlockIndexer:
             )
             if exists:
                 updates = {}
-                if "isFinalized" in block_info:
-                    desired_finalization = (
-                        "finalized" if block_info.get("isFinalized") else "unfinalized"
-                    )
-                    if exists.finalization_status != desired_finalization:
-                        updates["finalization_status"] = desired_finalization
+                if block_info.get("isFinalized") is True and exists.finalization_status != "finalized":
+                    updates["finalization_status"] = "finalized"
                 if exists.block_size is None and block_size is not None:
                     updates["block_size"] = block_size
                 if updates:
@@ -1039,7 +1047,7 @@ class BlockIndexer:
                 proposer=block_info.get("sender", ""),
                 state_hash=state_root_hash,
                 state_root_hash=state_root_hash,
-                finalization_status="finalized" if block_info.get("isFinalized") else "unfinalized",
+                finalization_status="finalized" if block_info.get("isFinalized") is True else "unfinalized",
                 bonds_map=integer_json(bonds_map),
                 seq_num=block_info.get("seqNum"),
                 sig=block_info.get("sig"),

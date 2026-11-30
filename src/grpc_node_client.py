@@ -212,6 +212,12 @@ class GrpcNodeClient:
     async def close(self):
         await self.channel.close()
 
+    async def is_block_finalized(self, block_hash: str) -> bool:
+        response = await self.stub.isFinalized(
+            common.IsFinalizedQuery(hash=block_hash), timeout=min(5, self.timeout)
+        )
+        return _unwrap(response, "isFinalized")
+
     async def get_blocks_by_height(
         self, start: int, end: int
     ) -> Optional[BlocksByHeightPage]:
