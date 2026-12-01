@@ -417,6 +417,47 @@ height) as well as the block whose ancestry crosses it. A
 `503 block_unavailable` (or any other answer) stays retryable. The live set of
 pruned hashes mirrors the ledger, so trimming the row also bounds it.
 
+#### Requirements for a complete history
+
+Body pruning is not reversible from this side, and a height the indexer never
+reads becomes a permanent `pruned` gap. Choose one of two deliberate modes for
+the observer that the indexer reads:
+
+- **Archive observer.** Set `casper.enable-block-store-gc = false` on the node.
+  Keep `enable-history-pruning` and the `enable-cold-gc-*` options off as well
+  when historical blocks must produce replay-derived native transfers. This is
+  the only mode that serves a complete history to an indexer started at any
+  time.
+- **Streaming observer.** Start the indexer at genesis, so block 0 still yields
+  the genesis bonds and allocations, and keep it inside the observer's retention
+  window. With the shipped node defaults the sweep deletes a finalized body once
+  it sits more than `max-parent-depth` (25) +
+  `mergeable-channels-gc-depth-buffer` (10) + `deploy-lifespan` (300) = 335
+  heights below the lowest active validator's finalized view (the local LFB when
+  every validator is current), and it runs on the
+  `mergeable-channels-gc-interval` pass, every 5 minutes. Lag inside that margin
+  loses nothing; a longer lag turns the missed heights into permanent `pruned`
+  gaps.
+
+A node restored from an approved block above genesis (`disable-lfs` is `false`
+by default, so a new node joins at the last finalized state), or otherwise
+started without the height history, cannot answer for heights below its restore
+point: those heights are neither `pruned` nor `unavailable`, so the sync loop
+keeps the cursor and retries the same range.
+Point the indexer at an archive observer instead, or set `START_FROM_BLOCK` at
+or above the observer's earliest known height and accept that the earlier
+history is not recoverable.
+
+Alert before the margin, not after it. `LAG_ALERT_BLOCKS` defaults to 500, which
+is deeper than the 335-height window above, so a lag that already passed the
+prune floor can still be under the default threshold. Lower it to the deployed
+node's margin and watch `indexer_prune_floor_height` and the `coverage` object
+against the persisted `last_indexed_block`. [Issue
+#72](https://github.com/asi-alliance/asi-chain-indexer/issues/72) tracks the
+code-side follow-ups: fail fast when the observer cannot answer at
+`START_FROM_BLOCK`, alert on a shrinking retention margin, and separate an
+unknown hash from a negative finality verdict.
+
 Inspect an unfinished recovery in the indexer database with:
 
 ```sql
