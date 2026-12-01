@@ -18,6 +18,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import InterfaceError, OperationalError
 
 from src.addr import convert_to_asi_address, public_key_to_asi_address
+from src.block_finality import watch_block_finality
 from src.alerts import AlertedError, AlertEvent, AlertKind, AlertService, describe_error
 from src.block_coverage import (
     BlocksByHeightPage,
@@ -36,6 +37,7 @@ from src.monitoring import (
     UNKNOWN,
     block_stage_duration,
     prune_floor_height,
+    retention_margin,
     pruned_block_hashes,
     pruned_degraded_blocks,
     sync_duration,
@@ -48,7 +50,7 @@ from src.models import (
 from src.grpc_node_client import GrpcNodeClient
 from src.pending_deploys import PendingDeploysPoller, clear_pending_snapshot
 from src.sync_progress import BlockBatchProgress
-from src.transfer_reports import ReportUnavailable
+from src.transfer_reports import ReplayHistoryGone, ReportUnavailable
 from src.native_transfers import (
     MissingParent, reconcile_block, reconcile_completed_duplicates, require_indexed_parents,
     unindexed_parent_hashes,
@@ -170,6 +172,10 @@ def _is_backtick_index(index: int, spans) -> bool:
     return _index_in_span(index, spans, ("backtick",))
 
 
+class ObserverStartUnavailable(ValueError):
+    """A fresh indexer cannot cover its configured first height on this observer."""
+
+
 class BlockIndexer:
     """Enhanced indexer using the node gRPC/HTTP API for full blockchain data extraction."""
 
@@ -286,6 +292,8 @@ class BlockIndexer:
         self.node_reachable = False
         self.pending_deploys: Optional[PendingDeploysPoller] = None
         self._pending_task: Optional[asyncio.Task] = None
+        self._observer_task: Optional[asyncio.Task] = None
+        self._finality_task: Optional[asyncio.Task] = None
         # Bounded ledger of bodies this observer permanently pruned, plus the
         # in-memory hash set the parent checks consult. Loaded on the first
         # sync cycle so a restart resumes with the same knowledge.
@@ -341,6 +349,13 @@ class BlockIndexer:
         # Get current indexer state
         last_indexed = await db.get_last_indexed_block()
         logger.info("📈 Current indexer state", last_indexed_block=last_indexed)
+        self._observer_task = asyncio.create_task(self._watch_observer(), name="observer-retention")
+        self._finality_task = asyncio.create_task(
+            watch_block_finality(
+                db, self.client, finalized_height=lambda: self.chain_tip
+            ),
+            name="block-finality",
+        )
 
         # Run sync loop
         logger.info("🔄 Starting continuous sync loop...")
@@ -364,6 +379,8 @@ class BlockIndexer:
                                 sync_cycles_completed=sync_cycles,
                                 status="running_normally")
 
+            except (ObserverStartUnavailable, ReplayHistoryGone):
+                raise
             except Exception as e:
                 logger.error("❌ Sync cycle failed", error=str(e), exc_info=True)
                 self._record_cycle_failure(e)
@@ -500,6 +517,65 @@ class BlockIndexer:
             .with_context("cycles", settings.lag_alert_cycles)
         )
 
+    async def _watch_observer(self):
+        while True:
+            try:
+                floor = await self.client.get_retention_floor()
+                cursor = await db.get_last_indexed_block()
+                self._track_retention(floor, cursor)
+            except Exception as exc:
+                retention_margin.set(UNKNOWN)
+                logger.warning("Observer retention read failed", error=str(exc))
+            try:
+                identity = await self.client.get_observer_id()
+                if identity:
+                    await db.record_observer_identity(identity)
+            except Exception as exc:
+                logger.warning("Observer identity read failed", error=str(exc))
+            await asyncio.sleep(30)
+
+    def _track_retention(self, floor, cursor):
+        if floor is None or cursor < 0:
+            retention_margin.set(UNKNOWN)
+            return
+        margin = cursor - floor
+        retention_margin.set(margin)
+        if floor > 0 and margin < settings.retention_alert_blocks:
+            self.alerts.notify(
+                AlertEvent(AlertKind.RETENTION_MARGIN_LOW, "indexed cursor is near the prune floor")
+                .with_context("margin_blocks", margin)
+                .with_context("prune_floor", floor)
+                .with_context("last_indexed", cursor)
+            )
+
+    async def _check_start(self, start, tip):
+        # The LFB is a known height. Narrow the gap on observers restored from
+        # a checkpoint, verifying the suggested boundary with include_missing.
+        low, high = start + 1, tip
+        while low < high:
+            mid = (low + high) // 2
+            page = await self.client.get_blocks_by_height(mid, mid)
+            if page is None:
+                return
+            if page.is_empty:
+                low = mid + 1
+            else:
+                high = mid
+        page = await self.client.get_blocks_by_height(high, high)
+        if page is not None and not page.is_empty:
+            if high == start:
+                return  # The requested height arrived during the probe; retry next cycle.
+            raise ObserverStartUnavailable(
+                f"Observer has no metadata at START_FROM_BLOCK={start}. "
+                f"Use an archive observer, or set START_FROM_BLOCK={high} "
+                "to accept partial history."
+            )
+        if page is not None:
+            raise ObserverStartUnavailable(
+                f"Observer cannot classify START_FROM_BLOCK={start} or the probed boundary at {high}. "
+                "Check the observer or use an archive source."
+            )
+
     async def _load_coverage(self):
         """Read the pruned-body ledger once, before the first range request."""
         if self._coverage_loaded:
@@ -593,6 +669,17 @@ class BlockIndexer:
         """Stop the indexer."""
         logger.info("Stopping enhanced indexer")
         self.running = False
+        if self._observer_task is not None:
+            self._observer_task.cancel()
+            await asyncio.gather(self._observer_task, return_exceptions=True)
+            self._observer_task = None
+        if self._finality_task is not None:
+            self._finality_task.cancel()
+            try:
+                await self._finality_task
+            except asyncio.CancelledError:
+                pass
+            self._finality_task = None
         await self._stop_pending_deploys()
         await db.disconnect()
 
@@ -640,18 +727,11 @@ class BlockIndexer:
                 self._track_node_availability(True)
                 return
 
-            # Check whether the database is fresh. A fresh database starts at
-            # the configured height; otherwise continue from the last height
-            # whose complete sibling set was indexed.
-            async with db.session() as session:
-                block_count = await session.scalar(
-                    text("SELECT COUNT(*) FROM blocks")
-                )
-
-            if block_count == 0:
-                start = settings.start_from_block
-            else:
-                start = max(settings.start_from_block, last_indexed + 1)
+            # A covered pruned prefix can advance the cursor without storing any bodies.
+            start = max(settings.start_from_block, last_indexed + 1)
+            if start > latest_block_number:
+                self._track_node_availability(True)
+                return
             batch_size = settings.batch_size
             end = min(start + batch_size - 1, latest_block_number)
 
@@ -669,6 +749,13 @@ class BlockIndexer:
                 logger.warning("No by-heights page returned for range", start=start, end=end)
                 self._track_node_availability(False, f"no by-heights page for {start}-{end}")
                 return
+
+            if last_indexed < 0:
+                known = {block.get("blockNumber") for block in block_summaries.blocks}
+                known.update(item.block_height for item in block_summaries.pruned)
+                known.update(item.block_height for item in block_summaries.unavailable)
+                if start not in known:
+                    await self._check_start(start, latest_block_number)
 
             if block_summaries.is_empty:
                 logger.warning("No blocks returned for range", start=start, end=end)
@@ -769,6 +856,8 @@ class BlockIndexer:
                         # Small delay to avoid overwhelming the node
                         await asyncio.sleep(settings.delay_before_node)
 
+                    except ReplayHistoryGone:
+                        raise
                     except Exception as e:
                         progress.mark_failed(block_number)
                         logger.error(f"Failed to process block", error=str(e), block=block_summary)
@@ -814,6 +903,8 @@ class BlockIndexer:
                             blocks_processed=processed_count,
                             remaining_blocks=latest_block_number - completed_height)
 
+        except (ObserverStartUnavailable, ReplayHistoryGone):
+            raise
         except Exception as e:
             logger.error(f"Sync blocks error: {e}", exc_info=True)
             self._record_cycle_failure(e)
@@ -997,12 +1088,10 @@ class BlockIndexer:
             )
             if exists:
                 updates = {}
-                if "isFinalized" in block_info:
-                    desired_finalization = (
-                        "finalized" if block_info.get("isFinalized") else "unfinalized"
-                    )
-                    if exists.finalization_status != desired_finalization:
-                        updates["finalization_status"] = desired_finalization
+                # Finality is monotonic: a stale response must not demote a
+                # block that an earlier response (or the hash sweep) confirmed.
+                if block_info.get("isFinalized") is True and exists.finalization_status != "finalized":
+                    updates["finalization_status"] = "finalized"
                 if exists.block_size is None and block_size is not None:
                     updates["block_size"] = block_size
                 if updates:
@@ -1039,7 +1128,7 @@ class BlockIndexer:
                 proposer=block_info.get("sender", ""),
                 state_hash=state_root_hash,
                 state_root_hash=state_root_hash,
-                finalization_status="finalized" if block_info.get("isFinalized") else "unfinalized",
+                finalization_status="finalized" if block_info.get("isFinalized") is True else "unfinalized",
                 bonds_map=integer_json(bonds_map),
                 seq_num=block_info.get("seqNum"),
                 sig=block_info.get("sig"),

@@ -615,6 +615,8 @@ async def test_indexer_refreshes_a_sibling_finality_and_height_view(
 
         block_info["isFinalized"] = True
         await indexer._index_block(block_data, traces=[])
+        block_info["isFinalized"] = False
+        await indexer._index_block(block_data, traces=[])
         assert (
             await conn.fetchval(
                 "SELECT finalization_status FROM blocks WHERE block_hash='finality-block'"
@@ -629,6 +631,82 @@ async def test_indexer_refreshes_a_sibling_finality_and_height_view(
         )
     finally:
         await test_db.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_finality_backfill_pages_siblings_and_retries(isolated):
+    import grpc
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+    from src.grpc_node_client import common
+    import DeployServiceV1_pb2 as service
+
+    conn, url = isolated
+    await apply_through(conn, 8)
+    await conn.executemany(
+        "INSERT INTO blocks(block_hash, block_number, timestamp, proposer, finalization_status) "
+        "VALUES ($1, $2, 1000, 'v', 'unfinalized')",
+        [("a" * 64, 42), ("b", 42), ("c", 42), ("d", 600), ("outside", 601)],
+    )
+    calls = []
+    recovered = False
+
+    async def verdict(request, context):
+        calls.append(request.hash)
+        if request.hash == "b" and not recovered:
+            await context.abort(grpc.StatusCode.UNAVAILABLE, "retry later")
+        return service.IsFinalizedResponse(isFinalized=recovered or request.hash != "a" * 64)
+
+    server = grpc.aio.server()
+    server.add_generic_rpc_handlers((grpc.method_handlers_generic_handler(
+        "casper.v1.DeployService",
+        {"isFinalized": grpc.unary_unary_rpc_method_handler(
+            verdict, request_deserializer=common.IsFinalizedQuery.FromString,
+            response_serializer=service.IsFinalizedResponse.SerializeToString,
+        )},
+    ),))
+    port = server.add_insecure_port("127.0.0.1:0")
+    await server.start()
+
+    async def known_hash(request):
+        return web.json_response({"blockInfo": {"blockHash": request.match_info["hash"]}})
+
+    app = web.Application()
+    app.router.add_get("/api/block/{hash}", known_hash)
+    http = TestServer(app)
+    await http.start_server()
+
+    async def run(*options):
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "src.backfill_block_finality",
+            "--from-height", "42", "--to-height", "600", "--batch-size", "1", *options,
+            cwd=ROOT, env=dict(os.environ, DATABASE_URL=url, NODE_HOST="127.0.0.1", GRPC_PORT=str(port), HTTP_PORT=str(http.port)),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+        )
+        output, _ = await asyncio.wait_for(process.communicate(), 30)
+        return process.returncode, output.decode()
+
+    try:
+        for dry_run in (True, False):
+            calls.clear()
+            code, output = await run(*(["--dry-run"] if dry_run else []))
+            assert code == 1, output
+            assert f"checked=4 confirmed=2 updated={0 if dry_run else 2} unfinalized=1 unavailable=1" in output
+            assert calls == ["a" * 64, "b", "c", "d"]
+            assert await conn.fetchval(
+                "SELECT finalized_count FROM block_heights_view WHERE height=42"
+            ) == (0 if dry_run else 1)
+        recovered = True
+        calls.clear()
+        code, output = await run()
+        assert code == 0, output
+        assert "checked=2 confirmed=2 updated=2 unfinalized=0 unavailable=0" in output
+        assert calls == ["a" * 64, "b"]
+        assert await conn.fetchval("SELECT finalized_count FROM block_heights_view WHERE height=42") == 3
+        assert await conn.fetchval("SELECT finalization_status FROM blocks WHERE block_hash='outside'") == "unfinalized"
+    finally:
+        await http.close()
+        await server.stop(None)
 
 
 @pytest.mark.asyncio
@@ -712,3 +790,26 @@ async def test_orm_declares_the_transfer_indexes_of_the_migrations(isolated):
         if key.startswith("index:") and " ON public.transfers " in value
     }
     assert dict(await conn.fetch(TRANSFER_INDEXES)) == migrated
+
+
+@pytest.mark.asyncio
+async def test_observer_identity_survives_repeat_reads_and_changes(isolated):
+    from src.database import Database
+
+    conn, url = isolated
+    await apply_through(conn, 8)
+    db = Database(url)
+    await db.connect()
+    read = "SELECT value, updated_at FROM indexer_state WHERE key='observer_identity'"
+    try:
+        await db.record_observer_identity("network/shard/a")
+        first = await conn.fetchrow(read)
+        await db.record_observer_identity("network/shard/a")
+        assert await conn.fetchrow(read) == first
+        await db.record_observer_identity("network/shard/b")
+        state = json.loads((await conn.fetchrow(read))["value"])
+        assert state["current"] == "network/shard/b"
+        assert state["previous"] == "network/shard/a"
+        assert state["changed_at"]
+    finally:
+        await db.disconnect()

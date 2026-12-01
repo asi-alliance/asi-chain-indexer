@@ -337,6 +337,55 @@ Do not use `docker compose down -v`, `deploy.sh --clean`, `make docker-reset`
 or `python -m src.main --reset` as an upgrade procedure. These can delete data;
 ORM table recreation also does not replace the SQL views, functions and triggers.
 
+## Block finality and historical backfill
+
+The indexer checks each stored `unfinalized` block hash with the observer's
+`isFinalized` gRPC method. Siblings at the same height can finalize at different
+times, including blocks without deploys. Only a positive verdict promotes a row.
+The existing migration 008 trigger updates the finalized count served by Hasura;
+pre-008 databases have no `block_heights_view` to refresh.
+
+Two background sweeps cover the most recent `FINALITY_RECENT_HEIGHTS` indexed
+heights (default 64) and the older history independently. The history sweep
+walks each historical range newest-first. Each sweep checks up to 16 hashes per batch and pauses between
+batches. The finalized tip bounds the upper end of the range. A sibling below
+that tip can still need promotion. Each historical pass covers up to 512 heights
+and checkpoints the next window in PostgreSQL. After reaching genesis it starts
+again at the recent-window boundary. The sweep state is published in
+`block_finality_status` and
+`block_finality_history_status` and appears under `block_finality` in `/status`.
+New metrics: `indexer_block_finality_verdicts_total{verdict}` and
+`indexer_block_finality_promotions_total`.
+
+To audit or repair an existing database using the configured observer, run
+the following commands from the matching Compose project:
+
+```sh
+docker compose run --rm --no-deps indexer python -m src.backfill_block_finality --dry-run
+docker compose run --rm --no-deps indexer python -m src.backfill_block_finality
+```
+
+Each command makes one ascending pass through the highest stored height at
+startup. Use inclusive `--from-height` and `--to-height` to limit the range and
+`--batch-size` to set the maximum hashes per commit (default 16). The summary
+line is:
+
+```text
+checked=N confirmed=N updated=N unfinalized=N unavailable=N unknown=N
+```
+
+`checked` counts hashes queried, `confirmed` counts positive verdicts,
+`updated` counts rows actually promoted, `unfinalized` counts negative verdicts
+for hashes known to the observer, `unknown` counts hashes the observer explicitly
+reports missing, and `unavailable` counts failed or inconclusive reads. Only `unavailable > 0` gives a nonzero
+exit code; a negative verdict is not an error. A read error leaves that hash
+eligible for a later run, and completed batches are committed independently. An
+interrupted command can be rerun alongside the worker. Both update only rows
+still marked unfinalized. An unknown verdict leaves the stored status intact.
+Use an observer retaining that DAG to verify it. The backfill
+reads and writes block finality without moving the sync cursor or replaying
+deploys.
+
 ## Configuration
 
 [.env.example](.env.example), [src/config.py](src/config.py) and
@@ -348,8 +397,8 @@ container, for example `MONITORING_PORT` and `DATABASE_POOL_TIMEOUT`.
 
 Important settings include `NODE_HOST`, `GRPC_PORT`, `HTTP_PORT`,
 `NODE_TIMEOUT`, `GRPC_MAX_RECEIVE_MESSAGE_BYTES`, `DATABASE_URL`, `DATABASE_POOL_SIZE`, `SYNC_INTERVAL`,
-`BATCH_SIZE`, `START_FROM_BLOCK`, `BLOCK_PREFETCH`, `TRACE_WORKERS`,
-`NATIVE_TOKEN_DECIMALS`, `ENABLE_ASI_TRANSFER_EXTRACTION`,
+`BATCH_SIZE`, `START_FROM_BLOCK`, `FINALITY_RECENT_HEIGHTS`, `BLOCK_PREFETCH`,
+`TRACE_WORKERS`, `NATIVE_TOKEN_DECIMALS`, `ENABLE_ASI_TRANSFER_EXTRACTION`,
 `PENDING_DEPLOYS_NODES`, `READ_CACHE_ENABLED` and `READ_CACHE_MAX_ENTRIES`.
 The indexer writes blocks one at a time, in height order. While it writes a
 block, it reads the details and the replay trace of up to `BLOCK_PREFETCH` later
@@ -442,21 +491,24 @@ the observer that the indexer reads:
 A node restored from an approved block above genesis (`disable-lfs` is `false`
 by default, so a new node joins at the last finalized state), or otherwise
 started without the height history, cannot answer for heights below its restore
-point: those heights are neither `pruned` nor `unavailable`, so the sync loop
-keeps the cursor and retries the same range.
-Point the indexer at an archive observer instead, or set `START_FROM_BLOCK` at
-or above the observer's earliest known height and accept that the earlier
-history is not recoverable.
+point: those heights are neither `pruned` nor `unavailable`, so a fresh indexer probes the
+boundary and exits with an actionable error. Use an archive observer for
+complete history, or use the suggested `START_FROM_BLOCK` to accept a partial
+history without earlier allocations. The indexer never skips this gap automatically.
 
-Alert before the margin, not after it. `LAG_ALERT_BLOCKS` defaults to 500, which
-is deeper than the 335-height window above, so a lag that already passed the
-prune floor can still be under the default threshold. Lower it to the deployed
-node's margin and watch `indexer_prune_floor_height` and the `coverage` object
-against the persisted `last_indexed_block`. [Issue
-#72](https://github.com/asi-alliance/asi-chain-indexer/issues/72) tracks the
-code-side follow-ups: fail fast when the observer cannot answer at
-`START_FROM_BLOCK`, alert on a shrinking retention margin, and separate an
-unknown hash from a negative finality verdict.
+Every 30 seconds the indexer samples the HTTP by-height envelope for the current
+`pruneFloor`. The gauge `indexer_retention_margin_blocks` is the covered cursor
+minus that floor. A value below `RETENTION_ALERT_BLOCKS` (default 50) raises a
+separate alert once pruning has advanced. A negative margin means the cursor is
+already behind the floor. An unavailable floor or cursor produces NaN.
+The `observer_identity` object in `/status` retains the current and previous
+network/shard/peer ID and the time of the last change. Reusing the same peer
+key on the same network and shard cannot be detected from this identity alone.
+
+Historical transfer extraction requires replay state. The indexer rejects a
+trace HTTP 410, increments `indexer_replay_history_gone_total` and stops with
+the cursor before the incomplete block. Resume against an archive observer
+with history pruning and cold GC disabled. Other trace failures remain retryable.
 
 Inspect an unfinished recovery in the indexer database with:
 

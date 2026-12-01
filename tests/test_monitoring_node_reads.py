@@ -84,6 +84,32 @@ async def test_metrics_and_status_use_the_tip_from_the_sync_loop(stored):
 
 
 @pytest.mark.asyncio
+async def test_status_exposes_block_finality_sweep_state(stored, monkeypatch):
+    async def execute_raw(query, *args):
+        if "COUNT(*)" in query:
+            return [{
+                "total_blocks": 3,
+                "total_deployments": 2,
+                "total_transfers": 1,
+                "total_validators": 1,
+                "last_indexed_block": str(LAST_INDEXED),
+                "last_sync_time": None,
+                "highest_stored_block": LAST_INDEXED,
+                "block_finality_status": '{"scope":"recent","checked":3}',
+                "block_finality_history_status": '{"scope":"history","checked":4}',
+            }]
+        return [{"?column?": 1}]
+
+    monkeypatch.setattr("src.monitoring.db.execute_raw", execute_raw)
+    indexer = indexer_with_tip(LAST_INDEXED)
+    async with TestClient(TestServer(MonitoringServer(indexer).app)) as client:
+        status = await (await client.get("/status")).json()
+
+    assert status["block_finality"]["recent"]["checked"] == 3
+    assert status["block_finality"]["history"]["checked"] == 4
+
+
+@pytest.mark.asyncio
 async def test_status_reports_the_node_as_unreachable_after_a_failed_sync_read(stored):
     indexer = indexer_with_tip(LAST_INDEXED)
     await indexer._sync_blocks()

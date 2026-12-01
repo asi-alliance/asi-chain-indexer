@@ -12,6 +12,10 @@ class ReportUnavailable(ValueError):
     pass
 
 
+class ReplayHistoryGone(ReportUnavailable):
+    """The observer no longer serves the state required to replay this block."""
+
+
 def private_name(par):
     if not isinstance(par, dict) or par.get("exprs") or par.get("bundles"):
         return None

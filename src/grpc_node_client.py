@@ -21,12 +21,13 @@ from google.protobuf.unknown_fields import UnknownFieldSet
 from src.config import settings
 from src.amounts import amount, canonical_signed_decimal
 from src.block_coverage import BlocksByHeightPage, MissingBlock
-from src.monitoring import block_stage_duration, node_request_duration
+from src.monitoring import block_stage_duration, node_request_duration, replay_history_gone
 from src.off_loop import WorkerPool
-from src.transfer_reports import trace_events
+from src.transfer_reports import ReplayHistoryGone, trace_events
 
 logger = structlog.get_logger(__name__)
 BALANCE_TIMEOUT_SECONDS = 5
+FINALITY_TIMEOUT_SECONDS = 5
 
 # Documented HTTP status/error-code pairs for a single block body. Any other
 # answer (observer_busy, a proxy error, a malformed body) stays unclassified so
@@ -212,6 +213,40 @@ class GrpcNodeClient:
     async def close(self):
         await self.channel.close()
 
+    async def is_block_finalized(self, block_hash: str) -> Optional[bool]:
+        with node_request_duration.labels("is_finalized").time():
+            response = await self.stub.isFinalized(
+                common.IsFinalizedQuery(hash=block_hash),
+                timeout=min(FINALITY_TIMEOUT_SECONDS, self.timeout),
+            )
+        if _unwrap(response, "isFinalized"):
+            return True
+        availability = await self.get_block_availability(block_hash)
+        if availability == BLOCK_MISSING:
+            return None
+        if availability in (BLOCK_AVAILABLE, BLOCK_PRUNED, BLOCK_UNAVAILABLE):
+            return False
+        raise ValueError("Observer could not classify the hash after a negative finality read")
+
+    async def get_retention_floor(self) -> Optional[int]:
+        # gRPC only carries the floor on missing entries. The HTTP envelope
+        # includes it even when every body in the requested range is present.
+        url = f"http://{self.node_host}:{self.http_port}/api/blocks/1/1"
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=self.timeout)) as session:
+            async with session.get(url, params={"include_missing": "true"}) as response:
+                response.raise_for_status()
+                page = await response.json()
+        floor = page.get("pruneFloor") if isinstance(page, dict) else None
+        return floor if type(floor) is int and floor >= 0 else None
+
+    async def get_observer_id(self) -> Optional[str]:
+        response = await self.stub.status(empty_pb2.Empty(), timeout=self.timeout)
+        status = _unwrap(response, "status")
+        match = re.match(r"^rnode://([0-9a-fA-F]+)@", status.address)
+        if match:
+            return f"{status.networkId}/{status.shardId}/{match[1].lower()}"
+        return None
+
     async def get_blocks_by_height(
         self, start: int, end: int
     ) -> Optional[BlocksByHeightPage]:
@@ -389,6 +424,12 @@ class GrpcNodeClient:
                 node_request_duration.labels("trace").time():
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=self.timeout)) as session:
                 async with session.get(url, params={"blockHash": block_hash}) as response:
+                    if response.status == 410:
+                        replay_history_gone.inc()
+                        raise ReplayHistoryGone(
+                            f"Observer cannot replay {block_hash} (HTTP 410). "
+                            "Use an archive observer with history pruning and cold GC disabled."
+                        )
                     response.raise_for_status()
                     body = await response.read()
         try:

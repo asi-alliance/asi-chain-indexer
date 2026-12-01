@@ -112,6 +112,14 @@ class Settings(BaseSettings):
         default=0,
         description="Block number to start syncing from"
     )
+    finality_recent_heights: int = Field(
+        default=64,
+        ge=1,
+        description=(
+            "Most recent indexed heights covered by the finality sweep; "
+            "older heights use the history sweep"
+        )
+    )
     ancestor_recovery_steps: int = Field(
         default=64, ge=1, description="Maximum ancestor recovery work items per sync cycle"
     )
@@ -193,6 +201,7 @@ class Settings(BaseSettings):
         description="Consecutive sync cycles the node may return no data (no last "
                     "finalized block, or no blocks for a non-empty range) before alerting"
     )
+    retention_alert_blocks: int = Field(default=50, ge=0)
     lag_alert_blocks: int = Field(
         default=500,
         ge=0,

@@ -190,3 +190,26 @@ async def test_http_availability_returns_none_on_transport_failure():
         assert await client.get_block_availability(HASH_A) is None
     finally:
         await client.close()
+
+
+@pytest.mark.asyncio
+async def test_trace_gone_refuses_partial_transfers_and_counts_failure():
+    from prometheus_client import REGISTRY
+    from src.transfer_reports import ReplayHistoryGone
+
+    app = web.Application()
+
+    async def gone(request):
+        return web.json_response({"type": "block-report-error"}, status=410)
+
+    app.router.add_get("/reporting/trace", gone)
+    async with TestServer(app) as server:
+        client = GrpcNodeClient(node_host="127.0.0.1", http_port=server.port)
+        name = "indexer_replay_history_gone_total"
+        before = REGISTRY.get_sample_value(name)
+        try:
+            with pytest.raises(ReplayHistoryGone, match="archive observer"):
+                await client.get_block_events(HASH_A, ["deploy"])
+            assert REGISTRY.get_sample_value(name) == before + 1
+        finally:
+            await client.close()
