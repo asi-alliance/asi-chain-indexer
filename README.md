@@ -342,10 +342,21 @@ ORM table recreation also does not replace the SQL views, functions and triggers
 The indexer checks each stored `unfinalized` block hash with the observer's
 `isFinalized` gRPC method. Siblings at the same height can finalize at different
 times, including blocks without deploys. Only a positive verdict promotes a row.
-The existing database trigger updates the finalized count served by Hasura.
-Two background sweeps cover the most recent 64 indexed heights and the older
-history independently. Each checks up to 16 hashes per batch and pauses between
-batches. Unavailable hashes and negative verdicts are eligible on later sweeps.
+The existing migration 008 trigger updates the finalized count served by Hasura;
+pre-008 databases have no `block_heights_view` to refresh.
+
+Two background sweeps cover the most recent `FINALITY_RECENT_HEIGHTS` indexed
+heights (default 64) and the older history independently. The history sweep
+walks newest-first, so a height that just left the recent window is rechecked
+before older rows. Each sweep checks up to 16 hashes per batch and pauses between
+batches. Both stop at the observer's last finalized height: a row at or below
+that height that is still `unfinalized` is an orphan or no longer known to the
+observer, so no later verdict can promote it. Unavailable reads remain retryable
+while their height is above that floor. The sweep state is published in
+`block_finality_status` and
+`block_finality_history_status` and appears under `block_finality` in `/status`.
+New metrics: `indexer_block_finality_verdicts_total{verdict}` and
+`indexer_block_finality_promotions_total`.
 
 To audit or repair an existing database using the configured observer, run
 the following commands from the matching Compose project:
@@ -355,15 +366,26 @@ docker compose run --rm --no-deps indexer python -m src.backfill_block_finality 
 docker compose run --rm --no-deps indexer python -m src.backfill_block_finality
 ```
 
-Each command makes one pass through the highest stored height at startup.
-Use inclusive `--from-height` and `--to-height` to limit the range and
+Each command makes one ascending pass through the highest stored height at
+startup. Use inclusive `--from-height` and `--to-height` to limit the range and
 `--batch-size` to set the maximum hashes per commit (default 16). The summary
-counts checked hashes, positive verdicts, updated rows, negative verdicts and
-unavailable reads. A read error leaves that hash eligible for retry and returns
-a nonzero exit code after the pass. Completed batches are committed independently.
-An interrupted command can be rerun alongside the worker. Both update only rows
-still marked unfinalized. The backfill reads and writes block finality without
-moving the sync cursor or replaying deploys.
+line is:
+
+```text
+checked=N confirmed=N updated=N unfinalized=N unavailable=N
+```
+
+`checked` counts hashes queried, `confirmed` counts positive verdicts,
+`updated` counts rows actually promoted, `unfinalized` counts negative verdicts
+and `unavailable` counts read errors. Only `unavailable > 0` gives a nonzero
+exit code; a negative verdict is not an error. A read error leaves that hash
+eligible for a later run, and completed batches are committed independently. An
+interrupted command can be rerun alongside the worker; both update only rows
+still marked unfinalized. Rows below the observer's last finalized height that
+remain `unfinalized` are terminal: they are orphans or the observer no longer
+has their DAG metadata, so do not expect a rerun to clear them. The backfill
+reads and writes block finality without moving the sync cursor or replaying
+deploys.
 
 ## Configuration
 
@@ -376,8 +398,8 @@ container, for example `MONITORING_PORT` and `DATABASE_POOL_TIMEOUT`.
 
 Important settings include `NODE_HOST`, `GRPC_PORT`, `HTTP_PORT`,
 `NODE_TIMEOUT`, `GRPC_MAX_RECEIVE_MESSAGE_BYTES`, `DATABASE_URL`, `DATABASE_POOL_SIZE`, `SYNC_INTERVAL`,
-`BATCH_SIZE`, `START_FROM_BLOCK`, `BLOCK_PREFETCH`, `TRACE_WORKERS`,
-`NATIVE_TOKEN_DECIMALS`, `ENABLE_ASI_TRANSFER_EXTRACTION`,
+`BATCH_SIZE`, `START_FROM_BLOCK`, `FINALITY_RECENT_HEIGHTS`, `BLOCK_PREFETCH`,
+`TRACE_WORKERS`, `NATIVE_TOKEN_DECIMALS`, `ENABLE_ASI_TRANSFER_EXTRACTION`,
 `PENDING_DEPLOYS_NODES`, `READ_CACHE_ENABLED` and `READ_CACHE_MAX_ENTRIES`.
 The indexer writes blocks one at a time, in height order. While it writes a
 block, it reads the details and the replay trace of up to `BLOCK_PREFETCH` later

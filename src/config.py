@@ -112,6 +112,14 @@ class Settings(BaseSettings):
         default=0,
         description="Block number to start syncing from"
     )
+    finality_recent_heights: int = Field(
+        default=64,
+        ge=1,
+        description=(
+            "Most recent indexed heights covered by the finality sweep; "
+            "older heights use the history sweep"
+        )
+    )
     ancestor_recovery_steps: int = Field(
         default=64, ge=1, description="Maximum ancestor recovery work items per sync cycle"
     )

@@ -13,6 +13,7 @@ import structlog
 
 from src.addr import is_valid_vault_address
 from src.block_coverage import empty_state, summarize
+from src.block_finality import HISTORY_STATUS_KEY, STATUS_KEY
 from src.config import settings
 from src.database import db
 from src.read_cache import read_cache
@@ -343,10 +344,26 @@ class MonitoringServer:
                     (SELECT updated_at
                      FROM indexer_state
                      WHERE key = 'last_indexed_block') as last_sync_time,
-                    (SELECT MAX(block_number) FROM blocks) as highest_stored_block
-            """)
+                    (SELECT MAX(block_number) FROM blocks) as highest_stored_block,
+                    (SELECT value
+                     FROM indexer_state
+                     WHERE key = $1) as block_finality_status,
+                    (SELECT value
+                     FROM indexer_state
+                     WHERE key = $2) as block_finality_history_status
+            """, STATUS_KEY, HISTORY_STATUS_KEY)
 
             stats = {**counts, **(dict(db_stats[0]) if db_stats else {})}
+            block_finality = {}
+            for scope, key in (
+                ("recent", "block_finality_status"),
+                ("history", "block_finality_history_status"),
+            ):
+                value = stats.pop(key, None)
+                try:
+                    block_finality[scope] = json.loads(value) if value else None
+                except (TypeError, ValueError):
+                    block_finality[scope] = None
 
             # Node status as the sync loop last observed it; no node RPC here
             latest_block, observed_at = self._chain_tip()
@@ -376,6 +393,7 @@ class MonitoringServer:
                     "syncing_from_genesis": True
                 },
                 "coverage": coverage,
+                "block_finality": block_finality,
                 "database": {
                     "total_blocks": stats.get("total_blocks", 0),
                     "total_deployments": stats.get("total_deployments", 0),

@@ -344,7 +344,10 @@ class BlockIndexer:
         last_indexed = await db.get_last_indexed_block()
         logger.info("📈 Current indexer state", last_indexed_block=last_indexed)
         self._finality_task = asyncio.create_task(
-            watch_block_finality(db, self.client), name="block-finality"
+            watch_block_finality(
+                db, self.client, finalized_height=lambda: self.chain_tip
+            ),
+            name="block-finality",
         )
 
         # Run sync loop
@@ -1009,6 +1012,8 @@ class BlockIndexer:
             )
             if exists:
                 updates = {}
+                # Finality is monotonic: a stale response must not demote a
+                # block that an earlier response (or the hash sweep) confirmed.
                 if block_info.get("isFinalized") is True and exists.finalization_status != "finalized":
                     updates["finalization_status"] = "finalized"
                 if exists.block_size is None and block_size is not None:

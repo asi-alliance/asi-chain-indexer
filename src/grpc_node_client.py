@@ -27,6 +27,7 @@ from src.transfer_reports import trace_events
 
 logger = structlog.get_logger(__name__)
 BALANCE_TIMEOUT_SECONDS = 5
+FINALITY_TIMEOUT_SECONDS = 5
 
 # Documented HTTP status/error-code pairs for a single block body. Any other
 # answer (observer_busy, a proxy error, a malformed body) stays unclassified so
@@ -213,9 +214,11 @@ class GrpcNodeClient:
         await self.channel.close()
 
     async def is_block_finalized(self, block_hash: str) -> bool:
-        response = await self.stub.isFinalized(
-            common.IsFinalizedQuery(hash=block_hash), timeout=min(5, self.timeout)
-        )
+        with node_request_duration.labels("is_finalized").time():
+            response = await self.stub.isFinalized(
+                common.IsFinalizedQuery(hash=block_hash),
+                timeout=min(FINALITY_TIMEOUT_SECONDS, self.timeout),
+            )
         return _unwrap(response, "isFinalized")
 
     async def get_blocks_by_height(

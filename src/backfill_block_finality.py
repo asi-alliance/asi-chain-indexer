@@ -24,10 +24,10 @@ async def backfill(args):
                 totals.checked += page.checked
                 totals.updated += page.updated
                 totals.confirmed += page.confirmed
+                totals.negative += page.negative
                 totals.unavailable += page.unavailable
         print(f"checked={totals.checked} confirmed={totals.confirmed} updated={totals.updated} "
-              f"unfinalized={totals.checked - totals.confirmed - totals.unavailable} "
-              f"unavailable={totals.unavailable}")
+              f"unfinalized={totals.negative} unavailable={totals.unavailable}")
         return int(totals.unavailable > 0)
     finally:
         await client.close()
