@@ -106,6 +106,14 @@ prune_floor_height = Gauge(
     "Highest retention floor the observer reported with a pruned body; NaN before the first"
 )
 
+replay_history_gone = Counter(
+    "indexer_replay_history_gone_total", "Replay trace requests rejected with HTTP 410"
+)
+retention_margin = Gauge(
+    "indexer_retention_margin_blocks", "Indexed height minus the current observer prune floor"
+)
+retention_margin.set(float("nan"))
+
 chain_tip_height = Gauge(
     "indexer_chain_tip_height",
     "Last finalized height from the last successful sync-loop read; NaN before the first"
@@ -345,12 +353,14 @@ class MonitoringServer:
                      FROM indexer_state
                      WHERE key = 'last_indexed_block') as last_sync_time,
                     (SELECT MAX(block_number) FROM blocks) as highest_stored_block,
+                    EXISTS(SELECT 1 FROM blocks WHERE block_number = 0) as has_genesis,
                     (SELECT value
                      FROM indexer_state
                      WHERE key = $1) as block_finality_status,
                     (SELECT value
                      FROM indexer_state
-                     WHERE key = $2) as block_finality_history_status
+                     WHERE key = $2) as block_finality_history_status,
+                    (SELECT value FROM indexer_state WHERE key = 'observer_identity') as observer_identity
             """, STATUS_KEY, HISTORY_STATUS_KEY)
 
             stats = {**counts, **(dict(db_stats[0]) if db_stats else {})}
@@ -390,10 +400,11 @@ class MonitoringServer:
                     "last_sync_time": stats.get("last_sync_time").isoformat() if stats.get("last_sync_time") else None,
                     "sync_lag": max(0, latest_block - last_indexed) if latest_block else None,
                     "sync_percentage": (last_indexed / latest_block * 100) if latest_block else 0,
-                    "syncing_from_genesis": True
+                    "syncing_from_genesis": bool(stats.get("has_genesis")) if last_indexed >= 0 else settings.start_from_block == 0
                 },
                 "coverage": coverage,
                 "block_finality": block_finality,
+                "observer_identity": json.loads(stats["observer_identity"]) if stats.get("observer_identity") else None,
                 "database": {
                     "total_blocks": stats.get("total_blocks", 0),
                     "total_deployments": stats.get("total_deployments", 0),

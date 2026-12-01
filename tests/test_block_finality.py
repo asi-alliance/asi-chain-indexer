@@ -60,6 +60,7 @@ async def test_hash_rpc_distinguishes_false_from_missing_verdict():
                 service.IsFinalizedResponse(),
             ]
         )
+        client.get_block_availability = AsyncMock(return_value='available')
         client.stub.isFinalized = call
         assert await client.is_block_finalized(block_hash) is False
         assert await client.is_block_finalized(block_hash) is True
@@ -75,15 +76,15 @@ async def test_recent_hash_progresses_while_historical_rpc_is_stalled():
     history_started = asyncio.Event()
     promoted = asyncio.Event()
     tip = 100
-    finalized_height = 0
+    finalized_height = tip
     recent_first = tip - settings.finality_recent_heights + 1
-    history_first = finalized_height + 1
+    history_first = 0
 
     db = AsyncMock()
     db.get_last_indexed_block.return_value = tip
 
     async def execute(sql, *args):
-        if "INSERT INTO indexer_state" in sql:
+        if "next_height" in sql or "INSERT INTO indexer_state" in sql:
             return []
         if "SELECT COUNT(*)" in sql:
             return [{"count": 1}]
@@ -122,16 +123,16 @@ async def test_recent_hash_progresses_while_historical_rpc_is_stalled():
 @pytest.mark.parametrize(
     "tip,finalized_height,recent,want",
     [
-        (100, 0, True, (100 - settings.finality_recent_heights + 1, 100)),
-        (100, 0, False, (1, 100 - settings.finality_recent_heights)),
-        (100, 90, False, None),
-        (100, 90, True, (91, 100)),
+        (100, 0, True, (0, 0)),
+        (100, 0, False, None),
+        (100, 100, False, (0, 100 - settings.finality_recent_heights)),
+        (100, 110, True, (101 - settings.finality_recent_heights, 100)),
         (100, None, False, (0, 100 - settings.finality_recent_heights)),
         (100, None, True, (100 - settings.finality_recent_heights + 1, 100)),
         (-1, None, True, None),
     ],
 )
-def test_sweep_bounds_stop_at_the_finalized_height(tip, finalized_height, recent, want):
+def test_sweeps_cover_the_indexed_prefix_below_the_lfb(tip, finalized_height, recent, want):
     assert sweep_bounds(tip, finalized_height, recent=recent) == want
 
 
@@ -168,3 +169,24 @@ async def test_unexpected_hash_error_is_retryable_without_stalling_the_range():
     assert sum(page.confirmed for page in pages) == 1
     assert sum(page.unavailable for page in pages) == 1
     assert db.updated == ["b"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "availability,negative,unknown,unavailable",
+    [("available", 1, 0, 0), ("pruned", 1, 0, 0), ("unavailable", 1, 0, 0),
+     ("missing", 0, 1, 0), (None, 0, 0, 1)],
+)
+async def test_negative_verdict_requires_observer_metadata(availability, negative, unknown, unavailable):
+    client = GrpcNodeClient()
+    client.stub.isFinalized = AsyncMock(return_value=service.IsFinalizedResponse(isFinalized=False))
+    client.get_block_availability = AsyncMock(return_value=availability)
+    try:
+        db = FakeFinalityDB([(3, "aa" * 32)])
+        pages = [page async for page in recheck_range(db, client, 3, 3)]
+        assert (pages[0].negative, pages[0].unknown, pages[0].unavailable) == (
+            negative, unknown, unavailable,
+        )
+        assert db.updated == []
+    finally:
+        await client.close()

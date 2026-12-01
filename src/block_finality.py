@@ -34,6 +34,7 @@ class FinalityBatch:
     checked: int = 0
     confirmed: int = 0
     negative: int = 0
+    unknown: int = 0
     updated: int = 0
     unavailable: int = 0
 
@@ -41,21 +42,13 @@ class FinalityBatch:
 def sweep_bounds(
     tip: int, finalized_height: Optional[int], *, recent: bool
 ) -> Optional[tuple[int, int]]:
-    """Return the inclusive height range a sweep should cover, or None when idle.
-
-    Rows at or below the observer's last finalized height are terminal: they are
-    either orphans or no longer known to the observer, and another recheck cannot
-    promote them. Both sweeps skip that terminal floor, so an old backlog cannot
-    keep the history pass running forever.
-    """
+    """Split the indexed prefix at the recent window, including rows below the LFB."""
+    if finalized_height is not None:
+        tip = min(tip, finalized_height)
     if tip < 0:
         return None
     split = max(0, tip - settings.finality_recent_heights + 1)
-    floor = 0 if finalized_height is None else max(0, finalized_height + 1)
-    if recent:
-        first, last = max(split, floor), tip
-    else:
-        first, last = floor, split - 1
+    first, last = (split, tip) if recent else (0, split - 1)
     return (first, last) if first <= last else None
 
 
@@ -65,7 +58,11 @@ async def _check_rows(database, client, rows, *, dry_run: bool) -> FinalityBatch
     for row in rows:
         block_hash = row["block_hash"]
         try:
-            if await client.is_block_finalized(block_hash):
+            verdict = await client.is_block_finalized(block_hash)
+            if verdict is None:
+                stats.unknown += 1
+                finality_verdicts.labels("unknown").inc()
+            elif verdict:
                 confirmed.append(block_hash)
                 finality_verdicts.labels("finalized").inc()
             else:
@@ -212,12 +209,14 @@ async def _store_status(database, key: str, summary: dict) -> None:
 
 async def _watch_range(database, client, *, recent: bool, finalized_height) -> None:
     key = STATUS_KEY if recent else HISTORY_STATUS_KEY
+    next_high = None
     while True:
         summary = {
             "scope": "recent" if recent else "history",
             "checked": 0,
             "confirmed": 0,
             "negative": 0,
+            "unknown": 0,
             "promoted": 0,
             "unavailable": 0,
             "remaining": 0,
@@ -232,6 +231,18 @@ async def _watch_range(database, client, *, recent: bool, finalized_height) -> N
             bounds = sweep_bounds(tip, lfb, recent=recent)
             if bounds is not None:
                 first, last = bounds
+                if not recent:
+                    if next_high is None:
+                        saved = await database.execute_raw(
+                            "SELECT value::jsonb->>'next_height' AS height FROM indexer_state WHERE key=$1",
+                            key,
+                        )
+                        if saved and saved[0]["height"] is not None:
+                            next_high = int(saved[0]["height"])
+                    if next_high is not None:
+                        last = min(last, next_high)
+                    first = max(first, last - SCAN_HEIGHTS + 1)
+                    summary["next_height"] = first - 1 if first else None
                 summary["from_height"], summary["to_height"] = first, last
                 async for page in recheck_range(
                     database, client, first, last, descending=True
@@ -239,12 +250,14 @@ async def _watch_range(database, client, *, recent: bool, finalized_height) -> N
                     summary["checked"] += page.checked
                     summary["confirmed"] += page.confirmed
                     summary["negative"] += page.negative
+                    summary["unknown"] += page.unknown
                     summary["promoted"] += page.updated
                     summary["unavailable"] += page.unavailable
                     await asyncio.sleep(max(1, settings.sync_interval))
                 summary["remaining"] = await pending_count(database, first, last)
             summary["updated_at"] = utc_now().isoformat()
             await _store_status(database, key, summary)
+            next_high = summary.get("next_height")
             logger.info("Block finality sweep", **summary)
         except Exception:
             logger.exception("Block finality sweep failed", recent=recent)
@@ -255,7 +268,7 @@ async def watch_block_finality(database, client, finalized_height=None) -> None:
     """Run the recent and historical sweeps until cancelled.
 
     ``finalized_height`` is the observer's last finalized height, supplied by the
-    sync loop. It lets both sweeps stop retrying terminal rows below that height.
+    sync loop and caps reads when the observer is behind the stored cursor.
     """
     async with asyncio.TaskGroup() as tasks:
         for recent in (True, False):

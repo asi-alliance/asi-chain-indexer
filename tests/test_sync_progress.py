@@ -228,3 +228,44 @@ async def test_ambiguous_summary_allows_sync_only_after_block_processing(
         processed_block = indexer._process_block.call_args.args[0]
         transfer = processed_block["deploys"][0]["transfers"][0]
         assert transfer["amountRaw"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("anchor", [20, 200])
+async def test_fresh_cursor_cannot_skip_a_restored_observers_missing_prefix(monkeypatch, anchor):
+    from src.block_indexer import ObserverStartUnavailable
+
+    database = FakeDatabase()
+    database.last_indexed = -1
+    monkeypatch.setattr("src.block_indexer.db", database)
+    monkeypatch.setattr("src.block_indexer.settings.start_from_block", 0)
+    monkeypatch.setattr("src.block_indexer.settings.batch_size", 50)
+    indexer = BlockIndexer()
+    indexer.client = AsyncMock()
+    indexer.client.get_last_finalized_block.return_value = {"blockNumber": 250}
+
+    def page(first, last):
+        blocks = [{"blockNumber": i} for i in range(max(first, anchor), last + 1)]
+        return BlocksByHeightPage(blocks=blocks, pruned=[], unavailable=[])
+
+    indexer.client.get_blocks_by_height.side_effect = page
+    with pytest.raises(ObserverStartUnavailable, match=f"set START_FROM_BLOCK={anchor}"):
+        await indexer._sync_blocks()
+    assert database.set_calls == []
+
+
+def test_retention_alert_uses_cursor_headroom_independently_of_lag(monkeypatch):
+    from unittest.mock import Mock
+    from prometheus_client import REGISTRY
+    from src.alerts import AlertKind
+
+    alerts = Mock()
+    indexer = BlockIndexer(alerts=alerts)
+    monkeypatch.setattr("src.block_indexer.settings.retention_alert_blocks", 50)
+    indexer._track_retention(200, 250)
+    alerts.notify.assert_not_called()
+    indexer._track_retention(200, 249)
+    assert alerts.notify.call_args.args[0].kind is AlertKind.RETENTION_MARGIN_LOW
+    assert REGISTRY.get_sample_value("indexer_retention_margin_blocks") == 49
+    indexer._track_retention(250, 249)
+    assert REGISTRY.get_sample_value("indexer_retention_margin_blocks") == -1

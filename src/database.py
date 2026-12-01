@@ -116,6 +116,22 @@ class Database:
         async with self.pool.acquire() as conn:
             await conn.execute(query, str(block_number))
 
+    async def record_observer_identity(self, identity: str) -> None:
+        await self.execute_raw(
+            """
+            INSERT INTO indexer_state AS state (key, value, updated_at)
+            VALUES ('observer_identity',
+                    jsonb_build_object('current', $1::text, 'previous', NULL)::text, NOW())
+            ON CONFLICT (key) DO UPDATE SET
+                value = jsonb_build_object('current', $1::text,
+                                           'previous', state.value::jsonb->>'current',
+                                           'changed_at', NOW())::text,
+                updated_at = NOW()
+            WHERE state.value::jsonb->>'current' IS DISTINCT FROM $1::text
+            """,
+            identity,
+        )
+
     async def get_block_coverage(self) -> dict:
         """Read the bounded ledger of permanently pruned bodies."""
         async with self.pool.acquire() as conn:
