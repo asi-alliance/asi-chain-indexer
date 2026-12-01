@@ -38,6 +38,7 @@ All notable changes to the ASI-Chain Indexer project will be documented in this 
 - 🔄 **sqlalchemy 2.0.31 → 2.1.8** — pinned with the `[asyncio]` extra because 2.1 no longer pulls `greenlet` in as a default dependency while `src/database.py` uses the asyncio extension. `declarative_base` is imported from `sqlalchemy.orm`, as `sqlalchemy.ext.declarative` is deprecated.
 - 🔄 **structlog 24.2.0 → 26.1.0, prometheus-client 0.20.0 → 0.26.0, click 8.1.7 → 8.5.1** — logging, metrics and CLI libraries brought to their current releases; no API changes were required.
 - 🔄 **pycryptodome 3.20.0 → 4.4.0** — the only use is `Crypto.Hash.keccak` in `src/addr.py`, covered by the address derivation tests.
+- **Observer retention requirements** — the README now states how a complete history is obtained from a node that deletes finalized block bodies: an archive observer (`casper.enable-block-store-gc = false`, with history pruning off when replay-derived transfers matter) or an indexer started at genesis and kept inside the node's retention window (335 heights with the shipped defaults, swept every 5 minutes). It also explains why an observer restored above genesis pins the cursor until `START_FROM_BLOCK` matches its earliest known height, and that the default `LAG_ALERT_BLOCKS` of 500 is deeper than that window. [Issue #72](https://github.com/asi-alliance/asi-chain-indexer/issues/72).
 
 ### Removed
 - ❌ **`tenacity`, `aiohttp-cors`** — unused runtime pins; retries live in `src/resilience.py`. Alembic 1.20.1 is now used by the explicit migration commands.
