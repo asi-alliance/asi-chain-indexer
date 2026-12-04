@@ -52,3 +52,21 @@ Select `NODE_PROTOCOL_PROFILE=cost-accounted-rho` for cost-accounting generation
 Docker builds, and runtime. The existing migrations, including 004, also apply.
 This profile adds no database migration. Unset recursive signature messages retain
 presence checks. A profile change requires regenerated bindings and a rebuilt image.
+
+## ca-canary
+
+The six definitions in `ca-canary/` are byte-preserved copies from merged node
+[`9593b72777031d86d6d9a182da346dc136c5c389`](https://github.com/F1R3FLY-io/f1r3node-rust/tree/9593b72777031d86d6d9a182da346dc136c5c389/models/src).
+Select `NODE_PROTOCOL_PROFILE=ca-canary` for generation, builds and runtime.
+The profile uses the existing uint256 monetary decoder and signature-based deploy
+identity. It does not use the old cost-accounted-rho authorization or deploy-ID fields.
+The existing database migrations apply; this profile adds no database migration.
+
+Protocol 7 does not provide non-genesis replay reports at this pin. The node's
+receipt endpoint supplies execution outcome and event count, but no native-transfer
+addresses, amounts or phase-marked events. The indexer therefore retains its
+existing retry behavior when reports are unavailable. It must not infer successful
+transfers from terms, receipts, fees or an empty compact transfer list.
+Full transfer-history ingestion requires an upstream API for canonical execution
+events or equivalent authoritative native movements, including execution identity
+and finality. Selecting this profile alone does not complete that live acceptance.

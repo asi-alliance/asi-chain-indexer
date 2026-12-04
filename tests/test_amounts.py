@@ -202,7 +202,7 @@ async def test_precision_checked_against_node_metadata(actual, expected, valid):
         if actual is None
         else {"nativeTokenSymbol": "ASI", "nativeTokenDecimals": actual}
     )
-    if PROFILE == "uint256":
+    if PROFILE in ("uint256", "ca-canary"):
         metadata["minPhloPrice"] = "1"
     response = service.StatusResponse(status=common.Status(**metadata))
     client = GrpcNodeClient.__new__(GrpcNodeClient)

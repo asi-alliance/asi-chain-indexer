@@ -22,7 +22,7 @@ from test_native_transfer_lifecycle import ledger  # noqa: F401
 from test_node_exact_api import BLOCK_HASH, DEPLOY_ID
 from test_transfer_reports import payment, report
 
-uint256 = pytest.mark.skipif(PROFILE != "uint256", reason="uint256 wire profile")
+uint256 = pytest.mark.skipif(PROFILE not in ("uint256", "ca-canary"), reason="uint256 wire profile")
 
 
 def test_profile_rejects_unknown_names():
@@ -33,7 +33,7 @@ def test_profile_rejects_unknown_names():
 def test_bindings_cannot_be_reused_with_another_runtime_profile():
     env = {
         **os.environ,
-        "NODE_PROTOCOL_PROFILE": "classic" if PROFILE == "uint256" else "uint256",
+        "NODE_PROTOCOL_PROFILE": "classic" if PROFILE in ("uint256", "ca-canary") else "uint256",
     }
     result = subprocess.run(
         [sys.executable, "-c", "import src.grpc_node_client"],
@@ -127,8 +127,8 @@ async def test_wrong_node_profile_is_rejected_at_startup():
     status = schema.message_type.add(name="Status")
     field = status.field.add(
         name="minPhloPrice",
-        number=7 if PROFILE == "uint256" else 18,
-        type=3 if PROFILE == "uint256" else 9,
+        number=7 if PROFILE in ("uint256", "ca-canary") else 18,
+        type=3 if PROFILE in ("uint256", "ca-canary") else 9,
         label=1,
     )
     pool = descriptor_pool.DescriptorPool()

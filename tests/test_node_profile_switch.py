@@ -21,13 +21,13 @@ def opposite_money(message, classic_number, uint256_number, *, binary=False):
     money.field.add(
         name="value",
         label=1,
-        number=classic_number if PROFILE == "uint256" else uint256_number,
-        type=3 if PROFILE == "uint256" else (12 if binary else 9),
+        number=classic_number if PROFILE in ("uint256", "ca-canary") else uint256_number,
+        type=3 if PROFILE in ("uint256", "ca-canary") else (12 if binary else 9),
     )
     pool = descriptor_pool.DescriptorPool()
     pool.Add(schema)
     other = message_factory.GetMessageClass(pool.FindMessageTypeByName("Money"))
-    value = 1 if PROFILE == "uint256" else (bytes(31) + b"\x01" if binary else "1")
+    value = 1 if PROFILE in ("uint256", "ca-canary") else (bytes(31) + b"\x01" if binary else "1")
     return type(message).FromString(
         message.SerializeToString() + other(value=value).SerializeToString()
     )
@@ -48,7 +48,7 @@ def test_mixed_monetary_profiles_are_rejected_even_with_valid_current_fields(
 ):
     module = casper if binary else common
     value = (1).to_bytes(32, "big") if binary else "1"
-    message = getattr(module, name)(**{field: value if PROFILE == "uint256" else 1})
+    message = getattr(module, name)(**{field: value if PROFILE in ("uint256", "ca-canary") else 1})
     with pytest.raises(ValueError, match="schema"):
         _to_dict(opposite_money(message, old, new, binary=binary))
     # The selected field number with an incompatible wire type is equally unsafe.
@@ -60,8 +60,8 @@ def test_mixed_monetary_profiles_are_rejected_even_with_valid_current_fields(
 @asynccontextmanager
 async def switching_node(damage):
     state = SimpleNamespace(wrong=False)
-    price = "10" if PROFILE == "uint256" else 10
-    stake = "100" if PROFILE == "uint256" else 100
+    price = "10" if PROFILE in ("uint256", "ca-canary") else 10
+    stake = "100" if PROFILE in ("uint256", "ca-canary") else 100
 
     def light():
         bond = common.BondInfo(validator="validator", stake=stake)
@@ -98,7 +98,7 @@ async def switching_node(damage):
 
     async def pending(request, context):
         deploy = casper.DeployDataProto(
-            phloPrice=(10).to_bytes(32, "big") if PROFILE == "uint256" else 10
+            phloPrice=(10).to_bytes(32, "big") if PROFILE in ("uint256", "ca-canary") else 10
         )
         if state.wrong:
             deploy = opposite_money(deploy, 7, 15, binary=True)

@@ -57,7 +57,7 @@ def _transfer_to_dict(message) -> Dict[str, Any]:
                 amount_raw_length=len(message.amountRaw),
             )
             raw = None
-    elif PROFILE == "uint256" or message.amount == -1:
+    elif PROFILE in ("uint256", "ca-canary") or message.amount == -1:
         # Missing uint256 data, or an ambiguous legacy -1 sentinel, stays unknown.
         raw = None
     else:
@@ -92,7 +92,7 @@ def _require_monetary_profile(message):
 
 
 def _field_value(field, value):
-    if PROFILE == "uint256":
+    if PROFILE in ("uint256", "ca-canary"):
         name = (field.containing_type.name, field.name)
         if name in {("BondInfo", "stake"), ("DeployInfo", "phloPrice"),
                     ("Status", "minPhloPrice")}:

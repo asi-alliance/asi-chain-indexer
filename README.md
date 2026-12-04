@@ -99,10 +99,13 @@ Select the wire contract explicitly with `NODE_PROTOCOL_PROFILE`:
 | `classic` (default) | [#896 at 92903a1](https://github.com/F1R3FLY-io/f1r3node-rust/commit/92903a1d81c49fa0a035fb7ee729002e38428280) | Legacy int64 stakes/prices; exact transfer negotiation and authoritative `amountRaw` |
 | `uint256` | [merged #881 at 6233501](https://github.com/F1R3FLY-io/f1r3node-rust/commit/6233501064492d0cac9c7ebc598daf70c501a215) | Decimal-string stakes/prices/`amountRaw`; 32-byte big-endian pending deploy prices; no exact-transfer flags |
 | `cost-accounted-rho` | [Previous handoff at 1b5a92f](https://github.com/F1R3FLY-io/f1r3node-rust/commit/1b5a92f13ca7e23605150aa66fd795a36a7ae8f1) | Funded offers, canonical pending IDs, separate parameter tags, int64 transfer summaries |
+| `ca-canary` | [Merged protocol 7 at 9593b7277](https://github.com/F1R3FLY-io/f1r3node-rust/commit/9593b72777031d86d6d9a182da346dc136c5c389) | Decimal-string stakes/prices/amounts; 32-byte pending prices; signature-based identity |
 
-For this cost-accounting branch, set `NODE_PROTOCOL_PROFILE=cost-accounted-rho`
-at build time and runtime. Read [the protocol guide](protos/README.md) for the schema boundaries.
-The next node pin and live combined acceptance remain pending.
+For the migrated canary target, set `NODE_PROTOCOL_PROFILE=ca-canary` at build
+time and runtime. Read [the protocol guide](protos/README.md#ca-canary) for the
+schema and live-acceptance boundaries. Protocol 7 currently has no supported
+non-genesis execution report for transfer-history ingestion; such blocks retry
+without advancing the cursor. Existing profiles remain available.
 
 This includes the exact-transfer and replay-history hardening from
 [#22](https://github.com/asi-alliance/asi-chain-indexer/pull/22). Missing or malformed

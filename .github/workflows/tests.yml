@@ -20,7 +20,7 @@ jobs:
     timeout-minutes: 10
     strategy:
       matrix:
-        profile: [classic, uint256, cost-accounted-rho]
+        profile: [classic, uint256, cost-accounted-rho, ca-canary]
     env:
       NODE_PROTOCOL_PROFILE: ${{ matrix.profile }}
     steps:

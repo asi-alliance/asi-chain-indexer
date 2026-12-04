@@ -12,12 +12,12 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--profile",
-        choices=("classic", "uint256", "cost-accounted-rho"),
+        choices=("classic", "uint256", "cost-accounted-rho", "ca-canary"),
         default=os.environ.get("NODE_PROTOCOL_PROFILE", "classic"),
     )
     parser.add_argument("--output", type=Path, default=Path("src/grpc_stubs"))
     args = parser.parse_args()
-    if args.profile not in ("classic", "uint256", "cost-accounted-rho"):
+    if args.profile not in ("classic", "uint256", "cost-accounted-rho", "ca-canary"):
         parser.error("unknown NODE_PROTOCOL_PROFILE")
     source = Path("protos") / ("" if args.profile == "classic" else args.profile)
     args.output.mkdir(parents=True, exist_ok=True)

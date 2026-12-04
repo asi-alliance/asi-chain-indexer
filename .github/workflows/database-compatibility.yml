@@ -16,7 +16,7 @@ jobs:
     timeout-minutes: 20
     strategy:
       matrix:
-        profile: [classic, uint256, cost-accounted-rho]
+        profile: [classic, uint256, cost-accounted-rho, ca-canary]
     env:
       NODE_PROTOCOL_PROFILE: ${{ matrix.profile }}
       COMPOSE_PROJECT_NAME: indexer-dependency-ci

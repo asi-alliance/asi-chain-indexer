@@ -57,7 +57,7 @@ async def node_api(
     transfer = common.TransferInfo(
         fromAddr="sender",
         toAddr="receiver",
-        **({"amount": raw if representable else -1} if PROFILE != "uint256" else {}),
+        **({"amount": raw if representable else -1} if PROFILE not in ("uint256", "ca-canary") else {}),
         success=0 < raw <= MAX_AMOUNT,
         failReason="" if 0 < raw <= MAX_AMOUNT else "Rejected amount",
     )
@@ -70,7 +70,7 @@ async def node_api(
             bonds=[
                 common.BondInfo(
                     validator="validator",
-                    stake=MAX_INT64 if PROFILE != "uint256" else str(MAX_INT64),
+                    stake=MAX_INT64 if PROFILE not in ("uint256", "ca-canary") else str(MAX_INT64),
                 )
             ],
         ),
@@ -79,7 +79,7 @@ async def node_api(
                 sig=DEPLOY_ID,
                 term=term,
                 phloLimit=MAX_INT64,
-                phloPrice=7 if PROFILE != "uint256" else "7",
+                phloPrice=7 if PROFILE not in ("uint256", "ca-canary") else "7",
                 cost=2**53 + 1,
                 transfersAvailable=available,
                 transfers=[transfer] if available else [],
