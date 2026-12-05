@@ -149,10 +149,10 @@ Before restarting indexing, verify:
   their actual roles and authentication.
 
 Start the metrics sidecar and confirm `psql --version` reports 18.x and
-`refresh_network_metrics_buckets` succeeds. Then start the indexer using its
-previous configuration. Check DB connections, `/health`, `/ready`, cursor
-advancement, recent finalized blocks, transfers and the explorer data path before
-ending maintenance mode. The opt-in `tests/test_hasura_stack.py` writes synthetic
+`refresh_network_metrics_buckets` and `refresh_network_tps_seconds` succeed. Then
+start the indexer using its previous configuration. Check DB connections, `/health`,
+`/ready`, cursor advancement, recent finalized blocks, transfers and the explorer
+data path before ending maintenance mode. The opt-in `tests/test_hasura_stack.py` writes synthetic
 rows and is for disposable rehearsal/CI databases only, never the live database.
 
 ## 5. Rollback
