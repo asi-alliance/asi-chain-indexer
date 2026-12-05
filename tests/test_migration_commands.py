@@ -85,7 +85,7 @@ async def test_empty_upgrade_and_repeat_do_not_replay_sql(isolated):
     for _ in range(2):
         code, _, error = await cli(url, "upgrade")
         assert code == 0, error
-        assert await conn.fetchval("SELECT version_num FROM alembic_version") == "008"
+        assert await conn.fetchval("SELECT version_num FROM alembic_version") == "009"
     assert (
         await conn.fetchval(
             "SELECT data_type FROM information_schema.columns "
@@ -100,10 +100,10 @@ async def test_empty_upgrade_and_repeat_do_not_replay_sql(isolated):
         )
         == "0"
     )
-    assert await cli(url, "status") == (0, "008\n", "")
+    assert await cli(url, "status") == (0, "009\n", "")
 
 
-@pytest.mark.parametrize("revision", range(9))
+@pytest.mark.parametrize("revision", range(10))
 @pytest.mark.asyncio
 async def test_adoption_and_upgrade_preserve_history_and_repair_flag(
     isolated, revision
@@ -124,7 +124,7 @@ async def test_adoption_and_upgrade_preserve_history_and_repair_flag(
     assert await conn.fetchrow("SELECT amount_dust,amount_asi FROM transfers") == before
     code, _, error = await cli(url, "upgrade")
     assert code == 0, error
-    assert await conn.fetchval("SELECT version_num FROM alembic_version") == "008"
+    assert await conn.fetchval("SELECT version_num FROM alembic_version") == "009"
     assert await conn.fetchrow("SELECT amount_dust,amount_asi FROM transfers") == before
     assert await conn.fetchval("SELECT token_decimals FROM transfers") == 8
     assert await conn.fetchval("SELECT count(*) FROM blocks") == 1
@@ -402,8 +402,103 @@ async def test_005_upgrade_replaces_failing_network_metrics_on_tracked_004(isola
     assert (await cli(url, "adopt", "--revision", "004"))[0] == 0
     code, _, error = await cli(url, "upgrade")
     assert code == 0, error
-    assert await cli(url, "status") == (0, "008\n", "")
+    assert await cli(url, "status") == (0, "009\n", "")
     assert len(await network_metrics(conn)) == 6
+
+
+async def peak_tps(conn, hours=1, window=1):
+    return await conn.fetch("SELECT * FROM get_peak_tps($1, $2)", hours, window)
+
+
+@pytest.mark.asyncio
+async def test_peak_tps_returns_zero_without_data(isolated):
+    conn, url = isolated
+    code, _, error = await cli(url, "upgrade")
+    assert code == 0, error
+    rows = await peak_tps(conn)
+    assert len(rows) == 1
+    assert rows[0]["peak_tps"] == 0
+    assert rows[0]["window_start"] is None
+    assert rows[0]["window_end"] is None
+    assert rows[0]["deployments_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_peak_tps_uses_per_second_rollup_and_range(isolated):
+    conn, url = isolated
+    code, _, error = await cli(url, "upgrade")
+    assert code == 0, error
+    base = 1762770000000
+    await conn.execute(
+        """
+        INSERT INTO blocks(block_hash,block_number,timestamp,proposer,finalization_status)
+        VALUES ('peak-block',1,$1,'validator','finalized');
+        """,
+        base + 2_000,
+    )
+    values = []
+    for index in range(10):
+        values.append((f"old-{index}", base - 2 * 3600 * 1000))
+    for index in range(3):
+        values.append((f"recent-a-{index}", base))
+    for index in range(5):
+        values.append((f"recent-b-{index}", base + 1_000))
+    values.append(("recent-c", base + 2_000))
+    await conn.executemany(
+        """INSERT INTO deployments(deploy_id,block_hash,block_number,deployer,
+                                   deployer_address,term,timestamp,sig)
+           VALUES ($1,'peak-block',1,'k','a','t',$2,$1)""",
+        values,
+    )
+    await conn.execute("SELECT refresh_network_tps_seconds(0, 10)")
+
+    recent = await peak_tps(conn, 1, 1)
+    assert len(recent) == 1
+    assert recent[0]["deployments_count"] == 5
+    assert float(recent[0]["peak_tps"]) == 5.0
+    assert recent[0]["window_start"] == datetime.fromtimestamp(
+        (base + 1_000) / 1000, timezone.utc
+    )
+    assert recent[0]["window_end"] == datetime.fromtimestamp(
+        (base + 2_000) / 1000, timezone.utc
+    )
+
+    all_time = await peak_tps(conn, 0, 1)
+    assert all_time[0]["deployments_count"] == 10
+    assert float(all_time[0]["peak_tps"]) == 10.0
+
+    minute = await peak_tps(conn, 1, 60)
+    assert minute[0]["deployments_count"] == 9
+    assert float(minute[0]["peak_tps"]) == 0.15
+    assert minute[0]["window_seconds"] == 60
+
+    # A short rebuild window picks up late-indexed deploys and removed rows.
+    await conn.execute(
+        """INSERT INTO deployments(deploy_id,block_hash,block_number,deployer,
+                                   deployer_address,term,timestamp,sig)
+           VALUES ('late','peak-block',1,'k','a','t',$1,'late')""",
+        base + 1_000,
+    )
+    await conn.execute("SELECT refresh_network_tps_seconds(0, 10)")
+    after_insert = await peak_tps(conn, 1, 1)
+    assert after_insert[0]["deployments_count"] == 6
+    await conn.execute("DELETE FROM deployments WHERE deploy_id='late'")
+    await conn.execute("SELECT refresh_network_tps_seconds(0, 10)")
+    after_delete = await peak_tps(conn, 1, 1)
+    assert after_delete[0]["deployments_count"] == 5
+
+
+@pytest.mark.asyncio
+async def test_peak_tps_rejects_invalid_arguments(isolated):
+    conn, url = isolated
+    code, _, error = await cli(url, "upgrade")
+    assert code == 0, error
+    with pytest.raises(asyncpg.PostgresError, match="p_window_seconds"):
+        await conn.fetch("SELECT * FROM get_peak_tps(1, 0)")
+    with pytest.raises(asyncpg.PostgresError, match="p_range_hours"):
+        await conn.fetch("SELECT * FROM get_peak_tps(-1, 1)")
+    with pytest.raises(asyncpg.PostgresError, match="p_rebuild_minutes"):
+        await conn.execute("SELECT refresh_network_tps_seconds(0, 0)")
 
 
 LIFECYCLE_ROWS = """
@@ -450,7 +545,7 @@ async def test_006_upgrade_keeps_lifecycle_rows_and_drops_self_aliases(isolated)
     assert (await cli(url, "adopt", "--revision", "005"))[0] == 0
     code, _, error = await cli(url, "upgrade")
     assert code == 0, error
-    assert await cli(url, "status") == (0, "008\n", "")
+    assert await cli(url, "status") == (0, "009\n", "")
     assert await lifecycle(conn) == before
     assert await conn.fetch(
         "SELECT result_id, call_id FROM native_transfer_result_aliases"
@@ -721,7 +816,7 @@ async def test_007_upgrade_drops_duplicate_transfer_address_indexes(isolated):
     assert (await cli(url, "adopt", "--revision", "006"))[0] == 0
     code, _, error = await cli(url, "upgrade")
     assert code == 0, error
-    assert await cli(url, "status") == (0, "008\n", "")
+    assert await cli(url, "status") == (0, "009\n", "")
     assert await address_indexes(conn) == {
         "from_address": ["idx_transfers_from"],
         "to_address": ["idx_transfers_to"],

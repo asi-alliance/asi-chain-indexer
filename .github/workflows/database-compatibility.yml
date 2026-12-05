@@ -63,7 +63,7 @@ jobs:
           docker compose exec -T metrics-cron sh -ec '
             psql --version | grep "(PostgreSQL) 18\."
             psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c \
-              "SELECT public.refresh_network_metrics_buckets(168, 300);"
+              "SELECT public.refresh_network_metrics_buckets(168, 300); SELECT public.refresh_network_tps_seconds(720, 10);"
           '
       - name: Diagnostics
         if: failure()
