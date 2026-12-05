@@ -103,9 +103,10 @@ Select the wire contract explicitly with `NODE_PROTOCOL_PROFILE`:
 
 For the migrated canary target, set `NODE_PROTOCOL_PROFILE=ca-canary` at build
 time and runtime. Read [the protocol guide](protos/README.md#ca-canary) for the
-schema and live-acceptance boundaries. Protocol 7 currently has no supported
-non-genesis execution report for transfer-history ingestion; such blocks retry
-without advancing the cursor. Existing profiles remain available.
+schema and live-acceptance boundaries. The decoder accepts protocol-7 native-wallet
+calls from canonical execution reports. The pinned node still needs the upstream
+reporting repair; unavailable reports retry without advancing the cursor. Existing
+profiles remain available.
 
 This includes the exact-transfer and replay-history hardening from
 [#22](https://github.com/asi-alliance/asi-chain-indexer/pull/22). Missing or malformed

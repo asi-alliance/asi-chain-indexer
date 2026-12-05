@@ -1,9 +1,12 @@
 """Native invocations and results from phase-marked observer replay traces."""
 
 from collections import defaultdict
+import hashlib
 import json
 
+from src.addr import public_key_to_asi_address
 from src.amounts import amount
+from src.config import settings
 
 TRANSFER_CHANNEL = "72d0f333c719323406901bca34c2935e4d92c31402fa80a2c273422e923af550"
 
@@ -12,14 +15,14 @@ class ReportUnavailable(ValueError):
     pass
 
 
-def private_name(par):
+def private_name(par, length=32):
     if not isinstance(par, dict) or par.get("exprs") or par.get("bundles"):
         return None
     names = par.get("unforgeables", [])
     if len(names) != 1:
         return None
     data = names[0].get("unf_instance", {}).get("GPrivateBody", {}).get("id")
-    if not isinstance(data, list) or len(data) != 32:
+    if not isinstance(data, list) or len(data) != length:
         return None
     return bytes(data).hex()
 
@@ -48,6 +51,66 @@ def signed_integer(par):
     if "GBigInt" in expr and isinstance(expr["GBigInt"], list):
         return int.from_bytes(bytes(expr["GBigInt"]), "big", signed=True)
     raise ReportUnavailable("Unsupported native transfer amount in replay trace")
+
+
+def wallet_owner(par):
+    def sized(value):
+        return len(value).to_bytes(4, "big") + value
+
+    pending, components = [par], []
+    while pending:
+        value = pending.pop()
+        expr = expression(value)
+        if "ETupleBody" in expr:
+            items = expr["ETupleBody"].get("ps", [])
+            if not items:
+                return None
+            pending.extend(items)
+            continue
+        address = expr.get("GString")
+        names = value.get("unforgeables", []) if isinstance(value, dict) else []
+        if len(names) == 1 and not expr and not value.get("bundles"):
+            name = names[0].get("unf_instance", {})
+            key = name.get("GDeployerIdBody", {}).get("public_key")
+            if isinstance(key, list):
+                try:
+                    address = public_key_to_asi_address(bytes(key).hex())
+                except ValueError:
+                    return None
+            slot = name.get("GPrivateBody", {}).get("id")
+            if isinstance(slot, list):
+                components.append((b"\x02" + sized(bytes(slot)), None))
+                continue
+        if not isinstance(address, str):
+            return None
+        components.append((b"\x01" + sized(address.encode()), address))
+    if len(components) == 1:
+        owner, address = components[0]
+        if address is not None:
+            return address
+    else:
+        owner = b"\x03" + len(components).to_bytes(4, "big")
+        owner += b"".join(sized(value) for value, _ in sorted(components))
+    digest = hashlib.blake2b(
+        b"f1r3fly/rev-stack/wallet/v1" + owner, digest_size=32
+    ).hexdigest()
+    return "wallet:" + digest
+
+
+def native_wallet_transfer(pars):
+    if len(pars) != 3 or channel_key(pars[2]) is None:
+        raise ReportUnavailable("Unsupported native wallet arguments")
+    if expression(pars[0]).get("GString") != "transfer":
+        return None
+    args = expression(pars[1]).get("ETupleBody", {}).get("ps", [])
+    if len(args) != 3:
+        raise ReportUnavailable("Unsupported native transfer arguments")
+    return {
+        "from_address": wallet_owner(args[0]),
+        "to_address": wallet_owner(args[1]),
+        "amount": signed_integer(args[2]),
+        "return_channel": channel_key(pars[2]),
+    }
 
 
 def deploy_events(deploy_report):
@@ -79,18 +142,32 @@ def deploy_events(deploy_report):
             native = any(
                 private_name(channel) == TRANSFER_CHANNEL for channel in channels
             )
+            canary = settings.node_protocol_profile == "ca-canary" and any(
+                private_name(channel, length=1) == "45" for channel in channels
+            )
             if phase == "REPORT_PHASE_UNSPECIFIED":
-                if native:
+                if native or canary:
                     raise ReportUnavailable("Unmarked native transfer in replay report")
                 continue
-            if native:
+            if native or canary:
                 produces = comm.get("produces", [])
                 if len(channels) != 1 or len(produces) != 1:
                     raise ReportUnavailable("Malformed native transfer COMM")
                 pars = (produces[0].get("data") or {}).get("pars", [])
-                if len(pars) != 6 or channel_key(pars[5]) is None:
-                    raise ReportUnavailable("Unsupported native transfer arguments")
-                ret = channel_key(pars[5])
+                if canary:
+                    call = native_wallet_transfer(pars)
+                    if call is None:
+                        continue
+                else:
+                    if len(pars) != 6 or channel_key(pars[5]) is None:
+                        raise ReportUnavailable("Unsupported native transfer arguments")
+                    call = {
+                        "from_address": expression(pars[0]).get("GString"),
+                        "to_address": expression(pars[2]).get("GString"),
+                        "amount": signed_integer(pars[3]),
+                        "return_channel": channel_key(pars[5]),
+                    }
+                ret = call["return_channel"]
                 if phase != "REPORT_PHASE_USER":
                     observations.append(("fee", {"return_channel": ret}))
                 else:
@@ -99,10 +176,7 @@ def deploy_events(deploy_report):
                             "call",
                             {
                                 "event_index": call_index,
-                                "from_address": expression(pars[0]).get("GString"),
-                                "to_address": expression(pars[2]).get("GString"),
-                                "amount": signed_integer(pars[3]),
-                                "return_channel": ret,
+                                **call,
                             },
                         )
                     )

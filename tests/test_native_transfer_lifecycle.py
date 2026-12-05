@@ -19,9 +19,47 @@ from src.monitoring import MonitoringServer
 from src.native_transfers import reconcile_block, reconcile_completed_duplicates
 from src.transfer_reports import ReportUnavailable, block_events
 from test_transfer_reports import expr, payment, report
+from test_canary_transfer_reports import native_payment, native_report
 from test_node_exact_api import BLOCK_HASH, DEPLOY_ID, node_api
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_canary_native_calls_survive_restart_without_duplicate_transfers(ledger, monkeypatch):
+    monkeypatch.setattr("src.transfer_reports.settings.node_protocol_profile", "ca-canary")
+    call, reply = native_payment(2**53 + 1)
+    await ledger.add(1, "origin", [("start", native_report([call]))])
+    assert await ledger.conn.fetchval("SELECT count(*) FROM transfers") == 0
+    assert await ledger.conn.fetchval("SELECT status FROM native_transfer_lifecycle") == "pending"
+    ledger.indexer.__dict__.update(BlockIndexer().__dict__)
+    ledger.indexer.client = SimpleNamespace(get_block_report=AsyncMock())
+    details, _ = await ledger.add(2, "finish", [("finish", native_report([reply]))], ["origin"])
+    await ledger.indexer._process_block(details)
+    assert await ledger.conn.fetchval("SELECT amount_dust FROM transfers") == 2**53 + 1
+    assert await ledger.conn.fetchval("SELECT count(*) FROM transfers") == 1
+    assert await ledger.conn.fetchval("SELECT status FROM native_transfer_lifecycle") == "completed"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_canary_native_custody_and_failures_are_persisted_exactly(ledger, monkeypatch):
+    from test_transfer_reports import name
+
+    monkeypatch.setattr("src.transfer_reports.settings.node_protocol_profile", "ca-canary")
+    slot = name("ab" * 32)
+    await ledger.add(1, "deposit", [("deposit", native_report(native_payment(42, recipient=slot)))])
+    await ledger.add(2, "release", [("release", native_report(native_payment(7, sender=slot)))], ["deposit"])
+    await ledger.add(3, "rejected", [("rejected", native_report(native_payment(1000, False)))], ["release"])
+    await ledger.add(4, "rollback", [("rollback", native_report(native_payment(42), errored=True))], ["rejected"])
+    rows = await ledger.conn.fetch("SELECT from_address, to_address, amount_dust FROM transfers ORDER BY block_number")
+    assert len(rows) == 2
+    assert rows[0]["to_address"] == rows[1]["from_address"]
+    assert rows[0]["to_address"].startswith("wallet:")
+    assert [row["amount_dust"] for row in rows] == [42, 7]
+    assert await ledger.conn.fetchval("SELECT count(*) FROM native_transfer_calls") == 3
+    assert await ledger.conn.fetchval("SELECT count(*) FROM native_transfer_results WHERE NOT success") == 1
 
 
 @pytest_asyncio.fixture

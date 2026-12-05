@@ -70,3 +70,24 @@ transfers from terms, receipts, fees or an empty compact transfer list.
 Full transfer-history ingestion requires an upstream API for canonical execution
 events or equivalent authoritative native movements, including execution identity
 and finality. Selecting this profile alone does not complete that live acceptance.
+
+The canary decoder accepts phase-marked canonical reports for the native
+`rho:rev:wallet` interface: fixed private channel byte `69`, method `"transfer"`,
+the tuple `(payer, recipient, amount)`, and a result channel. Only a successful
+result from a committed user execution creates a ledger movement. Rejected calls,
+pending calls, later results, rollback and retry use the existing lifecycle logic.
+Other wallet commands and settlement charges do not become user transfers.
+
+Deployer IDs resolve to the existing ASI address format. Custody slots and compound
+owners use `wallet:<hex>` identifiers, where the hex value is the node's canonical
+wallet-channel hash. These identify native wallets; they are not base58 addresses
+accepted by the address-balance endpoint. This distinction prevents a bridge's
+private-name wallet from being confused with an address derived from that name.
+The decoder needs no database migration.
+
+Local verification used the cached test runtime with freshly generated bindings:
+292 tests passed with PostgreSQL 18.6 and Hasura 2.51.4; 59 tests for other profiles
+were skipped. Unit regression runs passed 201 classic, 185 uint256, and 178
+cost-accounted-rho tests. The SQL amount checks also passed. These results verify
+decoding and persistence; live acceptance must use a merged canary revision that
+contains the reporting repair.
