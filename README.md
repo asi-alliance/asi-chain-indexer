@@ -108,6 +108,14 @@ calls from canonical execution reports. The pinned node still needs the upstream
 reporting repair; unavailable reports retry without advancing the cursor. Existing
 profiles remain available.
 
+The canary profile reads bonded stakes and active membership together through
+the read-only exploratory API at the last-finalized block's attested state.
+It uses the PoS `getBonds` and `getActiveValidators` getters. The pinned node's
+`/api/validators` route calls a delegation getter absent from canary PoS.
+Only actual active members are returned, with exact stakes. An unavailable or
+malformed snapshot remains unknown; it is not treated as an empty active set.
+Other profiles keep their existing HTTP validator query.
+
 This includes the exact-transfer and replay-history hardening from
 [#22](https://github.com/asi-alliance/asi-chain-indexer/pull/22). Missing or malformed
 compact transfer amounts stay unknown; replay remains authoritative for the ledger.

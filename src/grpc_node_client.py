@@ -22,6 +22,18 @@ from src.amounts import amount, canonical_signed_decimal
 logger = structlog.get_logger(__name__)
 
 PROFILE = settings.node_protocol_profile
+CANARY_VALIDATORS_QUERY = """new ret, rl(`rho:registry:lookup`), posCh in {
+  rl!(`rho:system:pos`, *posCh) |
+  for (@(_, pos) <- posCh) {
+    new bondsCh, activeCh in {
+      @pos!("getBonds", *bondsCh) |
+      @pos!("getActiveValidators", *activeCh) |
+      for (@bonds <- bondsCh & @active <- activeCh) {
+        ret!((bonds, active))
+      }
+    }
+  }
+}"""
 STUB_PROFILE = (Path(__file__).parent / "grpc_stubs" / "protocol_profile.txt").read_text()
 if STUB_PROFILE != PROFILE:
     raise RuntimeError("NODE_PROTOCOL_PROFILE differs from generated bindings; regenerate/rebuild")
@@ -190,6 +202,9 @@ class GrpcNodeClient:
         return {"bonds": block.get("bonds", [])} if block is not None else None
 
     async def get_active_validators(self) -> Optional[List[Dict[str, Any]]]:
+        if PROFILE == "ca-canary":
+            return await self._get_canary_active_validators()
+
         # activeValidators is PoS contract state, no gRPC RPC exposes it
         url = f"http://{self.node_host}:{self.http_port}/api/validators"
         try:
@@ -205,6 +220,37 @@ class GrpcNodeClient:
 
         except (aiohttp.ClientError, asyncio.TimeoutError) as e:
             logger.error(f"Failed to get active validators: {e}")
+            return None
+
+    async def _get_canary_active_validators(self) -> Optional[List[Dict[str, Any]]]:
+        url = f"http://{self.node_host}:{self.http_port}/api/explore-deploy"
+        try:
+            timeout = aiohttp.ClientTimeout(total=self.timeout)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.post(url, json={"term": CANARY_VALIDATORS_QUERY}) as resp:
+                    resp.raise_for_status()
+                    data = await resp.json()
+
+            (snapshot,) = data["expr"]
+            bonds, active = snapshot["ExprTuple"]["data"]
+            bonds = bonds["ExprMap"]["data"]
+            active = active["ExprSet"]["data"]
+            if not isinstance(bonds, dict) or not isinstance(active, list):
+                raise ValueError("Invalid PoS validator snapshot")
+            validators = []
+            seen = set()
+            for entry in active:
+                key = entry["ExprBytes"]["data"]
+                if not isinstance(key, str) or not key or key in seen:
+                    raise ValueError("Invalid active validator key")
+                stake = amount(bonds[key]["ExprBigInt"]["data"])
+                validators.append({"validator": key, "stake": stake})
+                seen.add(key)
+            return validators
+        except (
+            aiohttp.ClientError, asyncio.TimeoutError, KeyError, TypeError, ValueError
+        ) as e:
+            logger.error("Failed to read canary active validators", error_type=type(e).__name__)
             return None
 
     async def get_block_details(self, block_hash: str) -> Optional[Dict[str, Any]]:
