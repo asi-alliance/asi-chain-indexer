@@ -65,9 +65,11 @@ class AlertKind(Enum):
     NODE_UNREACHABLE = "node_unreachable"
     DATABASE_UNREACHABLE = "database_unreachable"
     SYNC_STALLED = "sync_stalled"
+    PENDING_DEPLOYS_STALLED = "pending_deploys_stalled"
     CHAIN_REORG_DETECTED = "chain_reorg_detected"
     INDEXER_STOPPED = "indexer_stopped"
     BLOCKS_STUCK = "blocks_stuck"
+    RETENTION_MARGIN_LOW = "retention_margin_low"
     SYNC_FALLING_BEHIND = "sync_falling_behind"
 
     def title(self) -> str:
@@ -78,9 +80,11 @@ _TITLES = {
     AlertKind.NODE_UNREACHABLE: "Node unreachable",
     AlertKind.DATABASE_UNREACHABLE: "Database unreachable",
     AlertKind.SYNC_STALLED: "Sync stalled",
+    AlertKind.PENDING_DEPLOYS_STALLED: "Pending deploy refresh stalled",
     AlertKind.CHAIN_REORG_DETECTED: "Chain reorg detected",
     AlertKind.INDEXER_STOPPED: "Indexer stopped",
     AlertKind.BLOCKS_STUCK: "Block sync stuck",
+    AlertKind.RETENTION_MARGIN_LOW: "Observer retention margin low",
     AlertKind.SYNC_FALLING_BEHIND: "Sync falling behind",
 }
 
