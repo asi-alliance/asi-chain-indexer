@@ -2,6 +2,8 @@
 //! integers, JSON key formatting, exception types and the callers' tuple API.
 #![forbid(unsafe_code)]
 
+mod wire;
+
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyInt, PyList, PySet, PyString};
 
@@ -380,6 +382,9 @@ fn trace_events<'py>(
     deploy_ids: &Obj<'py>,
 ) -> PyResult<Bound<'py, PyList>> {
     let py = body.py();
+    if let Some(result) = wire::trace(body, block_hash, deploy_ids)? {
+        return Ok(result);
+    }
     let data = py.import("json")?.call_method1("loads", (body,))?;
     if !data.is_instance_of::<PyDict>()
         || !get(&data, "type")?.eq("block-traces-report")?

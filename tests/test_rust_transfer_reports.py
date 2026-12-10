@@ -78,3 +78,55 @@ def test_tracker_state_and_result_match_after_every_event():
         a, b = (tracker.observe(kind, data) for tracker in trackers)
         assert a == b
         assert vars(trackers[0]) == vars(trackers[1])
+
+
+def test_wire_decode_uses_no_python_json_calls(monkeypatch):
+    deployment = report(payment((1 << 256) - 1) + payment(-3, success=False))
+    data = {
+        "blockInfo": {"blockHash": "hash", "blockNumber": 42},
+        "deploys": [deployment],
+        "systemDeploys": [],
+        "postStateHash": "test",
+    }
+    body = json.dumps({"type": "block-traces-report", "report": data}).encode()
+    expected = reference.trace_events(body, "hash", ["test"])
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("the node's wire format should use the native decoder")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(json, "loads", unexpected)
+        patch.setattr(json, "dumps", unexpected)
+        actual = native.trace_events(body, "hash", ["test"])
+    assert actual == expected
+
+
+@pytest.mark.parametrize(
+    "channel",
+    [
+        {"z": [True, None, "two words"], "a": {"b": 3, "a": "x"}},
+        {"return": "é\u007f"},
+        {"return": 1.25},
+        {"return": 1 << 240},
+    ],
+)
+def test_wire_channel_keys_and_response_objects(channel):
+    events = payment(1)
+    events[0]["Comm"]["produces"][0]["data"]["pars"][5] = channel
+    events[1]["Produce"]["channel"] = channel
+    events[1]["Produce"]["data"]["pars"] = [{"custom": channel}]
+    block = {"blockInfo": {"blockHash": "hash"}, "deploys": [report(events)]}
+    body = json.dumps({"type": "block-traces-report", "report": block}).encode()
+    expected = reference.trace_events(body, "hash", ["test"])
+    assert native.trace_events(body, "hash", ["test"]) == expected
+
+
+def test_late_invalid_deploy_keeps_error_precedence():
+    first = report(payment(1))
+    first["report"][0]["phase"] = "unknown"
+    block = {"blockInfo": {"blockHash": "hash"}, "deploys": [first, report([])]}
+    body = json.dumps({"type": "block-traces-report", "report": block}).encode()
+    args = (body, "hash", ["test", "other"])
+    expected = outcome(reference.trace_events, *args)
+    assert expected[0] == "error" and "order mismatch" in expected[2]
+    assert outcome(native.trace_events, *args) == expected
