@@ -42,6 +42,7 @@ test_*.py
 deploy_test.*
 !tests/
 !tests/test_*.py
+!tests/rust_runtime/test_*.py
 
 # Logs
 *.log

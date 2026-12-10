@@ -1,0 +1,6 @@
+# Use with docker-compose.yml to select the standalone Rust application.
+services:
+  indexer:
+    image: asi-chain-indexer-rust:local
+    build:
+      dockerfile: rust/indexer/Dockerfile

@@ -1,0 +1,10 @@
+**
+!protos/
+!protos/**
+!rust/
+!rust/indexer/
+!rust/indexer/Cargo.toml
+!rust/indexer/Cargo.lock
+!rust/indexer/build.rs
+!rust/indexer/src/
+!rust/indexer/src/**

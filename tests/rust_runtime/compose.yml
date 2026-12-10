@@ -1,0 +1,58 @@
+# Isolated differential benchmark. No services publish ports or use a live observer.
+x-db: &database
+  image: postgres:18.6-alpine
+  cpus: 2
+  environment:
+    POSTGRES_USER: indexer
+    POSTGRES_DB: asichain
+    POSTGRES_PASSWORD: localonly
+  volumes:
+    - ../../migrations:/docker-entrypoint-initdb.d:ro
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -U indexer -d asichain"]
+    interval: 1s
+    timeout: 2s
+    retries: 60
+x-config: &config
+  NODE_HOST: observer
+  NODE_PROTOCOL_PROFILE: uint256
+  NATIVE_TOKEN_DECIMALS: 18
+  SYNC_INTERVAL: 1
+  BATCH_SIZE: 50
+  START_FROM_BLOCK: 0
+  BLOCK_PREFETCH: 2
+  DELAY_BEFORE_NODE: 0
+  TRACE_WORKERS: 2
+  ALERTS_ENABLED: "false"
+services:
+  pg-python: *database
+  pg-rust: *database
+  observer:
+    image: ${INDEXER_FIXTURE_IMAGE}
+    entrypoint: ["python", "/fixture/observer.py"]
+    command: ["--blocks", "${BLOCKS:-20}", "--deploys", "${DEPLOYS:-1000}", "--payments", "${PAYMENTS:-50}"]
+    volumes: ["./:/fixture:ro"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:40453/ready', timeout=2).close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+  python:
+    cpus: 2
+    image: ${INDEXER_PYTHON_IMAGE}
+    depends_on:
+      pg-python: {condition: service_healthy}
+    environment:
+      <<: *config
+      DATABASE_URL: postgresql://indexer:localonly@pg-python:5432/asichain
+  rust:
+    cpus: 2
+    image: ${INDEXER_RUST_IMAGE}
+    depends_on:
+      pg-rust: {condition: service_healthy}
+    environment:
+      <<: *config
+      DATABASE_URL: postgresql://indexer:localonly@pg-rust:5432/asichain
+networks:
+  default:
+    internal: true

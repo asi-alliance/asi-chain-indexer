@@ -1,0 +1,410 @@
+use super::*;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use std::str::FromStr;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const PK: &str = "0479be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8";
+const ADDR: &str = "1111PXDQTDEd4XNuX4YWoB6XeL7ssWvhePGD2XmkENkG5sHfAMW9Q";
+#[test]
+fn amounts_addresses_and_action_markers() {
+    assert_eq!(asi_address(PK), ADDR);
+    assert!(valid_vault_address(ADDR));
+    assert!(!valid_vault_address(&format!("{ADDR}a")));
+    assert_eq!(human("1", 18).unwrap(), "0.000000000000000001");
+    assert!(human(&format!("{MAX_UINT}0"), 8).is_err());
+    let quote = char::from(96);
+    assert_eq!(
+        classify::classify(&format!(
+            r#"{quote}rho:system:pos{quote} /* /* nested */ @PoS!("bond") */ @PoS!("delegate")"#
+        )),
+        ("validator_operation", Some("pos_delegate"))
+    );
+    assert_eq!(
+        classify::classify(r#"// @ASIVault!("findOrCreate") !("transfer")"#),
+        ("smart_contract", None)
+    );
+}
+fn block(id: &str, height: i64, parents: &[&str], deploys: Vec<Value>) -> Value {
+    json!({"blockInfo":{"blockHash":id,"blockNumber":height,"timestamp":1000+height,"sender":"validator","parentsHashList":parents,"justifications":[{"validator":"validator"}]},"deploys":deploys})
+}
+fn deploy(id: &str) -> Value {
+    json!({"sig":id,"term":"Nil","deployer":"sender","timestamp":7,"phloPrice":MAX_UINT})
+}
+fn report(hash: &str, deploy: &str, events: Vec<Value>) -> Vec<u8> {
+    serde_json::to_vec(&json!({"type":"block-traces-report","report":{"blockInfo":{"blockHash":hash},"deploys":[{"deployInfo":{"sig":deploy},"report":[{"phase":"REPORT_PHASE_USER","events":events}]}]}})).unwrap()
+}
+fn expr(kind: &str, value: Value) -> Value {
+    json!({"exprs":[{"expr_instance":{(kind):value}}]})
+}
+fn call() -> Value {
+    let name = json!({"unforgeables":[{"unf_instance":{"GPrivateBody":{"id":hex::decode("72d0f333c719323406901bca34c2935e4d92c31402fa80a2c273422e923af550").unwrap()}}}]});
+    json!({"Comm":{"consume":{"channels":[name]},"produces":[{"data":{"pars":[expr("GString",json!("sender")),{},expr("GString",json!("target")),expr("GInt",MAX_UINT.parse().unwrap()),{},{"channel":"result"}]}}]}})
+}
+fn response(success: bool) -> Value {
+    json!({"Produce":{"channel":{"channel":"result"},"data":{"pars":[expr("ETupleBody",json!({"ps":[expr("GBool",json!(success)),{}]}))]}}})
+}
+
+#[tokio::test]
+#[ignore = "requires INDEXER_STORAGE_TEST_ADMIN_URL for a local PostgreSQL role with CREATEDB"]
+async fn postgres_atomicity_and_dag() -> Result<()> {
+    let url = std::env::var("INDEXER_STORAGE_TEST_ADMIN_URL")?;
+    let opts = PgConnectOptions::from_str(&url)?;
+    ensure!(
+        matches!(opts.get_host(), "127.0.0.1" | "localhost" | "::1")
+            || opts.get_host().starts_with('/'),
+        "local test PostgreSQL required"
+    );
+    let admin = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts.clone())
+        .await?;
+    let name = format!(
+        "indexer_storage_test_{}_{}",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+    );
+    sqlx::query(&format!("CREATE DATABASE {name}"))
+        .execute(&admin)
+        .await?;
+    let pool = PgPoolOptions::new()
+        .max_connections(3)
+        .connect_with(opts.database(&name))
+        .await?;
+    let run = exercise(&pool).await;
+    pool.close().await;
+    sqlx::query(&format!("DROP DATABASE {name}"))
+        .execute(&admin)
+        .await?;
+    run
+}
+async fn exercise(pool: &PgPool) -> Result<()> {
+    for migration in [
+        include_str!("../../../../migrations/000_comprehensive_initial_schema.sql"),
+        include_str!("../../../../migrations/001_bigint_amounts.sql"),
+        include_str!("../../../../migrations/002_executed_transfers.sql"),
+        include_str!("../../../../migrations/003_native_transfer_calls.sql"),
+        include_str!("../../../../migrations/004_uint256_phlo_prices.sql"),
+        include_str!("../../../../migrations/005_network_metrics_empty_range.sql"),
+        include_str!("../../../../migrations/006_native_transfer_lifecycle_plans.sql"),
+        include_str!("../../../../migrations/007_transfer_index_names.sql"),
+        include_str!("../../../../migrations/008_public_aggregates_search_and_actions.sql"),
+    ] {
+        sqlx::raw_sql(migration).execute(pool).await?;
+    }
+    if let Some(path) = std::env::var_os("INDEXER_STORAGE_REFERENCE_FIXTURE") {
+        return compare_python(pool, &serde_json::from_slice(&std::fs::read(path)?)?).await;
+    }
+    let store = Store::new(pool.clone(), 18, 0);
+    let allowed = HashSet::new();
+    let mut genesis = block(
+        "root",
+        0,
+        &[],
+        vec![
+            json!({"sig":"gen","term":format!("initVault!(*vault, addr, initialBalance) match [(\"{ADDR}\", 1n),(\"{ADDR}\", 1n)] {{ vaults =>")}),
+        ],
+    );
+    genesis["blockInfo"]["bonds"] =
+        json!([{"validator":PK,"stake":"123456789012345678901234567890"}]);
+    ensure!(store.index_block(&genesis, None, &allowed).await?.transfers == 3);
+    let balances: i64 = sqlx::query_scalar("SELECT count(*) FROM balance_states")
+        .fetch_one(pool)
+        .await?;
+    ensure!(balances == 3);
+    let a = block("a", 1, &["root"], vec![deploy("same")]);
+    let b = block("b", 1, &["root"], vec![deploy("same")]);
+    ensure!(
+        store
+            .index_block(&a, Some(&report("a", "same", vec![call()])), &allowed)
+            .await?
+            .transfers
+            == 0
+    );
+    ensure!(
+        store
+            .index_block(&b, Some(&report("b", "same", vec![call()])), &allowed)
+            .await?
+            .transfers
+            == 0
+    );
+    let sibling = block("s", 1, &["root"], vec![deploy("unrelated")]);
+    ensure!(
+        store
+            .index_block(
+                &sibling,
+                Some(&report("s", "unrelated", vec![response(true)])),
+                &allowed
+            )
+            .await?
+            .transfers
+            == 0
+    );
+    let complete = block("c", 2, &["a"], vec![deploy("later")]);
+    ensure!(
+        store
+            .index_block(
+                &complete,
+                Some(&report("c", "later", vec![response(true)])),
+                &allowed
+            )
+            .await?
+            .transfers
+            == 1
+    );
+    let merge = block("m", 3, &["b", "c"], vec![]);
+    ensure!(store.index_block(&merge, None, &allowed).await?.inserted);
+    let aliases: i64 = sqlx::query_scalar("SELECT count(*) FROM native_transfer_result_aliases")
+        .fetch_one(pool)
+        .await?;
+    ensure!(aliases == 1);
+    let row:(String,String,i32,i64,Option<String>)=sqlx::query_as("SELECT amount_dust::text,amount_asi::text,event_index,timestamp,from_public_key FROM transfers WHERE deploy_id='later'").fetch_one(pool).await?;
+    let stored_scaled = format!("{}{}", human(MAX_UINT, 18)?, "0".repeat(77 - 18));
+    ensure!(
+        row == (
+            MAX_UINT.to_owned(),
+            stored_scaled,
+            0,
+            1002,
+            Some("sender".into())
+        ),
+        "unexpected successful movement {row:?}"
+    );
+    let mut known = complete.clone();
+    known["blockInfo"]["isFinalized"] = json!(true);
+    known["blockInfo"]["blockSize"] = json!("321");
+    ensure!(!store.index_block(&known, None, &allowed).await?.inserted);
+    ensure!(!store.index_block(&complete, None, &allowed).await?.inserted);
+    let status: (String, i64) =
+        sqlx::query_as("SELECT finalization_status,block_size FROM blocks WHERE block_hash='c'")
+            .fetch_one(pool)
+            .await?;
+    ensure!(status == ("finalized".to_owned(), 321));
+    let invalid = block("bad", 4, &["m"], vec![deploy("rollback")]);
+    let mut events = vec![];
+    for _ in 0..513 {
+        events.extend([call(), response(true)]);
+    }
+    events.push(response(true));
+    ensure!(
+        store
+            .index_block(&invalid, Some(&report("bad", "rollback", events)), &allowed)
+            .await
+            .is_err()
+    );
+    ensure!(!store.has_block("bad").await?);
+    ensure!(store.index_block(&invalid, None, &allowed).await.is_err());
+    let orphan = block("orphan", 4, &["absent"], vec![]);
+    ensure!(store.missing_parents(&orphan, &allowed).await? == ["absent"]);
+    ensure!(
+        store
+            .index_block(&orphan, None, &allowed)
+            .await
+            .unwrap_err()
+            .is::<MissingParents>()
+    );
+    store
+        .index_block(&orphan, None, &HashSet::from(["absent".into()]))
+        .await?;
+    store.advance_cursor(3).await?;
+    store.advance_cursor(2).await?;
+    ensure!(store.cursor().await? == Some(3));
+    ensure!(store.set_finalized(&["m".to_owned()]).await? == 1);
+    ensure!(store.set_finalized(&["m".to_owned()]).await? == 0);
+    let mismatches = store
+        .verify_main_chain(
+            &[
+                json!({"blockNumber":1,"blockHash":"b"}),
+                json!({"blockNumber":2,"blockHash":"wrong"}),
+            ],
+            3,
+        )
+        .await?;
+    ensure!(mismatches == [(2, "wrong".into())]);
+    store
+        .refresh_validators(
+            &[json!({"validator":PK,"stake":"44"})],
+            Some(&[json!({"validator":PK})]),
+            3,
+        )
+        .await?;
+    store
+        .refresh_validators(&[json!({"validator":PK,"stake":"55"})], None, 3)
+        .await?;
+    let active: (String, String) =
+        sqlx::query_as("SELECT status,total_stake::text FROM validators WHERE public_key=$1")
+            .bind(PK)
+            .fetch_one(pool)
+            .await?;
+    ensure!(active == ("active".into(), "55".into()));
+    store
+        .record_epoch(
+            &json!({"current_epoch":1,"epoch_length":50,"blocks_until_next_epoch":47}),
+            3,
+            1,
+        )
+        .await?;
+    store
+        .record_network_stats(&json!({"status":"healthy","participation_rate":12.5}), 3)
+        .await?;
+    let mut p = deploy("p");
+    store
+        .replace_pending(&[p.clone()], r#"{"total_available":1}"#)
+        .await?;
+    p["isRejected"] = json!(true);
+    store
+        .replace_pending(&[p], r#"{"total_available":1}"#)
+        .await?;
+    let rejected: bool =
+        sqlx::query_scalar("SELECT is_rejected FROM pending_deploys WHERE sig='p'")
+            .fetch_one(pool)
+            .await?;
+    ensure!(rejected);
+    store.clear_pending().await?;
+    ensure!(store.state("pending_deploys_status").await?.is_none());
+    // Historical replay uses the stored precision and leaves the cursor and branch owner intact.
+    let repair = Store::new(pool.clone(), 8, 0);
+    for (id, parent) in [("i1", "a"), ("i2", "b")] {
+        let body = block(id, 2, &[parent], vec![deploy("immediate")]);
+        let wire = report(id, "immediate", vec![call(), response(true)]);
+        // The parent has an unanswered call, so these independent siblings use a separate channel.
+        let wire =
+            String::from_utf8(wire)?.replace("\"channel\":\"result\"", "\"channel\":\"immediate\"");
+        store
+            .index_block(&body, Some(wire.as_bytes()), &allowed)
+            .await?;
+    }
+    for _ in 0..2 {
+        repair.repair_block(&genesis, None, &allowed).await?;
+        for (body, deployment, events) in [
+            (&a, "same", vec![call()]),
+            (&b, "same", vec![call()]),
+            (&complete, "later", vec![response(true)]),
+        ] {
+            repair
+                .repair_block(
+                    body,
+                    Some(&report(
+                        required(&body["blockInfo"], "blockHash")?,
+                        deployment,
+                        events,
+                    )),
+                    &allowed,
+                )
+                .await?;
+        }
+        repair.repair_block(&merge, None, &allowed).await?;
+        for (id, parent) in [("i1", "a"), ("i2", "b")] {
+            let body = block(id, 2, &[parent], vec![deploy("immediate")]);
+            let wire = String::from_utf8(report(id, "immediate", vec![call(), response(true)]))?
+                .replace("\"channel\":\"result\"", "\"channel\":\"immediate\"");
+            repair
+                .repair_block(&body, Some(wire.as_bytes()), &allowed)
+                .await?;
+        }
+        let owner: (String, i32) = sqlx::query_as(
+            "SELECT block_hash,token_decimals FROM transfers WHERE deploy_id='immediate'",
+        )
+        .fetch_one(pool)
+        .await?;
+        ensure!(owner == ("i2".into(), 18));
+        ensure!(store.cursor().await? == Some(3));
+    }
+    let bad = report("c", "later", vec![response(false)]);
+    ensure!(
+        repair
+            .repair_block(&complete, Some(&bad), &allowed)
+            .await
+            .is_err()
+    );
+    let original: String =
+        sqlx::query_scalar("SELECT amount_dust::text FROM transfers WHERE deploy_id='later'")
+            .fetch_one(pool)
+            .await?;
+    ensure!(original == MAX_UINT);
+    let legacy = block("legacy", 1, &["root"], vec![deploy("old")]);
+    store
+        .clone()
+        .with_transfer_extraction(false)
+        .index_block(&legacy, None, &allowed)
+        .await?;
+    repair
+        .repair_block(
+            &legacy,
+            Some(&report("legacy", "old", vec![call(), response(true)])),
+            &allowed,
+        )
+        .await?;
+    let decimals: i32 =
+        sqlx::query_scalar("SELECT token_decimals FROM transfers WHERE deploy_id='old'")
+            .fetch_one(pool)
+            .await?;
+    ensure!(decimals == 18);
+    Ok(())
+}
+
+async fn compare_python(pool: &PgPool, fixture: &Value) -> Result<()> {
+    let store = Store::new(pool.clone(), 18, 0);
+    let allowed = HashSet::new();
+    let steps = items(fixture, "steps")?;
+    for step in steps {
+        let body = required(step, "wire")?.as_bytes();
+        let result = store
+            .index_block(&step["block"], Some(body), &allowed)
+            .await;
+        ensure!(
+            result.is_ok()
+                == step["accepted"]
+                    .as_bool()
+                    .context("missing Python outcome")?,
+            "different acceptance for {}: Python {}, Rust {result:?}",
+            step["block"]["blockInfo"]["blockHash"],
+            step["error"]
+        );
+    }
+    let tables = [
+        "blocks",
+        "block_heights",
+        "block_parents",
+        "deployments",
+        "native_transfer_calls",
+        "native_transfer_results",
+        "native_transfer_result_aliases",
+        "transfers",
+        "balance_states",
+        "block_validators",
+        "validator_bonds",
+        "validators",
+    ];
+    let mut total = 0;
+    for table in tables {
+        let expected = &fixture["tables"][table];
+        let skip = items(expected, "skip")?
+            .iter()
+            .map(|v| v.as_str().context("invalid column"))
+            .collect::<Result<Vec<_>>>()?;
+        let sql = format!(
+            "SELECT (to_jsonb(t)-$1::text[])::text AS row FROM {table} t ORDER BY (to_jsonb(t)-$1::text[])::text COLLATE \"C\""
+        );
+        let rows: Vec<String> = sqlx::query_scalar(&sql).bind(skip).fetch_all(pool).await?;
+        let wanted = items(expected, "rows")?;
+        ensure!(
+            rows.len() == wanted.len(),
+            "{table} count: Rust {}, Python {}",
+            rows.len(),
+            wanted.len()
+        );
+        for (actual, expected) in rows.iter().zip(wanted) {
+            ensure!(
+                Some(actual.as_str()) == expected.as_str(),
+                "{table} drift: Rust {actual}, Python {expected}"
+            );
+        }
+        total += rows.len();
+    }
+    println!(
+        "Matched {} block outcomes and {total} rows across {} tables",
+        steps.len(),
+        tables.len()
+    );
+    Ok(())
+}

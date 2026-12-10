@@ -4,6 +4,9 @@ The indexer reads ASI Chain node gRPC and HTTP APIs, stores blocks and native-to
 activity in PostgreSQL, and exposes data through Hasura GraphQL and an aiohttp API.
 It uses SQLAlchemy ORM and asyncpg directly; no external node CLI is required.
 
+This branch also includes a standalone Rust Indexer using the same PostgreSQL
+schema and Hasura metadata. See the [build, local startup and benchmark guide](rust/indexer/README.md).
+
 This README describes the integration branch, `dev`. Use the files at your selected
 revision as the configuration and dependency references. A feature PR or a published
 image may contain different behavior; verify its source before deployment.

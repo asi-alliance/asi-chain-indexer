@@ -23,6 +23,7 @@ ENV
 env
 src/grpc_stubs
 rust/transfer-reports/target
+rust/indexer/target
 rust/transfer-reports/python/*/*.so
 rust/transfer-reports/.rust-anything
 rust/transfer-reports/cases.jsonl

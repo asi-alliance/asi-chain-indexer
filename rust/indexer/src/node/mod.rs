@@ -1,0 +1,512 @@
+mod rpc;
+mod schema;
+#[cfg(test)]
+mod tests;
+
+use crate::metrics::Metrics;
+use anyhow::{Context, Result, bail, ensure};
+use bytes::Bytes;
+use num_bigint::BigUint;
+use prost_reflect::Value as Wire;
+use reqwest::{Client, Url};
+use rpc::{Rpc, payload, take_value};
+use schema::{Profile, amount_number};
+use serde_json::{Value, json};
+use std::{
+    collections::HashSet,
+    fmt,
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
+use tonic::transport::Endpoint;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MissingBlock {
+    pub block_hash: String,
+    pub block_height: i64,
+    pub prune_floor: i64,
+}
+
+#[derive(Debug, Default)]
+pub struct HeightPage {
+    pub blocks: Vec<Value>,
+    pub pruned: Vec<MissingBlock>,
+    pub unavailable: Vec<MissingBlock>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Availability {
+    Available,
+    Pruned,
+    Unavailable,
+    Missing,
+}
+
+#[derive(Debug)]
+pub struct ReplayHistoryGone(pub String);
+impl fmt::Display for ReplayHistoryGone {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "observer replay history is gone for {} (HTTP 410)",
+            self.0
+        )
+    }
+}
+impl std::error::Error for ReplayHistoryGone {}
+
+#[derive(Clone)]
+pub struct NodeClient {
+    rpc: Rpc,
+    http: Client,
+    base: Url,
+    precision: Arc<OnceLock<u32>>,
+    metrics: Option<Arc<Metrics>>,
+}
+
+struct RequestTimer<'a> {
+    metrics: &'a Metrics,
+    operation: &'static str,
+    started: Instant,
+}
+
+impl Drop for RequestTimer<'_> {
+    fn drop(&mut self) {
+        self.metrics
+            .node_request(self.operation, self.started.elapsed().as_secs_f64());
+    }
+}
+
+impl NodeClient {
+    pub fn new(
+        host: &str,
+        grpc_port: u16,
+        http_port: u16,
+        profile: &str,
+        timeout: Duration,
+        max_grpc_bytes: usize,
+    ) -> Result<Self> {
+        ensure!(
+            max_grpc_bytes > 0 && max_grpc_bytes <= i32::MAX as usize,
+            "invalid gRPC receive size"
+        );
+        ensure!(!timeout.is_zero(), "node timeout must be positive");
+        let host = if host.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("[{host}]")
+        } else {
+            host.to_owned()
+        };
+        let mut base = Url::parse("http://localhost/")?;
+        base.set_host(Some(&host))?;
+        base.set_port(Some(grpc_port))
+            .map_err(|_| anyhow::anyhow!("invalid gRPC port"))?;
+        let channel = Endpoint::from_shared(base.to_string())?
+            .connect_timeout(timeout)
+            .connect_lazy();
+        base.set_port(Some(http_port))
+            .map_err(|_| anyhow::anyhow!("invalid HTTP port"))?;
+        let http = Client::builder()
+            .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        Ok(Self {
+            rpc: Rpc {
+                profile: Profile::parse(profile)?,
+                channel,
+                timeout,
+                max_bytes: max_grpc_bytes,
+            },
+            http,
+            base,
+            precision: Arc::default(),
+            metrics: None,
+        })
+    }
+
+    pub fn with_metrics(mut self, metrics: Arc<Metrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
+    }
+
+    fn timer(&self, operation: &'static str) -> Option<RequestTimer<'_>> {
+        self.metrics.as_deref().map(|metrics| RequestTimer {
+            metrics,
+            operation,
+            started: Instant::now(),
+        })
+    }
+
+    fn short_timeout(&self) -> Duration {
+        self.rpc.timeout.min(Duration::from_secs(5))
+    }
+
+    fn url(&self, parts: &[&str]) -> Url {
+        let mut url = self.base.clone();
+        url.path_segments_mut()
+            .expect("HTTP base URL")
+            .clear()
+            .extend(parts.iter().copied());
+        url
+    }
+
+    async fn get_json(&self, url: Url) -> Result<Value> {
+        Ok(self
+            .http
+            .get(url)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
+    }
+
+    async fn read(&self, name: &'static str, fields: &[(&str, Wire)], key: &str) -> Result<Value> {
+        let _timer = self.timer(match name {
+            "getBlock" => "block",
+            "getPendingDeploys" => "pending_deploys",
+            other => other,
+        });
+        let response = self.rpc.unary(name, fields, self.rpc.timeout).await?;
+        self.rpc.profile.normalize(payload(response, key)?)
+    }
+
+    pub async fn status(&self) -> Result<Value> {
+        self.read("status", &[], "status").await
+    }
+
+    pub async fn require_native_precision(&self, expected: u32) -> Result<()> {
+        let status = self.status().await?;
+        let has_metadata = ["nativeTokenName", "nativeTokenSymbol"]
+            .iter()
+            .any(|k| status[k].as_str().is_some_and(|s| !s.is_empty()));
+        let actual = if has_metadata {
+            status["nativeTokenDecimals"]
+                .as_u64()
+                .context("missing native token decimals")?
+        } else {
+            8
+        };
+        ensure!(
+            actual == u64::from(expected),
+            "node native token decimals {actual} differ from configured {expected}"
+        );
+        ensure!(
+            self.precision.get_or_init(|| expected) == &expected,
+            "observer token precision changed"
+        );
+        Ok(())
+    }
+
+    pub async fn observer_id(&self) -> Result<Option<String>> {
+        let status = self.status().await?;
+        let id = status["address"]
+            .as_str()
+            .and_then(|a| a.strip_prefix("rnode://"))
+            .and_then(|a| a.split_once('@'))
+            .map(|(id, _)| id);
+        Ok(id
+            .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(|id| {
+                format!(
+                    "{}/{}/{}",
+                    status["networkId"].as_str().unwrap_or_default(),
+                    status["shardId"].as_str().unwrap_or_default(),
+                    id.to_ascii_lowercase()
+                )
+            }))
+    }
+
+    pub async fn block_details(&self, hash: &str) -> Result<Value> {
+        self.read(
+            "getBlock",
+            &[("hash", Wire::String(hash.to_owned()))],
+            "blockInfo",
+        )
+        .await
+    }
+
+    pub async fn blocks_by_height(&self, start: i64, end: i64) -> Result<HeightPage> {
+        let _timer = self.timer("blocks_by_height");
+        tokio::time::timeout(self.rpc.timeout, async {
+            let mut stream = self
+                .rpc
+                .stream(
+                    "getBlocksByHeights",
+                    &[
+                        ("startBlockNumber", Wire::I64(start)),
+                        ("endBlockNumber", Wire::I64(end)),
+                        ("include_missing", Wire::Bool(true)),
+                    ],
+                )
+                .await?;
+            let mut page = HeightPage::default();
+            while let Some(response) = stream.message().await? {
+                if response.has_field_by_name("pruned") {
+                    page.pruned
+                        .push(rpc::missing(payload(response, "pruned")?)?);
+                } else if response.has_field_by_name("unavailable") {
+                    page.unavailable
+                        .push(rpc::missing(payload(response, "unavailable")?)?);
+                } else {
+                    page.blocks.push(
+                        self.rpc
+                            .profile
+                            .normalize(payload(response, "blockInfo")?)?,
+                    );
+                }
+            }
+            Ok(page)
+        })
+        .await
+        .context("node height range deadline exceeded")?
+    }
+
+    pub async fn main_chain(&self, depth: i32) -> Result<Vec<Value>> {
+        let _timer = self.timer("main_chain");
+        tokio::time::timeout(self.rpc.timeout, async {
+            let mut stream = self
+                .rpc
+                .stream("showMainChain", &[("depth", Wire::I32(depth))])
+                .await?;
+            let mut blocks = Vec::new();
+            while let Some(response) = stream.message().await? {
+                blocks.push(
+                    self.rpc
+                        .profile
+                        .normalize(payload(response, "blockInfo")?)?,
+                );
+            }
+            Ok(blocks)
+        })
+        .await
+        .context("node main chain deadline exceeded")?
+    }
+
+    pub async fn last_finalized_block(&self) -> Result<Value> {
+        let _timer = self.timer("last_finalized_block");
+        let response = self
+            .rpc
+            .unary("lastFinalizedBlock", &[], self.rpc.timeout)
+            .await?;
+        self.rpc
+            .profile
+            .normalize(payload(payload(response, "blockInfo")?, "blockInfo")?)
+    }
+
+    pub async fn is_block_finalized(&self, hash: &str) -> Result<Option<bool>> {
+        let timer = self.timer("is_finalized");
+        let mut response = self
+            .rpc
+            .unary(
+                "isFinalized",
+                &[("hash", Wire::String(hash.to_owned()))],
+                self.short_timeout(),
+            )
+            .await?;
+        drop(timer);
+        match take_value(&mut response, "isFinalized")? {
+            Wire::Bool(true) => Ok(Some(true)),
+            Wire::Bool(false) => Ok((self.block_availability(hash).await?
+                != Availability::Missing)
+                .then_some(false)),
+            _ => bail!("invalid finality result"),
+        }
+    }
+
+    pub async fn block_availability(&self, hash: &str) -> Result<Availability> {
+        let _timer = self.timer("block_availability");
+        ensure!(valid_hash(hash), "invalid block hash");
+        let response = self
+            .http
+            .get(self.url(&["api", "block", &hash.to_ascii_lowercase()]))
+            .timeout(self.short_timeout())
+            .send()
+            .await?;
+        let status = response.status().as_u16();
+        if status == 200 {
+            return Ok(Availability::Available);
+        }
+        let body: Value = response.json().await?;
+        match (status, body["error"].as_str()) {
+            (410, Some("block_pruned")) => Ok(Availability::Pruned),
+            (503, Some("block_unavailable")) => Ok(Availability::Unavailable),
+            (404, Some("block_not_found")) => Ok(Availability::Missing),
+            _ => bail!("unclassified observer block response (HTTP {status})"),
+        }
+    }
+
+    pub async fn retention_floor(&self) -> Result<Option<i64>> {
+        let _timer = self.timer("retention_floor");
+        let mut url = self.url(&["api", "blocks", "1", "1"]);
+        url.query_pairs_mut().append_pair("include_missing", "true");
+        Ok(self.get_json(url).await?["pruneFloor"]
+            .as_i64()
+            .filter(|n| *n >= 0))
+    }
+
+    pub async fn trace_bytes(&self, hash: &str) -> Result<Bytes> {
+        let _timer = self.timer("trace");
+        let response = self
+            .http
+            .get(self.url(&["reporting", "trace"]))
+            .query(&[("blockHash", hash)])
+            .send()
+            .await?;
+        if response.status().as_u16() == 410 {
+            return Err(ReplayHistoryGone(hash.to_owned()).into());
+        }
+        ensure!(
+            response.status().is_success(),
+            "observer trace failed (HTTP {})",
+            response.status()
+        );
+        Ok(response.bytes().await?)
+    }
+
+    pub async fn address_balance(&self, address: &str) -> Result<Value> {
+        let _timer = self.timer("address_balance");
+        let decimals = self
+            .precision
+            .get()
+            .context("native token precision has not been verified")?;
+        let response = self
+            .http
+            .get(self.url(&["api", "balance", address]))
+            .timeout(self.short_timeout())
+            .send()
+            .await?;
+        ensure!(
+            response.status().as_u16() == 200,
+            "observer balance failed (HTTP {})",
+            response.status()
+        );
+        let data: Value = response.json().await?;
+        ensure!(
+            data["address"].as_str() == Some(address),
+            "observer returned a different address"
+        );
+        let balance = data["balance"].as_str().context("invalid balance")?;
+        amount_number(balance)?;
+        let hash = data["blockHash"]
+            .as_str()
+            .filter(|h| valid_hash(h))
+            .context("invalid balance block hash")?;
+        let height = data["blockNumber"]
+            .as_i64()
+            .filter(|h| *h >= 0)
+            .context("invalid balance height")?;
+        Ok(
+            json!({"address":address,"balance":balance,"token_decimals":decimals,"block_hash":hash,"block_number":height}),
+        )
+    }
+
+    pub async fn pending_deploys(&self, filter: Option<&str>) -> Result<Value> {
+        let filter = filter.unwrap_or_default();
+        let key = hex::decode(
+            filter
+                .strip_prefix("0x")
+                .or_else(|| filter.strip_prefix("0X"))
+                .unwrap_or(filter),
+        )?;
+        let mut payload = self
+            .read(
+                "getPendingDeploys",
+                &[("deployerPubkey", Wire::Bytes(key.into()))],
+                "payload",
+            )
+            .await?;
+        let entries = payload["deploys"]
+            .as_array_mut()
+            .context("pending deploy list missing")?;
+        for entry in entries {
+            let mut deploy = entry["deploy"].take();
+            deploy["isRejected"] = entry["isRejected"].take();
+            *entry = deploy;
+        }
+        Ok(payload)
+    }
+
+    pub async fn active_validators(&self) -> Result<Vec<Value>> {
+        let _timer = self.timer("active_validators");
+        let data = self.get_json(self.url(&["api", "validators"])).await?;
+        let validators = data["validators"]
+            .as_array()
+            .context("invalid validator list")?;
+        validators
+            .iter()
+            .map(|v| {
+                let key = v["publicKey"].as_str().context("invalid validator key")?;
+                let stake = match &v["stake"] {
+                    Value::Number(n) => amount_number(&n.to_string())?,
+                    Value::String(s) => amount_number(s)?,
+                    _ => bail!("invalid validator stake"),
+                };
+                Ok(json!({"validator":key,"stake":stake}))
+            })
+            .collect()
+    }
+
+    pub async fn bonds(&self) -> Result<Value> {
+        let mut block = self.last_finalized_block().await?;
+        Ok(json!({"bonds":block["bonds"].take()}))
+    }
+
+    pub async fn epoch_info(&self) -> Result<Value> {
+        let _timer = self.timer("epoch");
+        let data = self.get_json(self.url(&["api", "epoch"])).await?;
+        Ok(
+            json!({"current_epoch":data["currentEpoch"],"epoch_length":data["epochLength"],
+            "quarantine_length":data["quarantineLength"],"blocks_until_next_epoch":data["blocksUntilNextEpoch"],
+            "last_finalized_block_number":data["lastFinalizedBlockNumber"],"block_hash":data["blockHash"]}),
+        )
+    }
+
+    pub async fn consensus(&self, threshold: f64) -> Result<Value> {
+        let (block, validators) =
+            tokio::try_join!(self.last_finalized_block(), self.active_validators())?;
+        let active: HashSet<_> = validators
+            .iter()
+            .filter_map(|v| v["validator"].as_str())
+            .collect();
+        let bonds = block["bonds"]
+            .as_array()
+            .context("missing finalized bonds")?;
+        let mut total = BigUint::default();
+        let mut active_stake = BigUint::default();
+        for bond in bonds {
+            let stake: BigUint = bond["stake"]
+                .as_number()
+                .context("invalid bond")?
+                .to_string()
+                .parse()?;
+            total += &stake;
+            if active.contains(
+                bond["validator"]
+                    .as_str()
+                    .context("missing validator key")?,
+            ) {
+                active_stake += stake;
+            }
+        }
+        let ratio = if total == BigUint::default() {
+            0.0
+        } else {
+            active_stake.to_string().parse::<f64>()? / total.to_string().parse::<f64>()?
+        };
+        let status = if ratio > threshold {
+            "healthy"
+        } else if ratio > 1.0 - threshold {
+            "degraded"
+        } else {
+            "critical"
+        };
+        Ok(
+            json!({"current_block":block["blockNumber"],"total_bonded_validators":bonds.len(),"active_validators":validators.len(),
+            "validators_in_quarantine":bonds.len().saturating_sub(validators.len()),"participation_rate":ratio*100.0,"status":status}),
+        )
+    }
+}
+
+fn valid_hash(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
