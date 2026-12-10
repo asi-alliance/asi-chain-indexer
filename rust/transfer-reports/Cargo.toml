@@ -1,0 +1,12 @@
+[package]
+name = "asi-transfer-reports"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "src/port.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.30", features = ["abi3-py312", "extension-module"] }

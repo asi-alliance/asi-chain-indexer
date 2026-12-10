@@ -1,0 +1,47 @@
+# Native replay report parser experiment
+
+The PyO3 module implements the ten parser functions exported by the Python reference and the transfer tracker's `observe` method. It accepts the same Python objects and returns the same nested lists, tuples and integers. CPython still decodes JSON, serializes canonical return-channel keys and represents signed arbitrary-precision integers. Both implementations use the Indexer's exact amount validator. Python owns the tracker's public state and exception classes.
+
+The service loads the extension when `asi_transfer_reports` is on its Python path. The default container uses the Python implementation. The experiment runs on recorded inputs and local fixtures.
+
+## Build and verify
+
+Run from the Indexer repository root in Linux or WSL with stable Rust, Python 3.12 or newer, and rust-anything 5.3.0. Use a release build for timings.
+
+```bash
+crate=rust/transfer-reports
+rust-anything build "$crate"
+export PYTHONPATH="$PWD/$crate/python:$PWD"
+python3 -c 'from src import transfer_reports as p; import asi_transfer_reports as n; assert p.trace_events is n.trace_events'
+```
+
+With a local Linux Docker engine, build the project's test image. It supplies Python 3.15.2, locked dependencies and generated protocol bindings.
+
+```bash
+docker build --target test -t asi-indexer-rust-pilot .
+native_mount="$PWD/$crate/python/asi_transfer_reports:/app/asi_transfer_reports:ro"
+docker run --rm --network none -v "$native_mount" asi-indexer-rust-pilot \
+  python scripts/bench_transfer_reports.py --record-inputs > /tmp/transfer-report-inputs.jsonl
+rust-anything record "$crate" --messages --count 30 --inputs /tmp/transfer-report-inputs.jsonl
+rust-anything gate "$crate" --held-out-seed 258876674 --held-out-cases 300
+docker run --rm --network none -v "$native_mount" asi-indexer-rust-pilot \
+  python -W error::DeprecationWarning -m pytest tests/ -m 'not integration' --strict-markers
+docker run --rm --network none -v "$native_mount" asi-indexer-rust-pilot \
+  python scripts/bench_transfer_reports.py
+```
+
+For PostgreSQL and Hasura coverage, use the project's database compatibility workflow with the same native package mounted in the test container. Verify the import explicitly when running native checks.
+
+## Measured on 2026-12-10
+
+Python reference revision `5493393442c7485b5888b467d7c0a28ae518098c`. Both parsers ran on Python 3.15.2 in the same Linux test container. The script constructs each byte buffer once, compares results, warms up the worker, then alternates backend order over 12 timed batches. Times below are medians per call. Worker times include serialization, interprocess communication and return to the caller. Node reads and database writes are outside the timed interval.
+
+| Fixture | Bytes | Python direct, ms | Rust direct, ms | Python worker, ms | Rust worker, ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 deploy, 1 user payment attempt | 3,796 | 0.3032 | 0.2498 | 1.1350 | 1.0877 |
+| 16 deploys, 8 user attempts each | 195,981 | 13.3333 | 11.1987 | 17.1035 | 15.3360 |
+| 1 deploy, 1 attempt, 100,000 padding objects | 1,192,698 | 38.3720 | 38.9488 | 50.9360 | 52.7062 |
+
+The dense fixture used about 10.3% less wall time through the worker. The padding-heavy fixture used about 3.5% more. These are synthetic inputs built from the project's fixtures. The script prints input SHA-256 digests so different runs can confirm identical bytes.
+
+The rust-anything gate matched all 243 recorded cases and 862 additional inputs at seed 258876674. The full uint256 suite with disposable PostgreSQL and Hasura passed 572 tests and skipped 41 classic-profile checks. The classic unit suite passed 410 tests and skipped 25, with 178 integration cases deselected. The 24 existing transfer-report tests also passed with the Python fallback.

@@ -1,0 +1,248 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "../..",
+  "unit": "src/_transfer_reports_python.py",
+  "language": "python",
+  "kind": "pyo3",
+  "crate_name": "asi-transfer-reports",
+  "exports": [
+    {
+      "name": "private_name",
+      "file": "src/_transfer_reports_python.py",
+      "line": 19,
+      "params": [
+        {
+          "name": "par",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "channel_key",
+      "file": "src/_transfer_reports_python.py",
+      "line": 31,
+      "params": [
+        {
+          "name": "par",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "expression",
+      "file": "src/_transfer_reports_python.py",
+      "line": 39,
+      "params": [
+        {
+          "name": "par",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "signed_integer",
+      "file": "src/_transfer_reports_python.py",
+      "line": 48,
+      "params": [
+        {
+          "name": "par",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "deploy_events",
+      "file": "src/_transfer_reports_python.py",
+      "line": 57,
+      "params": [
+        {
+          "name": "deploy_report",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "validate_movement",
+      "file": "src/_transfer_reports_python.py",
+      "line": 131,
+      "params": [
+        {
+          "name": "call",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "transfer_results",
+      "file": "src/_transfer_reports_python.py",
+      "line": 189,
+      "params": [
+        {
+          "name": "deploy_report",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "block_events",
+      "file": "src/_transfer_reports_python.py",
+      "line": 207,
+      "params": [
+        {
+          "name": "report",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "block_hash",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "deploy_ids",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "trace_events",
+      "file": "src/_transfer_reports_python.py",
+      "line": 217,
+      "params": [
+        {
+          "name": "body",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "block_hash",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "deploy_ids",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "block_transfers",
+      "file": "src/_transfer_reports_python.py",
+      "line": 228,
+      "params": [
+        {
+          "name": "report",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "block_hash",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "deploy_ids",
+          "ts_type": "unknown",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "unknown",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    }
+  ],
+  "classes": [],
+  "js_only": [
+    {
+      "name": "ReportUnavailable",
+      "file": "src/_transfer_reports_python.py",
+      "line": 11,
+      "reason": "class: inherits from ValueError"
+    },
+    {
+      "name": "ReplayHistoryGone",
+      "file": "src/_transfer_reports_python.py",
+      "line": 15,
+      "reason": "class: inherits from ReportUnavailable"
+    },
+    {
+      "name": "TransferTracker",
+      "file": "src/_transfer_reports_python.py",
+      "line": 142,
+      "reason": "class: public attribute `calls`, public attribute `completed`, public attribute `fees`"
+    }
+  ],
+  "messages": true
+}

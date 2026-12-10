@@ -6,6 +6,7 @@ __pycache__/
 *.py[cod]
 *$py.class
 *.so
+/rust/audit.jsonl
 .Python
 build/
 develop-eggs/
