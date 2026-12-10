@@ -88,6 +88,7 @@ async fn exercise(pool: &PgPool) -> Result<()> {
         include_str!("../../../../migrations/006_native_transfer_lifecycle_plans.sql"),
         include_str!("../../../../migrations/007_transfer_index_names.sql"),
         include_str!("../../../../migrations/008_public_aggregates_search_and_actions.sql"),
+        include_str!("../../../../migrations/009_network_peak_tps.sql"),
     ] {
         sqlx::raw_sql(migration).execute(pool).await?;
     }

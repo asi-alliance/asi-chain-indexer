@@ -36,6 +36,8 @@ The writer consumes the range through the last finalized height, keeps all serve
 
 Use the benchmark's catch-up rates for a fixed backlog. Successful transfers and deployments are separate counts. A deployment can contain multiple transfers.
 
+For historical peak TPS, apply migration 009 and run the network metrics refresh job. It groups stored deployments by chain timestamp. Hasura exposes `get_peak_tps(p_range_hours, p_window_seconds)` to the public role. A one-second window returns the busiest second. A 60-second window returns the highest deployment count in any sliding minute divided by 60. See the [GraphQL guide](../../GRAPHQL_GUIDE.md) for a query.
+
 ```sh
 asi-chain-indexer --start-from 100
 asi-chain-indexer backfill-finality --from-height 0 --to-height 1000 --dry-run
@@ -62,3 +64,5 @@ python3 tests/rust_runtime/benchmark.py --blocks 20 --deploys 1000 --payments 50
 The sampler runs in a separate container and reads the Indexer process tree's CPU time and proportional set size (PSS) from Linux procfs. PSS apportions shared pages among processes. Memory is sampled at 200 ms intervals. PostgreSQL CPU comes from its own container's cgroup. Wall time starts when the observer releases the backlog and ends when the final cursor is visible in PostgreSQL. The fixture, sampler, database and Hasura are outside the Indexer memory measurement.
 
 Run `python3 tests/rust_runtime/sync_faults.py` with the same image variables to exercise SIGKILL and restart, retryable and permanently pruned siblings, bounded ancestor recovery, pending snapshots and unavailable replay history. The `--verify-maintenance` benchmark option checks a dry-run and applied finality backfill, aborts transfer repair with an injected missing report, retries it and compares every stable projection again.
+
+Run `python3 tests/rust_runtime/peak_tps.py` with the same images to verify the historical rollup through PostgreSQL and anonymous Hasura queries on Rust-written deployments.

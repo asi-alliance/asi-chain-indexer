@@ -9,6 +9,8 @@ on:
       - "rust/transfer-reports/**"
       - "protos/**"
       - "migrations/**"
+      - "scripts/full-init-hasura.sh"
+      - "scripts/refresh-network-metrics-once.sh"
       - "src/**"
       - "tests/**"
       - "Dockerfile"
@@ -80,6 +82,7 @@ jobs:
           persist-credentials: false
       - name: Build the release and reference images
         run: |
+          docker pull postgres:18.6-alpine
           docker build -f rust/indexer/Dockerfile -t "$INDEXER_RUST_IMAGE" .
           docker build --target production -t "$INDEXER_PYTHON_IMAGE" .
           docker build --target test -t "$INDEXER_FIXTURE_IMAGE" .
@@ -90,6 +93,8 @@ jobs:
         run: >-
           python3 tests/rust_runtime/benchmark.py --rust-first
           --blocks 3 --deploys 12 --payments 2 --verify-maintenance
+      - name: Verify historical peak TPS through PostgreSQL and public Hasura
+        run: python3 tests/rust_runtime/peak_tps.py
       - name: Build the optional Python replay extension
         run: |
           mkdir -p "$RUNNER_TEMP/replay"
