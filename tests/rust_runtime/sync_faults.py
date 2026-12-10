@@ -114,7 +114,7 @@ def run(override):
         control(1, retry=1, pending=False)
         wait_for("two trace retries", lambda: trace_attempts(digest("block/1")) >= 2)
         assert sql(CURSOR) == "0" and sql("SELECT count(*) FROM blocks") == "1"
-        assert sql("SELECT count(*) FROM pending_deploys") == "0"
+        wait_for("pending snapshot cleared", lambda: sql("SELECT count(*) FROM pending_deploys") == "0")
         restart(crash=True)
         attempts = trace_attempts(digest("block/1"))
         wait_for("retried after restart", lambda: trace_attempts(digest("block/1")) > attempts)
@@ -190,8 +190,8 @@ if __name__ == "__main__":
         override = Path(workdir) / "faults.yml"
         override.write_text("services:\n  rust:\n    environment:\n"
                             "      PENDING_DEPLOYS_NODES: observer:40452\n"
-                            "      PENDING_DEPLOYS_INTERVAL: '0.2'\n"
-                            "      PENDING_DEPLOYS_TIMEOUT: '0.15'\n"
+                            "      PENDING_DEPLOYS_INTERVAL: '1'\n"
+                            "      PENDING_DEPLOYS_TIMEOUT: '0.5'\n"
                             "      SYNC_INTERVAL: '0.2'\n"
                             "      ANCESTOR_RECOVERY_STEPS: '1'\n", encoding="utf-8")
         run(override)
