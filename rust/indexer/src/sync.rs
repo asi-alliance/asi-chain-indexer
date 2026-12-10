@@ -496,6 +496,24 @@ impl Sync {
                 break;
             }
         }
+        // A restart resumes inside a page whose blocks may already be committed.
+        // Those rows are complete and immutable, so skip their detail requests
+        // instead of re-fetching bodies that index_block would ignore. Finality is
+        // promoted by the finality sweeps, not by this re-read.
+        let ids: Vec<String> = jobs.iter().filter_map(|(_, id)| id.clone()).collect();
+        if !ids.is_empty() {
+            let stored: HashSet<String> = sqlx::query_scalar::<_, String>(
+                "SELECT block_hash FROM blocks WHERE block_hash=ANY($1)",
+            )
+            .bind(&ids)
+            .fetch_all(&self.store.pool)
+            .await?
+            .into_iter()
+            .collect();
+            if !stored.is_empty() {
+                jobs.retain(|(_, id)| id.as_ref().is_none_or(|id| !stored.contains(id)));
+            }
+        }
         let width = self.cfg.prefetch + 1;
         let reader = self.reader();
         let (sender, mut receiver) = tokio::sync::mpsc::channel(1);

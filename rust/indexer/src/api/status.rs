@@ -7,7 +7,7 @@ use axum::{
 };
 use chrono::{SecondsFormat, Utc};
 use serde_json::{Value, json};
-use std::{collections::HashSet, sync::atomic::Ordering};
+use std::{collections::HashSet, sync::atomic::Ordering, time::Duration};
 
 fn timestamp() -> String {
     Utc::now()
@@ -20,12 +20,26 @@ pub(super) async fn health() -> Json<Value> {
     Json(json!({"status":"healthy","timestamp":timestamp(),"version":"1.0.0"}))
 }
 pub(super) async fn ready(State(s): State<Shared>) -> Response {
-    let (database, node) = tokio::join!(
-        sqlx::query("SELECT 1").execute(&s.db),
-        s.node.last_finalized_block()
-    );
-    let database = database.is_ok();
-    let node = node.is_ok_and(|v| !v.is_null());
+    let database = sqlx::query("SELECT 1").execute(&s.db).await.is_ok();
+    // The sync loop probes the observer every cycle. Answer from that observation
+    // while it is fresh and probe only when it is stale, so a readiness probe adds
+    // no node request of its own.
+    let observation = s.metrics.observation();
+    let max_age = Duration::from_secs(30).max(s.config.interval * 2);
+    let fresh = observation.observed.is_some_and(|at| {
+        Utc::now()
+            .signed_duration_since(at)
+            .to_std()
+            .is_ok_and(|age| age <= max_age)
+    });
+    let node = if fresh {
+        observation.reachable
+    } else {
+        s.node
+            .last_finalized_block()
+            .await
+            .is_ok_and(|v| !v.is_null())
+    };
     let ready = database && node;
     let status = if ready {
         StatusCode::OK
