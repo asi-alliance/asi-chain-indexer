@@ -49,6 +49,8 @@ Stop the writer before transfer repair. Each repaired block commits atomically a
 
 ## Reproducing the service comparison
 
+The [benchmark report](../../docs/benchmarks/standalone-rust.md) gives wall time, committed deployments and transfers per second, process memory, and CPU for both services on 5,000 and 50,000 transfers.
+
 Use the Linux Docker CLI or WSL with Docker integration. The harness creates a new internal-only Compose network, an observer serving deterministic protobufs and replay bodies, and two fresh PostgreSQL databases. Each timed service starts with its genesis committed. The other implementation is stopped during its counterpart's sample. The harness checks the final cursor, expected counts and stable columns of 15 tables and views, excluding local insertion timestamps and surrogate identifiers. It tears down its own project and volumes after comparison.
 
 Use a Python reference image built at the desired baseline, a Python test image built from that same profile that includes the generated stubs and test helpers, and the standalone image built above. To build local Python images from a clean reference checkout, use the repository Dockerfile's `production` and `test` targets.
