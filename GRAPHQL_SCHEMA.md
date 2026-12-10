@@ -235,6 +235,9 @@ Analytics view over recent blocks (last 100 non-genesis blocks): `total_blocks`,
 ### network_metrics_view
 Schema-holder view (composite type) for Hasura that types the return of `get_network_metrics`. Columns: `bucket_start` (timestamptz), `bucket_end` (timestamptz), `avg_block_time_seconds` (numeric), `avg_tps` (numeric), `deployments_count` (bigint), `transfers_count` (bigint). The view itself returns 0 rows (`LIMIT 0`) - use `get_network_metrics()` instead.
 
+### network_peak_tps_view
+Schema-holder view (composite type) for Hasura that types the return of `get_peak_tps`. Columns: `peak_tps` (numeric), `window_start` (timestamptz), `window_end` (timestamptz), `deployments_count` (bigint), `window_seconds` (integer), `range_hours` (integer). The view itself returns 0 rows (`LIMIT 0`) - use `get_peak_tps()` instead.
+
 ### block_heights_view
 One row per DAG height, backed by the private `block_heights` table maintained by the `block_height_upsert` trigger. Tracked in Hasura with public SELECT and aggregate permission.
 
@@ -256,10 +259,16 @@ One row per DAG height, backed by the private `block_heights` table maintained b
 ### get_network_metrics
 `get_network_metrics(p_range_hours integer DEFAULT 24, p_divisions integer DEFAULT 7)` → `SETOF network_metrics_view`. **Hybrid**: if `network_metrics_buckets` has data, reads pre-aggregated buckets (fast path); otherwise computes from raw `blocks`/`deployments`/`transfers` (slow fallback). Returns time-bucketed performance metrics.
 
+### get_peak_tps
+`get_peak_tps(p_range_hours integer DEFAULT 24, p_window_seconds integer DEFAULT 1)` → `SETOF network_peak_tps_view`. Returns the highest deployment throughput over a sliding window, read from the private per-second rollup `network_tps_seconds`. `p_range_hours = 0` means all retained history. A 1-second window is index-optimized; wider windows aggregate at one-second resolution. The range ends at the newest aggregated second, and a range without data returns one zero row with null window bounds.
+
+### refresh_network_tps_seconds
+`refresh_network_tps_seconds(p_lookback_hours integer DEFAULT 720, p_rebuild_minutes integer DEFAULT 10)` → `void`. Incrementally fills `network_tps_seconds`. The first call backfills the lookback (or all history when `p_lookback_hours = 0`); later calls recompute the newest `p_rebuild_minutes` so late-indexed deploys and reorg removals are reflected. The metrics-cron calls it after `refresh_network_metrics_buckets()`.
+
 ### refresh_network_metrics_buckets
 `refresh_network_metrics_buckets(p_lookback_hours integer DEFAULT 720, p_bucket_seconds integer DEFAULT 600)` → `void`. Cron-friendly incremental refresh of `network_metrics_buckets` (default: 30 days lookback, 10-minute buckets). Upserts new/updated buckets; skips already-aggregated ranges.
 
-These functions are `LANGUAGE sql STABLE` / `LANGUAGE plpgsql` and are tracked in Hasura as callable GraphQL fields — see "Hasura function permissions" for public role access on `get_block_ancestors` / `get_block_descendants` / `get_network_metrics`.
+These functions are `LANGUAGE sql STABLE` / `LANGUAGE plpgsql` and are tracked in Hasura as callable GraphQL fields — see "Hasura function permissions" for public role access on `get_block_ancestors` / `get_block_descendants` / `get_network_metrics` / `get_peak_tps`.
 
 ## Triggers (internal, not exposed via GraphQL)
 
@@ -439,7 +448,7 @@ query GetStats {
 
 2. **`deployments.status` is always `"included"`**: the node's block-stream `DeployInfo` proto has no `status` field, so the gRPC client hardcodes `"included"` and the indexer stores that. Real post-inclusion lifecycle states (`finalized` / `failed` / `expired`) would require calling the separate `deployFinalizationStatus` RPC, which the indexer does not currently do. Use `deployments.errored` + `deployments.error_message` to detect failed deploys. The **pre-inclusion** (pending) state IS tracked — see the `pending_deploys` table, refreshed from the node's buffers every sync cycle.
 
-3. **Network metrics need manual refresh**: `get_network_metrics` reads from `network_metrics_buckets`, which is populated by `refresh_network_metrics_buckets()`. That function must be called on a cron schedule (e.g. every 10 min) — otherwise `get_network_metrics` falls back to the slow raw-aggregation path.
+3. **Network metrics need manual refresh**: `get_network_metrics` reads from `network_metrics_buckets`, which is populated by `refresh_network_metrics_buckets()`. `get_peak_tps` reads from `network_tps_seconds`, populated by `refresh_network_tps_seconds()`. Both functions must be called on a cron schedule (the shipped `metrics-cron` does this every 3 minutes) — otherwise metrics are stale or empty.
 
 4. **Balance from transfers only**: the `Wallet Balance Query` aggregates `transfers` only — genesis allocations ARE included (as `genesis_mint`-status transfers), but validator rewards and gas-fee burns are NOT tracked. For canonical on-chain balances, query `balance_states` instead.
 

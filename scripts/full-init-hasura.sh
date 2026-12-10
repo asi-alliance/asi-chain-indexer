@@ -131,6 +131,7 @@ TABLES=(
 
 VIEWS=(
   "network_metrics_view"
+  "network_peak_tps_view"
   "network_stats_view"
   "block_ancestors_view"
   "block_descendants_view"
@@ -141,6 +142,7 @@ VIEWS=(
 
 FUNCTIONS=(
   "get_network_metrics"
+  "get_peak_tps"
   "get_block_ancestors"
   "get_block_descendants"
 )
@@ -486,6 +488,16 @@ if echo "$public_hist_agg" | grep -q '"errors"'; then
   die "PUBLIC aggregate on transaction_history_view failed (allow_aggregations=true expected)."
 else
   ok "PUBLIC aggregate on transaction_history_view OK."
+fi
+
+log "PUBLIC peak TPS function test (should SUCCEED)..."
+public_peak="$(graphql_public '{"query":"{ get_peak_tps(args:{p_range_hours:1,p_window_seconds:1}) { peak_tps deployments_count window_seconds } }"}')"
+if echo "$public_peak" | grep -q '"errors"'; then
+  echo "Response:"
+  echo "$public_peak"
+  die "PUBLIC get_peak_tps failed. Check VIEWS/FUNCTIONS and function permissions."
+else
+  ok "PUBLIC get_peak_tps OK."
 fi
 
 echo

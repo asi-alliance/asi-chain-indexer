@@ -2,7 +2,7 @@
 
 ## Tracked migration commands
 
-Alembic wraps the unchanged SQL files 000–007 as forward-only revisions. Commands
+Alembic wraps the unchanged SQL files 000–009 as forward-only revisions. Commands
 use the explicitly set DATABASE_URL and the installed runtime requirements; no
 psql executable or node connection is needed. They do not run on indexer startup.
 Back up the actual database, stop indexer writers and rehearse upgrades first.
@@ -15,7 +15,7 @@ make migration-status PYTHON=python
 make migrate PYTHON=python
 ```
 
-On an empty public schema, upgrade creates 000–007 and alembic_version. Subsequent
+On an empty public schema, upgrade creates 000–009 and alembic_version. Subsequent
 runs apply only pending revisions. The whole command, including version updates,
 is transactional and holds a per-database advisory lock; a concurrent command is
 rejected. Lock waits are bounded to five seconds and each SQL statement defaults
@@ -53,8 +53,8 @@ row-level permissions, Hasura metadata or whether history repair was performed.
 The profiles were generated and tested on PostgreSQL 18.6; verify other server
 versions in a disposable rehearsal before adopting them.
 
-Fresh Compose databases still initialize through the nine SQL mounts. After that
-initialization, adopt revision 008 once to begin version tracking. Existing Compose
+Fresh Compose databases still initialize through the ten SQL mounts. After that
+initialization, adopt revision 009 once to begin version tracking. Existing Compose
 volumes need adoption of their actual level and an explicit upgrade command, for
 example docker compose run --rm --no-deps indexer python -m src.migrate status
 (with PostgreSQL already running). Do not run native alembic stamp as a shortcut:
@@ -94,6 +94,7 @@ Apply these migrations in order to a new database:
 7. `006_native_transfer_lifecycle_plans.sql`: index lifecycle lookups by initiating and completing deploy.
 8. `007_transfer_index_names.sql`: drop the duplicate transfer address indexes.
 9. `008_public_aggregates_search_and_actions.sql`: deployment actions, grouped height view and trigram search indexes.
+10. `009_network_peak_tps.sql`: per-second deployment rollup and the peak TPS query.
 
 ```bash
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/000_comprehensive_initial_schema.sql
@@ -105,10 +106,11 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/005_network_metrics_empty_
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/006_native_transfer_lifecycle_plans.sql
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/007_transfer_index_names.sql
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/008_public_aggregates_search_and_actions.sql
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/009_network_peak_tps.sql
 ```
 
 For an existing version 000 database, back up the database, stop indexer writes,
-and apply **001, 002, 003, 004, 005, 006 and 007, once each**. The migration takes table locks while widening
+and apply **001 through 009, once each**. The migration takes table locks while widening
 columns and rebuilding generated balance totals and `transaction_history_view`.
 Reload Hasura metadata after migration and before deploying the matching explorer.
 Compose runs these migrations only when initializing an empty PostgreSQL volume;
@@ -191,7 +193,7 @@ writes to `native_transfer_results`. Stop the indexer during the upgrade.
 
 ### Transfer index names migration 007
 
-The Alembic head is 008, matching the SQL initialized by current Compose.
+The Alembic head is 009, matching the SQL initialized by current Compose.
 Migration 000 creates two identical btree indexes on each transfer address
 column: `idx_transfers_from` and `idx_transfers_from_address` on `from_address`,
 and `idx_transfers_to` and `idx_transfers_to_address` on `to_address`. Each
@@ -237,11 +239,31 @@ the node-reported size.
 extension on supported PostgreSQL versions; a managed database may require the
 extension allowlist to be updated first.
 
+### Peak TPS rollup migration 009
+
+Migration 009 adds the private `network_tps_seconds` table, the
+`refresh_network_tps_seconds()` maintenance function, and the public
+`get_peak_tps()` / `network_peak_tps_view` pair. The table stores one row per
+second with at least one indexed deployment and has a
+`(deployments_count DESC, second_start)` index for cheap 1-second range peaks.
+It is intentionally not tracked in Hasura; only the function and its
+schema-holder view are public.
+
+A tracked 008 database obtains the change through `upgrade`. An unversioned
+database already initialized through SQL 009 uses `adopt --revision 009`.
+The migration does not backfill the rollup. The metrics-cron backfills
+`TPS_LOOKBACK_HOURS` (default 720) on its first run, or an operator can call
+`refresh_network_tps_seconds(0, 10)` to backfill all retained history. The first
+backfill scans `deployments`; run it while writers are stopped, or in a
+maintenance window for a large database. After applying the migration, re-run
+`scripts/full-init-hasura.sh` so Hasura tracks `network_peak_tps_view` and grants
+public EXECUTE on `get_peak_tps`.
+
 #### Applying the public metadata
 
 A Hasura `reload_metadata` alone does not track `block_heights_view` and does not
 grant `blocks_aggregate`; an existing installation keeps its previous tracking
-and permissions. After applying migration 008, with writers stopped:
+and permissions. After applying migration 008 or 009, with writers stopped:
 
 1. Review site-specific Hasura metadata and back it up.
 2. Run the idempotent public-metadata setup with the deployment's endpoint and

@@ -21,6 +21,7 @@ services:
       - ./migrations/006_native_transfer_lifecycle_plans.sql:/docker-entrypoint-initdb.d/006_native_transfer_lifecycle_plans.sql
       - ./migrations/007_transfer_index_names.sql:/docker-entrypoint-initdb.d/007_transfer_index_names.sql
       - ./migrations/008_public_aggregates_search_and_actions.sql:/docker-entrypoint-initdb.d/008_public_aggregates_search_and_actions.sql
+      - ./migrations/009_network_peak_tps.sql:/docker-entrypoint-initdb.d/009_network_peak_tps.sql
     ports:
       - "5432:5432"
     healthcheck:
@@ -122,6 +123,8 @@ services:
       DATABASE_URL: ${DATABASE_URL}
       LOOKBACK_HOURS: 168
       BUCKET_SECONDS: 300
+      TPS_LOOKBACK_HOURS: 720
+      TPS_REBUILD_MINUTES: 10
     volumes:
       - ./scripts:/scripts:ro
     networks:
