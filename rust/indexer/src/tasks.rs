@@ -243,33 +243,37 @@ impl Tasks {
                 .context("invalid bond list")?
                 .clone(),
         };
-        let active = if bonds.is_empty() {
-            None
+        let epoch_due = h - *epoch >= 100;
+        let stats_due = h - *stats >= 50;
+        let membership = if !bonds.is_empty() || epoch_due || stats_due {
+            self.node.active_validators().await
         } else {
-            self.node.active_validators().await.ok()
+            Ok(Vec::new())
         };
-        if let Some(active) = active.as_deref() {
-            self.db.refresh_validators(&bonds, Some(active), h).await?;
-        }
-        if h - *epoch >= 100 {
-            let data = self.node.epoch_info().await?;
-            let active = self.node.active_validators().await?;
+        if !bonds.is_empty() {
+            // Finalized stakes remain authoritative during a membership outage.
             self.db
-                .record_epoch(&data, h, active.len().try_into()?)
+                .refresh_validators(&bonds, membership.as_deref().ok(), h)
                 .await?;
-            *epoch = h;
         }
-        if h - *stats >= 50
-            && let Some(active) = active.as_deref()
-        {
-            let data = consensus(
-                &bonds,
-                active,
-                tip_height,
-                setting("FAULT_TOLERANCE_THRESHOLD", 0.67)?,
-            )?;
-            self.db.record_network_stats(&data, h).await?;
-            *stats = h;
+        if let Ok(active) = &membership {
+            if stats_due {
+                let data = consensus(
+                    &bonds,
+                    active,
+                    tip_height,
+                    setting("FAULT_TOLERANCE_THRESHOLD", 0.67)?,
+                )?;
+                self.db.record_network_stats(&data, h).await?;
+                *stats = h;
+            }
+            if epoch_due {
+                let data = self.node.epoch_info().await?;
+                self.db
+                    .record_epoch(&data, h, active.len().try_into()?)
+                    .await?;
+                *epoch = h;
+            }
         }
         if h >= 0 && verified.is_none_or(|v| h - v >= 500) {
             let chain = self.node.main_chain(20).await?;
@@ -293,7 +297,9 @@ impl Tasks {
             }
             *verified = Some(h);
         }
-        Ok(())
+        // Chain verification can run during an outage. Retry the membership lookup
+        // on the next cycle, even if the cursor stays at the same height.
+        membership.map(|_| ())
     }
     pub async fn pending(&self) -> Result<()> {
         let clients = self

@@ -10,7 +10,7 @@ use bytes::Bytes;
 use futures::{StreamExt, stream};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Arc,
     time::Instant,
 };
@@ -480,6 +480,22 @@ impl Sync {
         }
         self.metrics.pruned(self.coverage.page(&page.pruned), 0);
         self.coverage.save(&self.store).await?;
+        // A restart can revisit committed siblings. Read their heights before
+        // trusting the summary, and refetch bodies for rows that still need a size.
+        let ids: Vec<&str> = rows.values().flatten().map(String::as_str).collect();
+        let mut stored = HashMap::new();
+        if !ids.is_empty() {
+            let records = sqlx::query_as::<_, (String, i64, bool)>(
+                "SELECT block_hash, block_number, block_size IS NOT NULL
+                 FROM blocks WHERE block_hash=ANY($1)",
+            )
+            .bind(&ids)
+            .fetch_all(&self.store.pool)
+            .await?;
+            for (id, height, has_size) in records {
+                stored.insert(id, (height, has_size));
+            }
+        }
         // Height markers follow all siblings, including the empty set at a pruned height.
         let mut jobs = Vec::new();
         for h in start..=end {
@@ -488,30 +504,21 @@ impl Sync {
             }
             if let Some(ids) = rows.get(&h) {
                 for id in ids {
+                    if let Some(&(stored_height, has_size)) = stored.get(id) {
+                        ensure!(
+                            h == stored_height,
+                            "summary height {h} disagrees with stored height {stored_height} for {id}"
+                        );
+                        if has_size {
+                            continue;
+                        }
+                    }
                     jobs.push((h, Some(id.clone())));
                 }
             }
             jobs.push((h, None));
             if unavailable.contains(&h) {
                 break;
-            }
-        }
-        // A restart resumes inside a page whose blocks may already be committed.
-        // Those rows are complete and immutable, so skip their detail requests
-        // instead of re-fetching bodies that index_block would ignore. Finality is
-        // promoted by the finality sweeps, not by this re-read.
-        let ids: Vec<String> = jobs.iter().filter_map(|(_, id)| id.clone()).collect();
-        if !ids.is_empty() {
-            let stored: HashSet<String> = sqlx::query_scalar::<_, String>(
-                "SELECT block_hash FROM blocks WHERE block_hash=ANY($1)",
-            )
-            .bind(&ids)
-            .fetch_all(&self.store.pool)
-            .await?
-            .into_iter()
-            .collect();
-            if !stored.is_empty() {
-                jobs.retain(|(_, id)| id.as_ref().is_none_or(|id| !stored.contains(id)));
             }
         }
         let width = self.cfg.prefetch + 1;

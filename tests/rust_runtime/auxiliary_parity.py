@@ -11,7 +11,7 @@ HERE = Path(__file__).resolve().parent
 
 
 def main():
-    env = dict(os.environ, BLOCKS="102", DEPLOYS="0", PAYMENTS="0")
+    env = dict(os.environ, BLOCKS="201", DEPLOYS="0", PAYMENTS="0")
     for image in (
         "INDEXER_FIXTURE_IMAGE",
         "INDEXER_PYTHON_IMAGE",
@@ -78,7 +78,7 @@ def main():
                 "observer",
                 "python",
                 "/fixture/auxiliary_assertions.py",
-                timeout=220,
+                timeout=420,
             )
         except BaseException:
             dc("logs", "--tail", "35", "observer", "python", "rust", check=False)

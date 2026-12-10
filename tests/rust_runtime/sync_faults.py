@@ -72,6 +72,9 @@ def run(override):
     def control(tip, **faults):
         http("control", {"tip": tip, **faults})
 
+    def read_counts(height, block_hash):
+        return http("control", {"read_counts": {"height": height, "hash": block_hash}})
+
     def cursor(height):
         wait_for(f"committed height {height}", lambda: sql(CURSOR) == str(height))
 
@@ -99,10 +102,10 @@ def run(override):
     def snapshot():
         # Include physical row IDs and write timestamps to detect delete/reinsert
         # as well as duplicate events or mutation of an already committed amount.
-        components = ["(SELECT array_agg(block_hash ORDER BY block_hash)::text FROM blocks)",
-                      "(SELECT array_agg(deploy_id ORDER BY deploy_id)::text FROM deployments)"]
-        for table in ("transfers", "native_transfer_calls", "native_transfer_results"):
-            components.append(f"(SELECT md5(coalesce(jsonb_agg(to_jsonb(t) ORDER BY id)::text,'[]')) FROM {table} t)")
+        components = []
+        for table, key in (("blocks", "block_hash"), ("deployments", "deploy_id"),
+                           ("transfers", "id"), ("native_transfer_calls", "id"), ("native_transfer_results", "id")):
+            components.append(f"(SELECT md5(coalesce(jsonb_agg(to_jsonb(t) ORDER BY {key})::text,'[]')) FROM {table} t)")
         return sql("SELECT " + ", ".join(components))
 
     def test_startup():
@@ -195,6 +198,12 @@ def run(override):
         wait_for("missing interior height holds progress", lambda:
                  "incomplete range after height 0" in command("docker", "logs", "--tail", "100", containers["rust"]).stdout)
         assert sql(CURSOR) == "0" and sql("SELECT count(*) FROM blocks") == "1"
+        before = snapshot()
+        control(1, start_fault="relocated_hash")
+        wait_for("relocated hash processed", lambda:
+                 sql(CURSOR) != "0" or read_counts(1, digest("block/0"))["ranges"] >= 2)
+        assert sql(CURSOR) == "0", "the genesis hash cannot cover height one"
+        assert before == snapshot()
         control(1, retry=1, pending=False)
         wait_for("two trace retries", lambda: trace_attempts(digest("block/1")) >= 2)
         assert sql(CURSOR) == "0" and sql("SELECT count(*) FROM blocks") == "1"
@@ -206,16 +215,32 @@ def run(override):
         control(1)
         cursor(1)
         assert sql("SELECT count(*) FROM transfers") == "2"
-        print("PASS pending snapshot, retry rollback and process restart", flush=True)
+        assert sql("SELECT block_hash FROM blocks WHERE block_number=1") == digest("block/1")
+        print("PASS relocated hash rejection, corrected range, pending snapshot, retry rollback and process restart", flush=True)
 
         control(2, sibling="unavailable")
         wait_for("served sibling", lambda: sql("SELECT count(*) FROM blocks WHERE block_number=2") == "1")
         assert sql(CURSOR) == "1"
+        # A previous process can have committed a sibling before the height
+        # cursor advanced. Older schemas leave the size of that row NULL.
+        command("docker", "stop", containers["rust"])
+        stored = f"block_hash='{digest('block/2')}'"
+        expected_size = sql(f"SELECT block_size FROM blocks WHERE {stored}")
+        assert int(expected_size) > 0
         before = snapshot()
+        sql(f"UPDATE blocks SET block_size=NULL WHERE {stored}")
+        assert sql(f"SELECT block_size IS NULL FROM blocks WHERE {stored}") == "t"
         started = restart()
+        wait_for("partial restart restores the existing block's size", lambda:
+                 sql(f"SELECT block_size FROM blocks WHERE {stored}") == expected_size)
         # Wait for the second writer to process that same range again.
         wait_for("retryable sibling after restart", lambda: "retryable bodies at height 2" in
                  command("docker", "logs", "--since", started, containers["rust"]).stdout)
+        healed = read_counts(2, digest("block/2"))
+        # By the second new range request at least one full retry has finished.
+        wait_for("complete sibling revisited", lambda:
+                 read_counts(2, digest("block/2"))["ranges"] >= healed["ranges"] + 2)
+        assert read_counts(2, digest("block/2"))["details"] == healed["details"]
         assert sql(CURSOR) == "1" and before == snapshot()
         control(2, sibling="pruned")
         cursor(2)
@@ -226,7 +251,7 @@ def run(override):
         cursor(3)
         degraded = state("block_coverage")["degraded_blocks"][digest("block/3")]
         assert degraded == {"block_height": 3, "missing_parents": [sibling]}
-        print("PASS retryable sibling, permanent pruning and durable degraded child", flush=True)
+        print("PASS partial restart restores NULL size and preserves complete rows, permanent pruning and durable degraded child", flush=True)
 
         hidden = digest("hidden/3")
         control(4, retry_hash=hidden)

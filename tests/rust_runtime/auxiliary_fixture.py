@@ -1,8 +1,9 @@
-"""Three served heights with validator churn, a DAG merge and two pending snapshots."""
+"""Validator churn and outages, empty consensus snapshots, a DAG merge and pending deploys."""
 
 import hashlib
 import json
 
+from aiohttp import web
 from src.grpc_node_client import common
 import DeployServiceV1_pb2 as wire
 
@@ -19,9 +20,9 @@ class AuxiliaryFixture:
     def __init__(self, node):
         from test_transfer_reports import payment, report
 
-        if node.height != 102:
+        if node.height != 201:
             raise ValueError(
-                "the auxiliary scenario requires exactly 102 fixture heights"
+                "the auxiliary scenario requires exactly 201 fixture heights"
             )
         left, merge = node.blocks[101:103]
         self.sibling = common.BlockInfo()
@@ -59,6 +60,13 @@ class AuxiliaryFixture:
                 "finish",
                 calls[1:],
             ),
+            # C's stake decreases while membership is unreachable. The block
+            # writer only takes the greatest historical stake, so observing the
+            # lower value requires a successful validator maintenance pass.
+            (node.blocks[150], [(KEY_B, 6 * UNIT), (KEY_C, 2 * UNIT)], [], None, []),
+            # Height 200 has neither bonds nor active members. At 201 bonds
+            # return while the successful active membership remains empty.
+            (node.blocks[201], [(KEY_B, 6 * UNIT), (KEY_C, 2 * UNIT)], [], None, []),
         ]
         for body, bonds, justifications, label, events in entries:
             info = body.blockInfo
@@ -97,6 +105,10 @@ class AuxiliaryFixture:
 
     @staticmethod
     def active(tip):
+        if tip == 150:
+            raise web.HTTPServiceUnavailable(text="fixture validator membership unavailable")
+        if tip >= 200:
+            return []
         key, weight = (KEY_A, 3) if tip == 100 else (KEY_C, 4)
         return [{"publicKey": key, "stake": str(weight * UNIT)}]
 

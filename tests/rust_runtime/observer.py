@@ -215,8 +215,8 @@ async def main(observer_type=Observer):
             return web.json_response({"validators": []})
         async def epoch(request):
             if node.auxiliary:
-                return web.json_response({"currentEpoch": 5, "epochLength": 20, "quarantineLength": 30,
-                                          "blocksUntilNextEpoch": 120 - node.tip})
+                return web.json_response({"currentEpoch": node.tip // 20, "epochLength": 20,
+                                          "quarantineLength": 30, "blocksUntilNextEpoch": 20 - node.tip % 20})
             return web.json_response({"currentEpoch": 0, "epochLength": 10000, "quarantineLength": 50000,
                                       "blocksUntilNextEpoch": 10000-node.tip})
         async def coverage(request):

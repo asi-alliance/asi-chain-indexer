@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import time
 import urllib.request
 
 import asyncpg
@@ -192,6 +193,53 @@ async def snapshot(conn, tip):
     return projection, first_seen
 
 
+async def check_membership(target, conn, tip):
+    seen = 150 if tip <= 200 else 201
+    expected = [
+        (KEY_A, UNIT, "inactive", 100, 102),
+        (KEY_B, 6 * UNIT, "bonded", 100, seen),
+        (KEY_C, 2 * UNIT, "active" if tip <= 200 else "bonded", 101, seen),
+    ]
+    # Header and HTTP membership are separate reads. A request holding header
+    # 150 may legitimately see the recovered empty membership after tip moves.
+    # Check absence only while the observer still serves the 503.
+    sample_height = 150 if tip == 150 else 200
+    expected_stats = [] if tip == 150 else [(200, 0, 0, 0, 0, "critical")]
+    deadline = time.monotonic() + 90
+    first_refresh = None
+    while True:
+        async with conn.transaction(isolation="repeatable_read", readonly=True):
+            cursor = await conn.fetchval(
+                "SELECT value::int FROM indexer_state WHERE key='last_indexed_block'"
+            )
+            members = await conn.fetch(
+                "SELECT public_key,total_stake,status,first_seen_block,last_seen_block,updated_at "
+                "FROM validators ORDER BY public_key"
+            )
+            stats = await conn.fetch(
+                "SELECT DISTINCT block_number,total_validators,active_validators,validators_in_quarantine,"
+                "consensus_participation,consensus_status FROM network_stats "
+                "WHERE block_number=$1", sample_height
+            )
+        rows = [tuple(member)[:-1] for member in members]
+        samples = list(map(tuple, stats))
+        if tip == 150:
+            assert not samples, (target, "consensus row while /api/validators returns 503", samples)
+        if cursor == tip and rows == expected and samples == expected_stats:
+            if tip != 150:
+                return
+            # The next maintenance pass can start only after the previous
+            # consensus attempt has finished. Hold the 503 across both passes.
+            updated = next(member["updated_at"] for member in members if member["public_key"] == KEY_C)
+            if first_refresh is not None and updated > first_refresh:
+                return
+            if first_refresh is None:
+                first_refresh = updated
+        if time.monotonic() >= deadline:
+            raise AssertionError((target, tip, cursor, rows, expected, samples, expected_stats))
+        await asyncio.sleep(0.2)
+
+
 async def main():
     conns = {}
     try:
@@ -215,6 +263,15 @@ async def main():
                 flush=True,
             )
             assert outputs["python"] == outputs["rust"], outputs
+        for tip in (150, 200, 201):
+            set_tip(tip)
+            await asyncio.gather(*(check_membership(target, conn, tip) for target, conn in conns.items()))
+            if tip == 150:
+                for target, conn in conns.items():
+                    assert not await conn.fetchval(
+                        "SELECT EXISTS(SELECT FROM network_stats WHERE block_number=150)"
+                    ), f"{target} recorded consensus during the validator outage"
+            print(f"Python and Rust validator and consensus projections agree at height {tip}", flush=True)
     finally:
         await asyncio.gather(*(c.close() for c in conns.values()))
 
