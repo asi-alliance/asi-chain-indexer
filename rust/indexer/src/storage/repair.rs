@@ -1,5 +1,80 @@
 use super::*;
 
+pub(super) async fn prepare_movements(db: &mut PgConnection) -> Result<()> {
+    // Each pooled PostgreSQL session has its own staging table. Each transaction
+    // starts with an empty set, including after a cancelled or failed repair.
+    sqlx::query(
+        "CREATE TEMP TABLE IF NOT EXISTS indexer_repair_movements (
+        deploy text NOT NULL, idx integer NOT NULL, result text UNIQUE,
+        src text NOT NULL, pk text, dst text NOT NULL, raw numeric NOT NULL,
+        scaled numeric NOT NULL, decimals integer NOT NULL, status text NOT NULL,
+        existing_id bigint UNIQUE, PRIMARY KEY(deploy,idx)
+    ) ON COMMIT DELETE ROWS",
+    )
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+pub(super) async fn apply_movements(
+    db: &mut PgConnection,
+    block: BlockRef<'_>,
+    owned: Option<&HashSet<String>>,
+) -> Result<()> {
+    if let Some(owned) = owned {
+        sqlx::query(
+            "UPDATE pg_temp.indexer_repair_movements w SET existing_id=t.id
+            FROM transfers t WHERE t.native_result_id=w.result",
+        )
+        .execute(&mut *db)
+        .await?;
+        let ids = owned.iter().map(String::as_str).collect::<Vec<_>>();
+        sqlx::query("DELETE FROM transfers t WHERE t.deploy_id=ANY($1)
+            AND NOT EXISTS(SELECT FROM pg_temp.indexer_repair_movements w WHERE w.existing_id=t.id)")
+            .bind(ids).execute(&mut *db).await?;
+    } else {
+        // A genesis mint or bond has one movement per synthetic deploy. Its
+        // signed replay result is absent, including on pre-event-index ledgers.
+        sqlx::query(
+            "UPDATE pg_temp.indexer_repair_movements w SET existing_id=(
+            SELECT t.id FROM transfers t WHERE t.block_hash=$1 AND t.deploy_id=w.deploy
+            ORDER BY (t.event_index IS NOT DISTINCT FROM w.idx) DESC, t.id LIMIT 1)",
+        )
+        .bind(block.hash)
+        .execute(&mut *db)
+        .await?;
+        sqlx::query(
+            "DELETE FROM transfers t WHERE t.block_hash=$1 AND NOT EXISTS(
+            SELECT FROM pg_temp.indexer_repair_movements w WHERE w.existing_id=t.id)",
+        )
+        .bind(block.hash)
+        .execute(&mut *db)
+        .await?;
+    }
+    // Release only changed event slots before remapping them. This also handles two
+    // valid results whose stored event indices were accidentally transposed.
+    sqlx::query(
+        "UPDATE transfers t SET event_index=NULL FROM pg_temp.indexer_repair_movements w
+        WHERE t.id=w.existing_id AND (t.deploy_id,t.event_index) IS DISTINCT FROM (w.deploy,w.idx)",
+    )
+    .execute(&mut *db)
+    .await?;
+    sqlx::query("UPDATE transfers t SET
+        (deploy_id,block_hash,block_number,event_index,native_result_id,from_address,from_public_key,
+         to_address,amount_dust,amount_asi,token_decimals,timestamp,status)=
+        (w.deploy,$1,$2,w.idx,w.result,w.src,w.pk,w.dst,w.raw,w.scaled,w.decimals,$3,w.status)
+        FROM pg_temp.indexer_repair_movements w WHERE t.id=w.existing_id AND
+        (t.deploy_id,t.block_hash,t.block_number,t.event_index,t.native_result_id,t.from_address,
+         t.from_public_key,t.to_address,t.amount_dust,t.amount_asi,t.token_decimals,t.timestamp,t.status)
+        IS DISTINCT FROM (w.deploy,$1,$2,w.idx,w.result,w.src,w.pk,w.dst,w.raw,w.scaled,w.decimals,$3,w.status)")
+        .bind(block.hash).bind(block.height).bind(block.time).execute(&mut *db).await?;
+    sqlx::query("INSERT INTO transfers(deploy_id,block_hash,block_number,event_index,native_result_id,
+        from_address,from_public_key,to_address,amount_dust,amount_asi,token_decimals,timestamp,status)
+        SELECT deploy,$1,$2,idx,result,src,pk,dst,raw,scaled,decimals,$3,status
+        FROM pg_temp.indexer_repair_movements WHERE existing_id IS NULL ORDER BY deploy,idx")
+        .bind(block.hash).bind(block.height).bind(block.time).execute(&mut *db).await?;
+    Ok(())
+}
 impl Store {
     /// Replay one already indexed block without changing the owner of a deploy
     /// that was included on multiple branches, or advancing the sync cursor.
@@ -42,15 +117,6 @@ impl Store {
             .bind(hash).bind(&ids).fetch_one(&mut *tx).await?;
         ensure!(!omitted, "stored deployment missing from repair block");
         if height == 0 {
-            sqlx::query("DELETE FROM transfers WHERE block_hash=$1")
-                .bind(hash)
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("DELETE FROM deployments WHERE block_hash=$1 AND deployment_type IN ('genesis_mint','genesis_bond')").bind(hash).execute(&mut *tx).await?;
-            sqlx::query("DELETE FROM balance_states WHERE block_hash=$1")
-                .bind(hash)
-                .execute(&mut *tx)
-                .await?;
             genesis::store(
                 &mut tx,
                 hash,
@@ -58,6 +124,7 @@ impl Store {
                 decimals,
                 deploys,
                 items(info, "bonds")?,
+                true,
             )
             .await?;
         } else {
@@ -85,7 +152,7 @@ impl Store {
                     &ids,
                 )?;
                 let existing: Vec<(String, String)> = sqlx::query_as(
-                    "SELECT deploy_id,block_hash FROM deployments WHERE deploy_id=ANY($1)",
+                    "SELECT deploy_id,block_hash FROM deployments WHERE deploy_id=ANY($1) ORDER BY deploy_id FOR UPDATE",
                 )
                 .bind(&ids)
                 .fetch_all(&mut *tx)

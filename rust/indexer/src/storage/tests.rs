@@ -273,6 +273,13 @@ async fn exercise(pool: &PgPool) -> Result<()> {
             .index_block(&body, Some(wire.as_bytes()), &allowed)
             .await?;
     }
+    let unchanged = "SELECT jsonb_build_array(
+        (SELECT jsonb_agg(to_jsonb(t) ORDER BY t.id) FROM transfers t),
+        (SELECT jsonb_agg(to_jsonb(t) ORDER BY t.call_id,t.result_id) FROM native_transfer_lifecycle t),
+        (SELECT jsonb_agg(to_jsonb(b) ORDER BY b.id) FROM balance_states b),
+        (SELECT jsonb_agg(to_jsonb(d) ORDER BY d.deploy_id) FROM deployments d WHERE d.block_number=0)
+    )::text";
+    let before: String = sqlx::query_scalar(unchanged).fetch_one(pool).await?;
     for _ in 0..2 {
         repair.repair_block(&genesis, None, &allowed).await?;
         for (body, deployment, events) in [
@@ -307,6 +314,11 @@ async fn exercise(pool: &PgPool) -> Result<()> {
         .fetch_one(pool)
         .await?;
         ensure!(owner == ("i2".into(), 18));
+        let after: String = sqlx::query_scalar(unchanged).fetch_one(pool).await?;
+        ensure!(
+            after == before,
+            "repair changed existing lifecycle, transfers, or genesis rows"
+        );
         ensure!(store.cursor().await? == Some(3));
     }
     let bad = report("c", "later", vec![response(false)]);
@@ -339,6 +351,60 @@ async fn exercise(pool: &PgPool) -> Result<()> {
             .fetch_one(pool)
             .await?;
     ensure!(decimals == 18);
+    check_repair_projection(pool, &store, &repair).await?;
+    Ok(())
+}
+
+async fn check_repair_projection(pool: &PgPool, store: &Store, repair: &Store) -> Result<()> {
+    let allowed = HashSet::new();
+    let body = block("partial", 1, &["root"], vec![deploy("partial-payment")]);
+    let events = (0..3).flat_map(|_| [call(), response(true)]).collect();
+    let wire = report("partial", "partial-payment", events);
+    store.index_block(&body, Some(&wire), &allowed).await?;
+    let projection="SELECT l.call_index,l.transfer_id,t.created_at::text FROM native_transfer_lifecycle l
+        LEFT JOIN transfers t ON t.id=l.transfer_id WHERE l.completion_deploy_id='partial-payment' ORDER BY l.call_index";
+    let before: Vec<(i32, i64, String)> = sqlx::query_as(projection).fetch_all(pool).await?;
+    ensure!(before.len() == 3);
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM transfers WHERE id=$1")
+        .bind(before[2].1)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE transfers SET event_index=NULL,to_address='stale' WHERE deploy_id='partial-payment'").execute(&mut *tx).await?;
+    sqlx::query("UPDATE transfers SET event_index=CASE WHEN id=$1 THEN 1 ELSE 0 END WHERE deploy_id='partial-payment'")
+        .bind(before[0].1).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO transfers(deploy_id,block_hash,block_number,event_index,from_address,to_address,amount_dust,amount_asi,timestamp)
+        VALUES('partial-payment','partial',1,2,'stale','stale',1,1,1)").execute(&mut *tx).await?;
+    tx.commit().await?;
+    let missing: Option<i64> = sqlx::query_scalar(
+        "SELECT transfer_id FROM native_transfer_lifecycle
+        WHERE completion_deploy_id='partial-payment' AND call_index=2",
+    )
+    .fetch_one(pool)
+    .await?;
+    ensure!(missing.is_none());
+    repair.repair_block(&body, Some(&wire), &allowed).await?;
+    let after: Vec<(i32, i64, String)> = sqlx::query_as(projection).fetch_all(pool).await?;
+    ensure!(
+        after.len() == 3 && after[..2] == before[..2] && after[2].1 != before[2].1,
+        "repair must retain existing public transfer IDs and creation timestamps"
+    );
+    let corrected: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM native_transfer_lifecycle l
+        JOIN transfers t ON t.id=l.transfer_id WHERE l.completion_deploy_id='partial-payment'
+        AND l.call_index=t.event_index AND t.to_address='target'",
+    )
+    .fetch_one(pool)
+    .await?;
+    ensure!(corrected == 3);
+    let obsolete:i64=sqlx::query_scalar("SELECT count(*) FROM transfers WHERE deploy_id='partial-payment' AND native_result_id IS NULL").fetch_one(pool).await?;
+    ensure!(obsolete == 0);
+    repair.repair_block(&body, Some(&wire), &allowed).await?;
+    let repeated: Vec<(i32, i64, String)> = sqlx::query_as(projection).fetch_all(pool).await?;
+    ensure!(
+        repeated == after,
+        "repeat repair must preserve newly restored transfers too"
+    );
     Ok(())
 }
 

@@ -35,6 +35,7 @@ class Observer(svc.DeployServiceServicer):
         self.traces = {}
         self.key = "04" + "12" * 64
         total = 0
+        fingerprint = hashlib.sha256()
         for height in range(blocks + 1):
             count = 0 if height == 0 else deploys // blocks + int(height <= deploys % blocks)
             block_hash = digest(f"block/{height}")
@@ -66,8 +67,12 @@ class Observer(svc.DeployServiceServicer):
                     json.dump(entry, out, separators=(",", ":"))
                     total += 1
                 out.write("]}}")
+            fingerprint.update(hashlib.sha256(body.SerializeToString(deterministic=True)).digest())
+            with (self.directory / block_hash).open("rb") as trace:
+                fingerprint.update(hashlib.file_digest(trace, "sha256").digest())
             self.by_hash[block_hash] = body
             self.blocks.append(body)
+        self.fixture_sha256 = fingerprint.hexdigest()
         self.height = blocks
 
     def enable_fault_scenario(self):
@@ -194,7 +199,8 @@ async def main():
         app.router.add_get("/reporting/trace", node.trace)
         app.router.add_post("/control", node.control)
         async def status(request):
-            return web.json_response({"height": node.height, "tip": node.tip, "traces": node.traces})
+            return web.json_response({"height": node.height, "tip": node.tip, "traces": node.traces,
+                                      "fixture_sha256": node.fixture_sha256})
         async def validators(request):
             return web.json_response({"validators": []})
         async def epoch(request):

@@ -49,6 +49,7 @@ pub(super) async fn store(
     decimals: i32,
     deploys: &[Value],
     bonds: &[Value],
+    repairing: bool,
 ) -> Result<u64> {
     let mut rows = vec![];
     let mut balances = BTreeMap::new();
@@ -91,11 +92,53 @@ pub(super) async fn store(
             .is_none(),
         "duplicate PoS genesis balance"
     );
+    if repairing {
+        repair::prepare_movements(db).await?;
+    }
     for batch in rows.chunks(512) {
-        sqlx::query("INSERT INTO deployments(deploy_id,block_number,block_hash,deployer,deployer_address,term,timestamp,sig,deployment_type,deployment_action,errored,status) SELECT id,0,$2,pk,src,term,$3,id,kind,kind,false,'included' FROM jsonb_to_recordset($1) r(id text,pk text,src text,term text,kind text)")
-            .bind(sqlx::types::Json(batch)).bind(hash).bind(time).execute(&mut *db).await?;
-        sqlx::query("INSERT INTO transfers(token_decimals,event_index,timestamp,deploy_id,block_hash,block_number,from_address,from_public_key,to_address,amount_dust,amount_asi,status) SELECT $2,0,$3,id,$4,0,src,CASE WHEN kind='genesis_bond' THEN pk END,dst,raw,scaled,kind FROM jsonb_to_recordset($1) r(id text,src text,pk text,dst text,raw numeric,scaled numeric,kind text)")
+        let changed=sqlx::query("INSERT INTO deployments AS d(deploy_id,block_number,block_hash,deployer,deployer_address,term,timestamp,sig,deployment_type,deployment_action,errored,status)
+            SELECT id,0,$2,pk,src,term,$3,id,kind,kind,false,'included' FROM jsonb_to_recordset($1) r(id text,pk text,src text,term text,kind text)
+            ON CONFLICT(deploy_id) DO UPDATE SET
+              (block_number,deployer,deployer_address,term,timestamp,sig,deployment_type,deployment_action,errored,status,
+               sig_algorithm,phlo_price,phlo_limit,phlo_cost,valid_after_block_number,error_message,seq_num,shard_id)=
+              (0,excluded.deployer,excluded.deployer_address,excluded.term,excluded.timestamp,excluded.sig,excluded.deployment_type,
+               excluded.deployment_action,false,'included',excluded.sig_algorithm,excluded.phlo_price,excluded.phlo_limit,excluded.phlo_cost,NULL,NULL,NULL,NULL)
+            WHERE $4 AND d.block_hash=excluded.block_hash AND d.deployment_type IN ('genesis_bond','genesis_mint')")
+            .bind(sqlx::types::Json(batch)).bind(hash).bind(time).bind(repairing).execute(&mut *db).await?;
+        ensure!(
+            changed.rows_affected() == batch.len() as u64,
+            "genesis deployment collides with an existing deployment"
+        );
+        if repairing {
+            sqlx::query("INSERT INTO pg_temp.indexer_repair_movements(deploy,idx,src,pk,dst,raw,scaled,decimals,status)
+                SELECT id,0,src,CASE WHEN kind='genesis_bond' THEN pk END,dst,raw,scaled,$2,kind
+                FROM jsonb_to_recordset($1) r(id text,src text,pk text,dst text,raw numeric,scaled numeric,kind text)")
+                .bind(sqlx::types::Json(batch)).bind(decimals).execute(&mut *db).await?;
+        } else {
+            sqlx::query("INSERT INTO transfers(token_decimals,event_index,timestamp,deploy_id,block_hash,block_number,from_address,from_public_key,to_address,amount_dust,amount_asi,status) SELECT $2,0,$3,id,$4,0,src,CASE WHEN kind='genesis_bond' THEN pk END,dst,raw,scaled,kind FROM jsonb_to_recordset($1) r(id text,src text,pk text,dst text,raw numeric,scaled numeric,kind text)")
             .bind(sqlx::types::Json(batch)).bind(decimals).bind(time).bind(hash).execute(&mut *db).await?;
+        }
+    }
+    if repairing {
+        repair::apply_movements(
+            db,
+            BlockRef {
+                hash,
+                height: 0,
+                time,
+                decimals,
+            },
+            None,
+        )
+        .await?;
+        sqlx::query("DELETE FROM deployments d WHERE d.block_hash=$1 AND d.deployment_type IN ('genesis_bond','genesis_mint')
+            AND NOT EXISTS(SELECT FROM pg_temp.indexer_repair_movements w WHERE w.deploy=d.deploy_id)")
+            .bind(hash).execute(&mut *db).await?;
+        sqlx::query("DELETE FROM balance_states WHERE block_hash=$1 AND address<>ALL($2)")
+            .bind(hash)
+            .bind(balances.keys().collect::<Vec<_>>())
+            .execute(&mut *db)
+            .await?;
     }
     let balances = balances
         .into_iter()
@@ -105,7 +148,13 @@ pub(super) async fn store(
         })
         .collect::<Vec<_>>();
     for batch in balances.chunks(512) {
-        sqlx::query("INSERT INTO balance_states(token_decimals,address,block_hash,block_number,unbonded_balance_dust,unbonded_balance_asi,bonded_balance_dust,bonded_balance_asi) SELECT $2,addr,$3,0,CASE WHEN bonded THEN 0 ELSE raw END,CASE WHEN bonded THEN 0 ELSE scaled END,CASE WHEN bonded THEN raw ELSE 0 END,CASE WHEN bonded THEN scaled ELSE 0 END FROM jsonb_to_recordset($1) r(addr text,raw numeric,scaled numeric,bonded bool)")
+        sqlx::query("INSERT INTO balance_states AS b(token_decimals,address,block_hash,block_number,unbonded_balance_dust,unbonded_balance_asi,bonded_balance_dust,bonded_balance_asi)
+            SELECT $2,addr,$3,0,CASE WHEN bonded THEN 0 ELSE raw END,CASE WHEN bonded THEN 0 ELSE scaled END,CASE WHEN bonded THEN raw ELSE 0 END,CASE WHEN bonded THEN scaled ELSE 0 END FROM jsonb_to_recordset($1) r(addr text,raw numeric,scaled numeric,bonded bool)
+            ON CONFLICT(address,block_hash) DO UPDATE SET
+              (token_decimals,block_number,unbonded_balance_dust,unbonded_balance_asi,bonded_balance_dust,bonded_balance_asi,updated_at)=
+              (excluded.token_decimals,0,excluded.unbonded_balance_dust,excluded.unbonded_balance_asi,excluded.bonded_balance_dust,excluded.bonded_balance_asi,now())
+            WHERE (b.token_decimals,b.block_number,b.unbonded_balance_dust,b.unbonded_balance_asi,b.bonded_balance_dust,b.bonded_balance_asi)
+              IS DISTINCT FROM (excluded.token_decimals,0,excluded.unbonded_balance_dust,excluded.unbonded_balance_asi,excluded.bonded_balance_dust,excluded.bonded_balance_asi)")
             .bind(sqlx::types::Json(batch)).bind(decimals).bind(hash).execute(&mut *db).await?;
     }
     Ok(rows.len() as u64)

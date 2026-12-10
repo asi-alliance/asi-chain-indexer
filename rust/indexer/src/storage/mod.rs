@@ -294,6 +294,7 @@ impl Store {
                 self.decimals,
                 deploys,
                 items(info, "bonds")?,
+                false,
             )
             .await?
         } else if self.extract && parents.len() >= 2 {

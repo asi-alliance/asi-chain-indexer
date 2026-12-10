@@ -43,7 +43,10 @@ async def run():
     db = await asyncpg.connect(f"postgresql://indexer:localonly@pg-{target}:5432/asichain")
     cursor_sql = "SELECT value::bigint FROM indexer_state WHERE key='last_indexed_block'"
     async with aiohttp.ClientSession() as session:
-        tip = (await (await session.get("http://observer:40453/ready")).json())["height"]
+        async with session.get("http://observer:40453/ready") as response:
+            response.raise_for_status()
+            fixture = await response.json()
+        tip = fixture["height"]
         assert await db.fetchval(cursor_sql) == 0, "benchmark requires an indexed genesis and fresh DB"
         cpu0, peak = resources()
         started = time.monotonic()
@@ -61,6 +64,7 @@ async def run():
     n = await db.fetchval("SELECT count(*) FROM deployments")
     t = await db.fetchval("SELECT count(*) FROM transfers")
     print(json.dumps(dict(target=target, blocks=tip, deployments=n, transfers=t,
+                          fixture_sha256=fixture["fixture_sha256"],
                           seconds=elapsed, process_cpu_seconds=cpu-cpu0,
                           sampled_peak_process_tree_pss_mib=peak,
                           deploys_per_second=n/elapsed, transfers_per_second=t/elapsed)))

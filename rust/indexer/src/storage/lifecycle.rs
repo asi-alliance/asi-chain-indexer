@@ -101,6 +101,7 @@ impl Writes {
         hash: &str,
         height: i64,
         time: i64,
+        repairing: bool,
     ) -> Result<()> {
         if !self.calls.is_empty() {
             let affected=sqlx::query("INSERT INTO native_transfer_calls AS c(id,block_hash,deploy_id,event_index,return_channel,from_address,to_address,requested_amount,token_decimals,timestamp) SELECT id,$2,deploy,idx,ch,src,dst,raw,dec,$3 FROM jsonb_to_recordset($1) r(id text,deploy text,idx int,ch text,src text,dst text,raw text,dec int)
@@ -128,8 +129,15 @@ impl Writes {
             self.aliases.clear();
         }
         if !self.transfers.is_empty() {
-            sqlx::query("INSERT INTO transfers(deploy_id,block_hash,block_number,event_index,native_result_id,from_address,from_public_key,to_address,amount_dust,amount_asi,token_decimals,timestamp,status) SELECT deploy,$2,$3,idx,result,src,pk,dst,raw,scaled,dec,$4,'success' FROM jsonb_to_recordset($1) r(deploy text,idx int,result text,src text,pk text,dst text,raw numeric,scaled numeric,dec int)")
+            if repairing {
+                sqlx::query("INSERT INTO pg_temp.indexer_repair_movements(deploy,idx,result,src,pk,dst,raw,scaled,decimals,status)
+                    SELECT deploy,idx,result,src,pk,dst,raw,scaled,dec,'success' FROM jsonb_to_recordset($1)
+                    r(deploy text,idx int,result text,src text,pk text,dst text,raw numeric,scaled numeric,dec int)")
+                    .bind(sqlx::types::Json(&self.transfers)).execute(&mut *db).await?;
+            } else {
+                sqlx::query("INSERT INTO transfers(deploy_id,block_hash,block_number,event_index,native_result_id,from_address,from_public_key,to_address,amount_dust,amount_asi,token_decimals,timestamp,status) SELECT deploy,$2,$3,idx,result,src,pk,dst,raw,scaled,dec,$4,'success' FROM jsonb_to_recordset($1) r(deploy text,idx int,result text,src text,pk text,dst text,raw numeric,scaled numeric,dec int)")
                 .bind(sqlx::types::Json(&self.transfers)).bind(hash).bind(height).bind(time).execute(&mut *db).await?;
+            }
             self.transfers.clear();
         }
         Ok(())
@@ -155,15 +163,15 @@ pub(super) async fn reconcile(
         .into_iter()
         .collect::<Vec<_>>();
     let mut tracks = load_history(db, hash, &channels).await?;
-    let ids = reports
-        .iter()
-        .map(|d| d.id.as_str())
-        .filter(|id| owned.is_none_or(|set| set.contains(*id)))
-        .collect::<Vec<_>>();
-    sqlx::query("DELETE FROM transfers WHERE deploy_id=ANY($1)")
-        .bind(&ids)
-        .execute(&mut *db)
-        .await?;
+    if owned.is_some() {
+        repair::prepare_movements(db).await?;
+    } else {
+        let ids = reports.iter().map(|d| d.id.as_str()).collect::<Vec<_>>();
+        sqlx::query("DELETE FROM transfers WHERE deploy_id=ANY($1)")
+            .bind(ids)
+            .execute(&mut *db)
+            .await?;
+    }
     let mut total = 0;
     let (mut calls, mut results) = (0i64, 0i64);
     let mut writes = Writes::default();
@@ -273,17 +281,22 @@ pub(super) async fn reconcile(
                 }
             }
             if writes.calls.len() >= 512 || writes.results.len() >= 512 {
-                writes.flush(db, hash, height, time).await?
+                writes
+                    .flush(db, hash, height, time, owned.is_some())
+                    .await?
             }
         }
     }
-    writes.flush(db, hash, height, time).await?;
-    if owned.is_some() {
-        let observed:(i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM native_transfer_calls WHERE block_hash=$1),(SELECT count(*) FROM native_transfer_results WHERE block_hash=$1)").bind(hash).fetch_one(db).await?;
+    writes
+        .flush(db, hash, height, time, owned.is_some())
+        .await?;
+    if let Some(owned) = owned {
+        let observed:(i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM native_transfer_calls WHERE block_hash=$1),(SELECT count(*) FROM native_transfer_results WHERE block_hash=$1)").bind(hash).fetch_one(&mut *db).await?;
         ensure!(
             observed == (calls, results),
             "previously recorded observations are missing from replay"
         );
+        repair::apply_movements(db, block, Some(owned)).await?;
     }
     Ok(total)
 }
