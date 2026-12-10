@@ -1,0 +1,58 @@
+name: Standalone Rust Indexer
+
+on:
+  pull_request:
+    branches: [dev, main]
+    paths:
+      - ".github/workflows/rust-indexer.yml"
+      - "rust/indexer/**"
+      - "protos/**"
+      - "migrations/**"
+      - "tests/rust_runtime/**"
+      - "docker-compose.rust.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    container: rust:1.97.0-bookworm
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:18.6-alpine
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      INDEXER_STORAGE_TEST_ADMIN_URL: postgres://postgres@postgres:5432/postgres
+    defaults:
+      run:
+        working-directory: rust/indexer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install protobuf compiler and Rust checks
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev
+          rustup component add rustfmt clippy
+      - name: Check formatting and lint targets
+        run: |
+          cargo fmt -- --check
+          cargo clippy --locked --release --all-targets -- -D warnings
+      - name: Test wire profiles, runtime and PostgreSQL transactions
+        run: |
+          cargo test --locked --release
+          cargo test --locked --release -- --ignored
