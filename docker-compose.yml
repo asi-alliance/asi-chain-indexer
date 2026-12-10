@@ -59,6 +59,9 @@ services:
       
       # Sync settings
       SYNC_INTERVAL: ${SYNC_INTERVAL:-5}
+      # Validator, epoch and consensus refresh: after a cursor change, or at this
+      # cadence while the chain is idle.
+      MAINTENANCE_INTERVAL: ${MAINTENANCE_INTERVAL:-60}
       BATCH_SIZE: ${BATCH_SIZE:-50}
       START_FROM_BLOCK: ${START_FROM_BLOCK:-0}
       FINALITY_RECENT_HEIGHTS: ${FINALITY_RECENT_HEIGHTS:-64}

@@ -24,6 +24,7 @@ pub struct Sync {
     pub cfg: Config,
     coverage: Coverage,
     boundary_saved: bool,
+    observed_tip: Option<Value>,
 }
 #[derive(Debug)]
 pub struct StartUnavailable(String);
@@ -222,7 +223,13 @@ impl Sync {
             cfg,
             coverage,
             boundary_saved: saved.is_some(),
+            observed_tip: None,
         })
+    }
+    /// Finalized block that the latest cycle fetched, so maintenance does not
+    /// request the same header and bond list a second time.
+    pub fn observed_tip(&self) -> Option<&Value> {
+        self.observed_tip.as_ref()
     }
     fn reader(&self) -> Reader {
         Reader {
@@ -403,6 +410,7 @@ impl Sync {
     }
     pub async fn cycle(&mut self) -> Result<()> {
         let mut cursor = self.store.cursor().await?.unwrap_or(-1);
+        self.observed_tip = None;
         let last = match self.node.last_finalized_block().await {
             Ok(v) => v,
             Err(e) => {
@@ -411,6 +419,7 @@ impl Sync {
             }
         };
         let tip = height(&last)?;
+        self.observed_tip = Some(last);
         self.metrics.set_sync(tip, cursor);
         let mut budget = self.cfg.recovery_steps;
         if let Some(data) = self.store.state("ancestor_recovery_path").await?

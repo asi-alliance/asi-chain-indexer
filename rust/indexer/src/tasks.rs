@@ -6,9 +6,10 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use futures::future::join_all;
+use num_bigint::BigUint;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -31,6 +32,48 @@ pub struct Verdicts {
     unavailable: u64,
     promoted: u64,
 }
+/// Stake-weighted consensus participation for the finalized bond list that the
+/// sync loop and the validator refresh already fetched.
+fn consensus(bonds: &[Value], validators: &[Value], height: i64, threshold: f64) -> Result<Value> {
+    let active: HashSet<_> = validators
+        .iter()
+        .filter_map(|v| v["validator"].as_str())
+        .collect();
+    let mut total = BigUint::default();
+    let mut active_stake = BigUint::default();
+    for bond in bonds {
+        let stake: BigUint = bond["stake"]
+            .as_number()
+            .context("invalid bond")?
+            .to_string()
+            .parse()?;
+        total += &stake;
+        if active.contains(
+            bond["validator"]
+                .as_str()
+                .context("missing validator key")?,
+        ) {
+            active_stake += stake;
+        }
+    }
+    let ratio = if total == BigUint::default() {
+        0.0
+    } else {
+        active_stake.to_string().parse::<f64>()? / total.to_string().parse::<f64>()?
+    };
+    let status = if ratio > threshold {
+        "healthy"
+    } else if ratio > 1.0 - threshold {
+        "degraded"
+    } else {
+        "critical"
+    };
+    Ok(
+        json!({"current_block":height,"total_bonded_validators":bonds.len(),"active_validators":validators.len(),
+        "validators_in_quarantine":bonds.len().saturating_sub(validators.len()),"participation_rate":ratio*100.0,"status":status}),
+    )
+}
+
 impl Tasks {
     async fn verdicts(
         &self,
@@ -185,15 +228,28 @@ impl Tasks {
         epoch: &mut i64,
         stats: &mut i64,
         verified: &mut Option<i64>,
+        tip: Option<&Value>,
     ) -> Result<()> {
         let h = self.db.cursor().await?.unwrap_or(-1);
-        let bonds = self.node.bonds().await?;
-        let bonds = bonds["bonds"].as_array().context("invalid bond list")?;
-        if !bonds.is_empty() {
-            let active = self.node.active_validators().await.ok();
-            self.db
-                .refresh_validators(bonds, active.as_deref(), h)
-                .await?;
+        // The sync loop already read the finalized header for this cycle, so reuse
+        // its bond list. Ask the observer again only when the cycle stopped early.
+        let tip_height = tip
+            .and_then(|block| block["blockNumber"].as_i64())
+            .unwrap_or(h);
+        let bonds = match tip.and_then(|block| block["bonds"].as_array()) {
+            Some(bonds) => bonds.clone(),
+            None => self.node.bonds().await?["bonds"]
+                .as_array()
+                .context("invalid bond list")?
+                .clone(),
+        };
+        let active = if bonds.is_empty() {
+            None
+        } else {
+            self.node.active_validators().await.ok()
+        };
+        if let Some(active) = active.as_deref() {
+            self.db.refresh_validators(&bonds, Some(active), h).await?;
         }
         if h - *epoch >= 100 {
             let data = self.node.epoch_info().await?;
@@ -203,11 +259,15 @@ impl Tasks {
                 .await?;
             *epoch = h;
         }
-        if h - *stats >= 50 {
-            let data = self
-                .node
-                .consensus(setting("FAULT_TOLERANCE_THRESHOLD", 0.67)?)
-                .await?;
+        if h - *stats >= 50
+            && let Some(active) = active.as_deref()
+        {
+            let data = consensus(
+                &bonds,
+                active,
+                tip_height,
+                setting("FAULT_TOLERANCE_THRESHOLD", 0.67)?,
+            )?;
             self.db.record_network_stats(&data, h).await?;
             *stats = h;
         }
@@ -346,5 +406,52 @@ impl Tasks {
             }
             sleep(self.cfg.pending_interval.saturating_sub(start.elapsed())).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn listed(spec: &[(&str, &str)]) -> Vec<Value> {
+        spec.iter()
+            .map(|(validator, stake)| {
+                serde_json::from_str(&format!(r#"{{"validator":"{validator}","stake":{stake}}}"#))
+                    .expect("valid bond")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn consensus_weights_bonded_stake() {
+        let bonds = listed(&[("a", "60"), ("b", "30"), ("c", "10")]);
+        let active = vec![json!({"validator":"a"}), json!({"validator":"b"})];
+        let value = consensus(&bonds, &active, 42, 0.67).unwrap();
+        assert_eq!(value["participation_rate"], 90.0);
+        assert_eq!(value["status"], "healthy");
+        assert_eq!(value["validators_in_quarantine"], 1);
+        assert_eq!(value["current_block"], 42);
+
+        let value = consensus(&bonds, &active[..1], 42, 0.67).unwrap();
+        assert_eq!(value["status"], "degraded");
+
+        let value = consensus(&bonds, &active[1..], 42, 0.67).unwrap();
+        assert_eq!(value["status"], "critical");
+    }
+
+    #[test]
+    fn consensus_keeps_large_stakes_exact() {
+        let bonds = listed(&[
+            ("a", "1000000000000000000000000"),
+            ("b", "10000000000000000000000"),
+        ]);
+        let active = vec![json!({"validator":"a"})];
+        let value = consensus(&bonds, &active, 7, 0.67).unwrap();
+        assert_eq!(value["active_validators"], 1);
+        assert_eq!(value["total_bonded_validators"], 2);
+        assert_eq!(value["status"], "healthy");
+        let rate = value["participation_rate"].as_f64().unwrap();
+        assert!((rate - 99.0099).abs() < 0.001, "{rate}");
+        assert_eq!(value["current_block"], 7);
     }
 }

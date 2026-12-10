@@ -227,6 +227,13 @@ async fn run(command: cli::Command, alerts: alerts::Alerts) -> Result<()> {
         let (mut failures, mut offline, mut stuck_cycles, mut previous) =
             (0usize, 0usize, 0usize, None);
         let mut lag = std::collections::VecDeque::new();
+        let maintenance_period = Duration::from_secs_f64(setting("MAINTENANCE_INTERVAL", 60.0f64)?);
+        ensure!(
+            maintenance_period.as_secs_f64() >= 1.0,
+            "MAINTENANCE_INTERVAL must be at least 1 second"
+        );
+        // Run maintenance after a cursor change, or at this cadence while idle.
+        let mut maintained: Option<(Option<i64>, Instant)> = None;
         loop {
             let start = Instant::now();
             match writer.cycle().await {
@@ -251,6 +258,7 @@ async fn run(command: cli::Command, alerts: alerts::Alerts) -> Result<()> {
                 }
             }
             let observation = services.metrics.observation();
+            let cursor_now = services.db.cursor().await.ok().flatten();
             if observation.reachable {
                 offline = 0;
             } else {
@@ -264,7 +272,7 @@ async fn run(command: cli::Command, alerts: alerts::Alerts) -> Result<()> {
                 }
             }
             if observation.reachable
-                && let (Ok(Some(height)), Some(tip)) = (services.db.cursor().await, observation.tip)
+                && let (Some(height), Some(tip)) = (cursor_now, observation.tip)
             {
                 if height < tip && Some(height) == previous {
                     stuck_cycles += 1;
@@ -299,11 +307,20 @@ async fn run(command: cli::Command, alerts: alerts::Alerts) -> Result<()> {
                     );
                 }
             }
-            if let Err(e) = services
-                .maintenance(&mut epoch, &mut stats, &mut verified)
-                .await
-            {
-                tracing::warn!(error=%format!("{e:#}"),"maintenance retry");
+            let due = maintained.is_none_or(|(height, at)| {
+                height != cursor_now || at.elapsed() >= maintenance_period
+            });
+            if due {
+                match services
+                    .maintenance(&mut epoch, &mut stats, &mut verified, writer.observed_tip())
+                    .await
+                {
+                    Ok(()) => maintained = Some((cursor_now, Instant::now())),
+                    Err(e) => {
+                        tracing::warn!(error=%format!("{e:#}"),"maintenance retry");
+                        maintained = None;
+                    }
+                }
             }
             services.metrics.cycle(start.elapsed().as_secs_f64());
             sleep(cfg.interval).await;

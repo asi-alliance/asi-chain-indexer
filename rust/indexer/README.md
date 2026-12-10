@@ -29,6 +29,8 @@ At startup the writer checks the PostgreSQL objects it uses, including the peak 
 
 The writer consumes the range through the last finalized height, keeps all served DAG siblings and advances the durable cursor after a complete height. A retryable sibling or an invalid replay holds the cursor. An explicitly pruned body enters the coverage ledger. A missing ancestor starts a bounded, checkpointed walk. HTTP 410 on a required replay terminates the writer so the operator can select an observer with the necessary history.
 
+Validator, epoch and consensus records are refreshed when the cursor advances, and then every `MAINTENANCE_INTERVAL` seconds (default 60) while the chain is idle. Maintenance reuses the finalized block that the sync cycle already fetched, so a caught-up writer asks the observer for one header per cycle; the validator feed is read only when maintenance runs.
+
 `/health` checks the process. `/ready` and `/readiness` probe PostgreSQL and the observer. `/status` includes the database cursor, observed tip, coverage and finality. `/api/stats/network` and `/metrics` expose the deployment rates over a 60-second window.
 
 | Metric | Measurement |

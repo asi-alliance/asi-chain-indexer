@@ -6,14 +6,12 @@ mod tests;
 use crate::metrics::Metrics;
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
-use num_bigint::BigUint;
 use prost_reflect::Value as Wire;
 use reqwest::{Client, Url};
 use rpc::{Rpc, payload, take_value};
 use schema::{Profile, amount_number};
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
     fmt,
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
@@ -458,51 +456,6 @@ impl NodeClient {
             json!({"current_epoch":data["currentEpoch"],"epoch_length":data["epochLength"],
             "quarantine_length":data["quarantineLength"],"blocks_until_next_epoch":data["blocksUntilNextEpoch"],
             "last_finalized_block_number":data["lastFinalizedBlockNumber"],"block_hash":data["blockHash"]}),
-        )
-    }
-
-    pub async fn consensus(&self, threshold: f64) -> Result<Value> {
-        let (block, validators) =
-            tokio::try_join!(self.last_finalized_block(), self.active_validators())?;
-        let active: HashSet<_> = validators
-            .iter()
-            .filter_map(|v| v["validator"].as_str())
-            .collect();
-        let bonds = block["bonds"]
-            .as_array()
-            .context("missing finalized bonds")?;
-        let mut total = BigUint::default();
-        let mut active_stake = BigUint::default();
-        for bond in bonds {
-            let stake: BigUint = bond["stake"]
-                .as_number()
-                .context("invalid bond")?
-                .to_string()
-                .parse()?;
-            total += &stake;
-            if active.contains(
-                bond["validator"]
-                    .as_str()
-                    .context("missing validator key")?,
-            ) {
-                active_stake += stake;
-            }
-        }
-        let ratio = if total == BigUint::default() {
-            0.0
-        } else {
-            active_stake.to_string().parse::<f64>()? / total.to_string().parse::<f64>()?
-        };
-        let status = if ratio > threshold {
-            "healthy"
-        } else if ratio > 1.0 - threshold {
-            "degraded"
-        } else {
-            "critical"
-        };
-        Ok(
-            json!({"current_block":block["blockNumber"],"total_bonded_validators":bonds.len(),"active_validators":validators.len(),
-            "validators_in_quarantine":bonds.len().saturating_sub(validators.len()),"participation_rate":ratio*100.0,"status":status}),
         )
     }
 }
