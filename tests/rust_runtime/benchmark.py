@@ -36,6 +36,7 @@ def main():
             if time.monotonic() > end:
                 raise TimeoutError("local benchmark service did not become ready")
             time.sleep(.5)
+    cgroup_version = run("docker", "info", "--format", "{{.CgroupVersion}}", capture=True).stdout.strip()
     print("Docker project", project, flush=True)
     try:
         dc("up", "-d", "observer", "pg-python", "pg-rust")
@@ -54,6 +55,12 @@ def main():
             wait(genesis, 120)
             container = dc("ps", "-q", target, capture=True).stdout.strip()
             def pg_cpu_seconds():
+                if cgroup_version == "1":
+                    probe = ('for file in /sys/fs/cgroup/cpuacct/cpuacct.usage '
+                             '/sys/fs/cgroup/cpu,cpuacct/cpuacct.usage; do '
+                             'if [ -r "$file" ]; then cat "$file"; exit; fi; done; exit 1')
+                    usage = dc("exec", "-T", f"pg-{target}", "sh", "-c", probe, capture=True).stdout
+                    return int(usage) / 1e9
                 counters = dc("exec", "-T", f"pg-{target}", "cat", "/sys/fs/cgroup/cpu.stat",
                               capture=True).stdout.splitlines()
                 return int(next(line.split()[1] for line in counters if line.startswith("usage_usec ")))/1e6
