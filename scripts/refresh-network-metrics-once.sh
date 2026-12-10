@@ -36,9 +36,18 @@ fi
 
 echo "[metrics-cron] $(now) Running refresh_network_metrics_buckets(LOOKBACK=${LOOKBACK_HOURS}, BUCKET=${BUCKET_SECONDS}) and refresh_network_tps_seconds(LOOKBACK=${TPS_LOOKBACK_HOURS}, REBUILD=${TPS_REBUILD_MINUTES}m)..."
 
+# Separate calls keep the two rollups independent. A missing migration 009 or a
+# slow peak-TPS backfill must not roll back the 5-minute metric buckets.
 if psql "$DB_URL" -v ON_ERROR_STOP=1 -c \
-  "SELECT public.refresh_network_metrics_buckets(${LOOKBACK_HOURS}, ${BUCKET_SECONDS}); SELECT public.refresh_network_tps_seconds(${TPS_LOOKBACK_HOURS}, ${TPS_REBUILD_MINUTES});"; then
-  echo "[metrics-cron] $(now) ✅ refresh_network_metrics_buckets and refresh_network_tps_seconds finished successfully"
+  "SELECT public.refresh_network_metrics_buckets(${LOOKBACK_HOURS}, ${BUCKET_SECONDS});"; then
+  echo "[metrics-cron] $(now) ✅ refresh_network_metrics_buckets finished successfully"
 else
-  echo "[metrics-cron] $(now) ⚠️ network metrics refresh failed"
+  echo "[metrics-cron] $(now) ⚠️ refresh_network_metrics_buckets failed"
+fi
+
+if psql "$DB_URL" -v ON_ERROR_STOP=1 -c \
+  "SELECT public.refresh_network_tps_seconds(${TPS_LOOKBACK_HOURS}, ${TPS_REBUILD_MINUTES});"; then
+  echo "[metrics-cron] $(now) ✅ refresh_network_tps_seconds finished successfully"
+else
+  echo "[metrics-cron] $(now) ⚠️ refresh_network_tps_seconds failed"
 fi

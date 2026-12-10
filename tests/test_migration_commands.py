@@ -501,6 +501,94 @@ async def test_peak_tps_rejects_invalid_arguments(isolated):
         await conn.execute("SELECT refresh_network_tps_seconds(0, 0)")
 
 
+@pytest.mark.asyncio
+async def test_peak_tps_rejects_null_arguments(isolated):
+    conn, url = isolated
+    code, _, error = await cli(url, "upgrade")
+    assert code == 0, error
+    # Hasura exposes the defaulted arguments as nullable, so null must raise a
+    # controlled error instead of a dynamic-SQL syntax error or an all-history
+    # result with a null range.
+    with pytest.raises(asyncpg.PostgresError, match="p_window_seconds"):
+        await conn.fetch("SELECT * FROM get_peak_tps(1, NULL)")
+    with pytest.raises(asyncpg.PostgresError, match="p_range_hours"):
+        await conn.fetch("SELECT * FROM get_peak_tps(NULL, 1)")
+    with pytest.raises(asyncpg.PostgresError, match="p_lookback_hours"):
+        await conn.execute("SELECT refresh_network_tps_seconds(NULL, 10)")
+    with pytest.raises(asyncpg.PostgresError, match="p_rebuild_minutes"):
+        await conn.execute("SELECT refresh_network_tps_seconds(720, NULL)")
+
+
+@pytest.mark.asyncio
+async def test_first_tps_backfill_covers_the_boundary_second(isolated):
+    conn, url = isolated
+    code, _, error = await cli(url, "upgrade")
+    assert code == 0, error
+    # The data edge carries milliseconds; the lookback boundary must not drop
+    # deployments earlier in the same second.
+    base = 1762770002123
+    boundary_second = ((base + 1_000 - 3_600_000) // 1_000) * 1_000
+    await conn.execute(
+        """
+        INSERT INTO blocks(block_hash,block_number,timestamp,proposer,finalization_status)
+        VALUES ('edge-block',1,$1,'validator','finalized');
+        """,
+        base,
+    )
+    await conn.executemany(
+        """INSERT INTO deployments(deploy_id,block_hash,block_number,deployer,
+                                   deployer_address,term,timestamp,sig)
+           VALUES ($1,'edge-block',1,'k','a','t',$2,$1)""",
+        [
+            ("edge-early", boundary_second + 100),
+            ("edge-late", boundary_second + 200),
+            ("edge-latest", base),
+        ],
+    )
+    await conn.execute("SELECT refresh_network_tps_seconds(1, 10)")
+    assert await conn.fetchval(
+        "SELECT deployments_count FROM network_tps_seconds WHERE second_start=$1",
+        datetime.fromtimestamp(boundary_second / 1000, timezone.utc),
+    ) == 2
+
+
+@pytest.mark.asyncio
+async def test_zero_lookback_rebuilds_history_older_than_the_tail(isolated):
+    conn, url = isolated
+    code, _, error = await cli(url, "upgrade")
+    assert code == 0, error
+    base = 1762770000000
+    await conn.execute(
+        """
+        INSERT INTO blocks(block_hash,block_number,timestamp,proposer,finalization_status)
+        VALUES ('history-block',1,$1,'validator','finalized');
+        """,
+        base,
+    )
+    await conn.executemany(
+        """INSERT INTO deployments(deploy_id,block_hash,block_number,deployer,
+                                   deployer_address,term,timestamp,sig)
+           VALUES ($1,'history-block',1,'k','a','t',$2,$1)""",
+        [
+            ("history-2h", base - 2 * 3_600_000),
+            ("history-1h", base - 3_600_000),
+            ("history-now", base),
+        ],
+    )
+    # A bounded lookback only aggregates its own window.
+    await conn.execute("SELECT refresh_network_tps_seconds(1, 10)")
+    assert await conn.fetchval("SELECT count(*) FROM network_tps_seconds") == 1
+    # p_lookback_hours = 0 must aggregate all retained history, not just the
+    # rebuild tail of the already aggregated rows.
+    await conn.execute("SELECT refresh_network_tps_seconds(0, 10)")
+    assert await conn.fetchval("SELECT count(*) FROM network_tps_seconds") == 3
+    peak = await peak_tps(conn, 3, 1)
+    assert peak[0]["deployments_count"] == 1
+    assert peak[0]["window_start"] == datetime.fromtimestamp(
+        (base - 2 * 3_600_000) / 1000, timezone.utc
+    )
+
+
 LIFECYCLE_ROWS = """
     INSERT INTO blocks(block_hash,block_number,timestamp,proposer,finalization_status)
     VALUES ('b1',1,1,'validator','finalized'),('b2',2,2,'validator','finalized');
