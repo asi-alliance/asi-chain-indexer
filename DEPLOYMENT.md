@@ -23,6 +23,9 @@ live in the `block_parents` junction table.
 - **Pre-aggregated metrics**: `network_metrics_buckets` table +
   `get_network_metrics()` SQL function (hybrid fast/slow path), refreshed by
   a sidecar `metrics-cron` container (every 3 min).
+- **Peak TPS**: `network_tps_seconds` per-second rollup +
+  `refresh_network_tps_seconds()` and `get_peak_tps()` functions, refreshed by
+  the same `metrics-cron` container.
 - **Wallet history view**: `transaction_history_view` (deployments LEFT JOIN
   transfers), Hasura-tracked with public aggregate enabled.
 - **Zero-Touch Deployment**: `./deploy.sh` builds containers, waits for health,
@@ -93,7 +96,7 @@ curl -s http://localhost:8080/v1/graphql -H "Content-Type: application/json" \
 - `indexer` (port 9090) — Python indexer, gRPC node client, monitoring endpoints
 - `metrics-cron` — Alpine sidecar running
   `scripts/refresh-network-metrics-once.sh` every 3 min via `dcron` to upsert
-  `network_metrics_buckets`
+  `network_metrics_buckets` and `network_tps_seconds`
 - `hasura` (port 8080) — Hasura GraphQL Engine v2.51.4, unauthorized role `public`
 
 **Note:** Step 2 (the `./deploy.sh` wrapper) is the recommended entrypoint.
@@ -217,6 +220,8 @@ services:
       DATABASE_URL: postgresql://indexer:${DB_PASSWORD}@postgres:5432/asichain
       LOOKBACK_HOURS: 168
       BUCKET_SECONDS: 300
+      TPS_LOOKBACK_HOURS: 720
+      TPS_REBUILD_MINUTES: 10
     volumes:
       - ./scripts:/scripts:ro
     restart: unless-stopped
@@ -756,6 +761,8 @@ docker exec asi-indexer-db psql -U indexer -d asichain -c "REINDEX DATABASE asic
 - [ ] No missing blocks in recent range
 - [ ] `network_metrics_buckets` hydration up to date
       (verify: `SELECT MAX(bucket_end) FROM network_metrics_buckets` is recent)
+- [ ] `network_tps_seconds` hydration up to date
+      (verify: `SELECT MAX(second_start) FROM network_tps_seconds` is recent)
 
 ## Support
 

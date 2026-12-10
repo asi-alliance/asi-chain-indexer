@@ -110,7 +110,7 @@ docker compose up -d --build
 **What you get:**
 - ✅ Indexer deployment (Python + generated gRPC client)
 - ✅ DAG-aware PostgreSQL schema (`blocks` keyed by `block_hash`)
-- ✅ Sidecar `metrics-cron` refreshing `network_metrics_buckets` every 3 min
+- ✅ Sidecar `metrics-cron` refreshing `network_metrics_buckets` and the per-second peak TPS rollup every 3 min
 - ✅ Real-time blockchain synchronization starting from the genesis block
 - ✅ Working REST API (port 9090) and GraphQL API (port 8080)
 - ✅ Pre-configured `public` role: SELECT (`limit: 5000`) on every tracked
@@ -205,7 +205,7 @@ Compose file:
 - **`docker-compose.yml`** — production. Services:
   - `postgres` (port 5432)
   - `indexer` (port 9090)
-  - `metrics-cron` (Alpine sidecar, every 3 min refreshes `network_metrics_buckets`)
+  - `metrics-cron` (Alpine sidecar, every 3 min refreshes `network_metrics_buckets` and `network_tps_seconds`)
   - `hasura` (port 8080)
 
 > **Debug mode**: run the same `docker-compose.yml` with verbose, human-readable
@@ -283,6 +283,8 @@ Healthy indicators:
 - `indexer.sync_percentage` approaches 100%
 - `network_metrics_buckets` has recent `bucket_end`:
   `SELECT MAX(bucket_end) FROM network_metrics_buckets`
+- `network_tps_seconds` has recent `second_start`:
+  `SELECT MAX(second_start) FROM network_tps_seconds`
 
 ## Monitoring and Maintenance
 
@@ -379,6 +381,10 @@ docker image inspect asi-indexer:latest | jq '.[0].Config.Labels'
 # Verify metrics buckets are being hydrated
 docker exec asi-indexer-db psql -U indexer -d asichain \
   -c "SELECT MIN(bucket_start), MAX(bucket_end), COUNT(*) FROM network_metrics_buckets"
+
+# Verify the per-second peak TPS rollup is being hydrated
+docker exec asi-indexer-db psql -U indexer -d asichain \
+  -c "SELECT MIN(second_start), MAX(second_start), COUNT(*) FROM network_tps_seconds"
 ```
 
 ## Performance Tuning

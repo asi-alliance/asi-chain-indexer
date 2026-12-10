@@ -280,12 +280,18 @@ Analytics view over recent blocks (last 100 non-genesis blocks): `total_blocks`,
 `network_metrics_view` is a schema-holder view (0 rows) for Hasura that types the return of `get_network_metrics`.
 `network_metrics_buckets` is the underlying pre-aggregated table (columns: `bucket_start` timestamptz PK, `bucket_end` timestamptz, `avg_block_time_sec` numeric, `deployments_count` bigint, `transfers_count` bigint), populated by `refresh_network_metrics_buckets()`.
 
+### 17. **network_peak_tps_view** + **network_tps_seconds** (table)
+`network_peak_tps_view` is a schema-holder view (0 rows) for Hasura that types the return of `get_peak_tps`.
+`network_tps_seconds` is the private per-second rollup (columns: `second_start` timestamptz PK, `deployments_count` bigint), populated by `refresh_network_tps_seconds()`. It is not tracked in Hasura. The `(deployments_count DESC, second_start)` index makes a 1-second peak within a range cheap; wider windows aggregate the rollup at one-second resolution.
+
 ## SQL Functions (callable via GraphQL)
 
 - **`get_block_ancestors(p_block_hash)`** → `SETOF block_ancestors_view` — recursive DAG traversal of `block_parents`, `UNION`-deduplicated.
 - **`get_block_descendants(p_block_hash)`** → `SETOF block_descendants_view` — symmetric to `get_block_ancestors`.
 - **`get_network_metrics(p_range_hours=24, p_divisions=7)`** → `SETOF network_metrics_view` — hybrid: reads `network_metrics_buckets` when available (fast), falls back to raw aggregation (slow) otherwise.
+- **`get_peak_tps(p_range_hours=24, p_window_seconds=1)`** → `SETOF network_peak_tps_view` — highest deployment throughput over a sliding window from `network_tps_seconds`; `p_range_hours=0` means all retained history. Wider windows aggregate the whole selected range, so public clients should request the 1-second window.
 - **`refresh_network_metrics_buckets(p_lookback_hours=720, p_bucket_seconds=600)`** → `void` — cron-friendly incremental upsert of buckets (default: 30 days lookback, 10-min buckets).
+- **`refresh_network_tps_seconds(p_lookback_hours=720, p_rebuild_minutes=10)`** → `void` — first call backfills the per-second rollup; later calls recompute the newest minutes for late-indexed deploys and reorg removals. `p_lookback_hours=0` rebuilds all retained history on every call and is meant for a one-off backfill.
 
 ## Relationships
 
