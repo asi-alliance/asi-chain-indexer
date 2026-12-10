@@ -182,10 +182,6 @@ def run(override):
         dc("up", "--pull", "never", "-d", "--wait", "--wait-timeout", "120", "pg-rust", "observer")
         for service in ("pg-rust", "observer"):
             containers[service] = dc("ps", "-aq", service)
-        # The Postgres image starts a socket-only server while migrations run.
-        wait_for("PostgreSQL finished initializing the template database", lambda:
-                 command("docker", "exec", containers["pg-rust"], "pg_isready", "-h", "127.0.0.1",
-                         "-U", "indexer", "-d", "asichain", check=False).returncode == 0)
         assert http("ready")["height"] == 5
         test_startup()
         control(0, scenario="sync_faults", pending=True)

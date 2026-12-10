@@ -10,7 +10,7 @@ x-db: &database
   volumes:
     - ../../migrations:/docker-entrypoint-initdb.d:ro
   healthcheck:
-    test: ["CMD-SHELL", "pg_isready -U indexer -d asichain"]
+    test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "indexer", "-d", "asichain"]
     interval: 1s
     timeout: 2s
     retries: 60

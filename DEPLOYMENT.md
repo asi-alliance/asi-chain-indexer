@@ -7,6 +7,7 @@ Existing installations must follow [the upgrade runbook](POSTGRES_UPGRADE.md)
 before running deployment commands. The examples below are for fresh databases.
 
 The Compose PostgreSQL service sets `shm_size: 1g` for `/dev/shm`. Parallel reads of transfer pages can exhaust Docker's default 64 MiB and return HTTP 500. When updating an existing Compose installation, recreate the PostgreSQL container during a maintenance window to apply this setting and keep its data volume.
+Compose waits for PostgreSQL to accept TCP connections before starting Hasura and the indexer. During first-time initialization PostgreSQL uses a temporary Unix socket while it runs the migration scripts.
 
 This guide covers deployment scenarios for the ASI-Chain Indexer. The indexer
 talks to an ASI Chain node **over gRPC** (the previous Rust-CLI based client has
@@ -213,7 +214,7 @@ services:
       - ./migrations/003_native_transfer_calls.sql:/docker-entrypoint-initdb.d/003_native_transfer_calls.sql
     restart: unless-stopped
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U indexer"]
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "indexer", "-d", "asichain"]
       interval: 10s
       timeout: 5s
       retries: 5
