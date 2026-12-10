@@ -78,6 +78,13 @@ async fn postgres_atomicity_and_dag() -> Result<()> {
     run
 }
 async fn exercise(pool: &PgPool) -> Result<()> {
+    let error = crate::schema::validate(&mut *pool.acquire().await?)
+        .await
+        .unwrap_err();
+    ensure!(
+        error.to_string().contains("migration 009"),
+        "unexpected empty database error: {error}"
+    );
     for migration in [
         include_str!("../../../../migrations/000_comprehensive_initial_schema.sql"),
         include_str!("../../../../migrations/001_bigint_amounts.sql"),
@@ -88,10 +95,16 @@ async fn exercise(pool: &PgPool) -> Result<()> {
         include_str!("../../../../migrations/006_native_transfer_lifecycle_plans.sql"),
         include_str!("../../../../migrations/007_transfer_index_names.sql"),
         include_str!("../../../../migrations/008_public_aggregates_search_and_actions.sql"),
-        include_str!("../../../../migrations/009_network_peak_tps.sql"),
     ] {
         sqlx::raw_sql(migration).execute(pool).await?;
     }
+    crate::schema::tests::check_008(pool).await?;
+    sqlx::raw_sql(include_str!(
+        "../../../../migrations/009_network_peak_tps.sql"
+    ))
+    .execute(pool)
+    .await?;
+    crate::schema::tests::check_009(pool).await?;
     if let Some(path) = std::env::var_os("INDEXER_STORAGE_REFERENCE_FIXTURE") {
         return compare_python(pool, &serde_json::from_slice(&std::fs::read(path)?)?).await;
     }

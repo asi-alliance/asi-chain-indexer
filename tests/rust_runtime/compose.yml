@@ -1,6 +1,7 @@
 # Isolated differential benchmark. No services publish ports or use a live observer.
 x-db: &database
   image: postgres:18.6-alpine
+  shm_size: 1g
   cpus: 2
   environment:
     POSTGRES_USER: indexer

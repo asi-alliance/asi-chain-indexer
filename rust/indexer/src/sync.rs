@@ -2,7 +2,7 @@ use crate::{
     config::Config,
     coverage::Coverage,
     metrics::Metrics,
-    node::{Availability, NodeClient},
+    node::{Availability, HeightPage, NodeClient},
     storage::Store,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -16,12 +16,14 @@ use std::{
 };
 
 type Frame = (String, i64, bool);
+const INITIAL_HEIGHT: &str = "initial_history_height";
 pub struct Sync {
     pub store: Store,
     pub node: NodeClient,
     pub metrics: Arc<Metrics>,
     pub cfg: Config,
     coverage: Coverage,
+    boundary_saved: bool,
 }
 #[derive(Debug)]
 pub struct StartUnavailable(String);
@@ -31,6 +33,101 @@ impl std::fmt::Display for StartUnavailable {
     }
 }
 impl std::error::Error for StartUnavailable {}
+
+fn next_height(boundary: i64, cursor: i64, tip: i64) -> Option<i64> {
+    let start = if cursor < 0 {
+        boundary
+    } else {
+        cursor.checked_add(1)?
+    };
+    (start <= tip).then_some(start)
+}
+
+fn metadata_at(page: &HeightPage, requested: i64) -> Result<bool> {
+    for info in &page.blocks {
+        ensure!(
+            height(info)? == requested,
+            "unexpected height in boundary probe at {requested}"
+        );
+        hash(info)?;
+    }
+    for missing in page.pruned.iter().chain(&page.unavailable) {
+        ensure!(
+            missing.block_height == requested,
+            "unexpected missing-body height in boundary probe at {requested}"
+        );
+    }
+    Ok(!page.blocks.is_empty() || !page.pruned.is_empty() || !page.unavailable.is_empty())
+}
+
+// Successful singleton reads distinguish missing metadata from a failed range.
+// A sparse DAG can have holes between probes, so only recommend an observed height.
+async fn diagnose_start<F: Future<Output = Result<bool>>>(
+    start: i64,
+    tip: i64,
+    mut metadata: impl FnMut(i64) -> F,
+) -> Result<()> {
+    if metadata(start).await? {
+        return Ok(()); // The observer can now serve the requested start. Rescan normally.
+    }
+    ensure!(
+        start < tip && metadata(tip).await?,
+        "observer has not confirmed height coverage for START_FROM_BLOCK={start} or probe height {tip}; retrying"
+    );
+    let (mut absent, mut observed) = (start, tip);
+    while observed - absent > 1 {
+        let mid = absent + (observed - absent) / 2;
+        if metadata(mid).await? {
+            observed = mid;
+        } else {
+            absent = mid;
+        }
+    }
+    Err(StartUnavailable(format!(
+        "observer has no height metadata at START_FROM_BLOCK={start}; observed later metadata at height {observed}. Use an archive observer, or explicitly set START_FROM_BLOCK={observed} to accept partial history"
+    )).into())
+}
+
+async fn saved_boundary(store: &Store, coverage: &Coverage) -> Result<Option<i64>> {
+    if let Some(value) = store.state(INITIAL_HEIGHT).await? {
+        let boundary = value
+            .parse::<i64>()
+            .context("invalid initial history height")?;
+        ensure!(boundary >= 0, "negative initial history height");
+        return Ok(Some(boundary));
+    }
+    // Databases populated by older writers have no explicit initial height.
+    let cursor = store.cursor().await?.unwrap_or(-1);
+    let earliest_block: Option<i64> = sqlx::query_scalar("SELECT min(block_number) FROM blocks")
+        .fetch_one(&store.pool)
+        .await?;
+    let recovery: Option<Vec<Frame>> = store
+        .state("ancestor_recovery_path")
+        .await?
+        .map(|s| serde_json::from_str(&s))
+        .transpose()?;
+    let root_height = recovery
+        .as_ref()
+        .and_then(|path| path.first())
+        .and_then(|f| f.1.checked_sub(1));
+    if cursor < 0 && earliest_block.is_none() && root_height.is_none() {
+        return Ok(None);
+    }
+    // Coverage can include unprocessed *later* entries from a fetched page.
+    // Only heights through the saved cursor establish an accepted pruned prefix.
+    let pruned = coverage.first_pruned_height().filter(|h| *h <= cursor);
+    let boundary = earliest_block
+        .into_iter()
+        .chain(pruned)
+        .chain(root_height)
+        .filter(|h| *h >= 0 && (cursor < 0 || *h <= cursor))
+        .min()
+        .unwrap_or(0);
+    store
+        .set_state(INITIAL_HEIGHT, &boundary.to_string())
+        .await?;
+    Ok(Some(boundary))
+}
 fn height(info: &Value) -> Result<i64> {
     info["blockNumber"]
         .as_i64()
@@ -101,18 +198,30 @@ impl Reader {
 }
 impl Sync {
     pub async fn new(
-        store: Store,
+        mut store: Store,
         node: NodeClient,
         metrics: Arc<Metrics>,
         cfg: Config,
     ) -> Result<Self> {
         let coverage = Coverage::load(&store).await?;
+        let saved = saved_boundary(&store, &coverage).await?;
+        if let Some(height) = saved {
+            if cfg.start != height {
+                tracing::info!(
+                    configured = cfg.start,
+                    initial_history_height = height,
+                    "resuming existing coverage from its durable cursor"
+                );
+            }
+            store.start_height = height;
+        }
         Ok(Self {
             store,
             node,
             metrics,
             cfg,
             coverage,
+            boundary_saved: saved.is_some(),
         })
     }
     fn reader(&self) -> Reader {
@@ -205,7 +314,7 @@ impl Sync {
                 h < limit && (path.len() != 1 || h == limit - 1),
                 "invalid recovered ancestor height for {id}"
             );
-            if h < self.cfg.start {
+            if h < self.store.start_height {
                 allowed.insert(id);
                 path.pop();
                 continue;
@@ -214,11 +323,11 @@ impl Sync {
             let mut unresolved = Vec::new();
             for parent in missing {
                 // A below-start parent may have been verified in a prior checkpoint.
-                if self.cfg.start > 0
+                if self.store.start_height > 0
                     && path.last().is_some_and(|p| p.2)
                     && let Ok(p) = self.node.block_details(&parent).await
                     && hash(&p["blockInfo"])? == parent
-                    && height(&p["blockInfo"])? < self.cfg.start
+                    && height(&p["blockInfo"])? < self.store.start_height
                 {
                     allowed.insert(parent);
                     continue;
@@ -240,28 +349,15 @@ impl Sync {
         Ok(true)
     }
     async fn check_start(&self, start: i64, tip: i64) -> Result<()> {
-        let mut low = start.saturating_add(1).min(tip);
-        let mut high = tip;
-        while low < high {
-            let mid = low + (high - low) / 2;
-            let p = self.node.blocks_by_height(mid, mid).await?;
-            if p.blocks.is_empty() && p.pruned.is_empty() && p.unavailable.is_empty() {
-                low = mid + 1;
-            } else {
-                high = mid;
-            }
-        }
-        let p = self.node.blocks_by_height(low, low).await?;
-        if !p.blocks.is_empty() || !p.pruned.is_empty() || !p.unavailable.is_empty() {
-            if low == start {
-                return Ok(());
-            }
-            return Err(StartUnavailable(format!("observer has no history at START_FROM_BLOCK={start}; first visible height is {low}. Select an archive observer or explicitly accept that starting height")).into());
-        }
-        Err(StartUnavailable(format!(
-            "observer cannot classify START_FROM_BLOCK={start} or probed height {low}"
-        ))
-        .into())
+        diagnose_start(start, tip, |h| async move {
+            let page = self
+                .node
+                .blocks_by_height(h, h)
+                .await
+                .inspect_err(|_| self.metrics.set_unreachable())?;
+            metadata_at(&page, h)
+        })
+        .await
     }
     pub async fn repair_history(&mut self) -> Result<()> {
         let reader = self.reader();
@@ -280,9 +376,9 @@ impl Sync {
                 );
                 let mut allowed = self.coverage.known().clone();
                 for parent in self.store.missing_parents(&data, &allowed).await? {
-                    if self.cfg.start > 0
+                    if self.store.start_height > 0
                         && let Ok(v) = reader.details(&parent).await
-                        && height(&v["blockInfo"])? < self.cfg.start
+                        && height(&v["blockInfo"])? < self.store.start_height
                     {
                         allowed.insert(parent);
                         continue;
@@ -324,10 +420,9 @@ impl Sync {
         {
             return Ok(());
         }
-        let start = self.cfg.start.max(cursor.saturating_add(1));
-        if start > tip {
+        let Some(start) = next_height(self.store.start_height, cursor, tip) else {
             return Ok(());
-        }
+        };
         let end = tip.min(start.saturating_add(self.cfg.batch - 1));
         let page = self
             .node
@@ -354,7 +449,25 @@ impl Sync {
             && !pruned.contains(&start)
             && !unavailable.contains(&start)
         {
-            return self.check_start(start, tip).await;
+            let upper = rows
+                .keys()
+                .chain(&pruned)
+                .chain(&unavailable)
+                .copied()
+                .min()
+                .unwrap_or(tip);
+            return self.check_start(start, upper).await;
+        }
+        if !self.boundary_saved {
+            if !rows.contains_key(&start) && !pruned.contains(&start) {
+                // Retryable metadata alone establishes no durable history on a
+                // fresh database. Keep an operator's next startup choice open.
+                bail!("observer reports retryable bodies at height {start}");
+            }
+            self.store
+                .set_state(INITIAL_HEIGHT, &start.to_string())
+                .await?;
+            self.boundary_saved = true;
         }
         self.metrics.pruned(self.coverage.page(&page.pruned), 0);
         self.coverage.save(&self.store).await?;
@@ -435,5 +548,85 @@ impl Sync {
         };
         tokio::try_join!(fetch, write)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::node::MissingBlock;
+    use serde_json::json;
+
+    #[test]
+    fn configured_start_applies_to_a_fresh_cursor_only() {
+        assert_eq!(next_height(20, -1, 19), None);
+        assert_eq!(next_height(20, -1, 20), Some(20));
+        assert_eq!(next_height(200, 3, 5), Some(4));
+        assert_eq!(next_height(0, 3, 5), Some(4));
+        assert_eq!(next_height(0, i64::MAX, i64::MAX), None);
+    }
+
+    #[test]
+    fn boundary_probe_respects_exact_requested_height_for_all_classifications() {
+        let missing = MissingBlock {
+            block_hash: "aa".into(),
+            block_height: 9,
+            prune_floor: 9,
+        };
+        for page in [
+            HeightPage {
+                blocks: vec![json!({"blockNumber":9,"blockHash":"a"})],
+                ..Default::default()
+            },
+            HeightPage {
+                pruned: vec![missing.clone()],
+                ..Default::default()
+            },
+            HeightPage {
+                unavailable: vec![missing],
+                ..Default::default()
+            },
+        ] {
+            assert!(metadata_at(&page, 9).unwrap());
+            assert!(metadata_at(&page, 10).is_err());
+        }
+        assert!(!metadata_at(&HeightPage::default(), 9).unwrap());
+    }
+
+    #[tokio::test]
+    async fn diagnostic_only_recommends_verified_later_metadata() {
+        let e = diagnose_start(3, 100, async |h| Ok(matches!(h, 15 | 80 | 100)))
+            .await
+            .unwrap_err();
+        assert!(e.is::<StartUnavailable>());
+        assert!(e.to_string().contains("set START_FROM_BLOCK=100"));
+        let e = diagnose_start(10, i64::MAX, async |h| Ok(h >= i64::MAX - 2))
+            .await
+            .unwrap_err();
+        assert!(
+            e.to_string()
+                .contains(&format!("set START_FROM_BLOCK={}", i64::MAX - 2))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_temporarily_empty_or_failed_probe_never_authorizes_a_new_start() {
+        for tip in [3, 20] {
+            let e = diagnose_start(3, tip, async |_| Ok(false))
+                .await
+                .unwrap_err();
+            assert!(!e.is::<StartUnavailable>());
+        }
+        let e = diagnose_start(3, 20, async |h| {
+            if h == 3 {
+                Ok(false)
+            } else {
+                bail!("unreachable")
+            }
+        })
+        .await
+        .unwrap_err();
+        assert!(!e.is::<StartUnavailable>());
+        assert!(diagnose_start(3, 20, async |_| Ok(true)).await.is_ok());
     }
 }

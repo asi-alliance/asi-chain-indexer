@@ -5,6 +5,7 @@ mod config;
 mod coverage;
 mod metrics;
 mod node;
+mod schema;
 mod storage;
 mod sync;
 mod tasks;
@@ -140,7 +141,7 @@ async fn run(command: cli::Command, alerts: alerts::Alerts) -> Result<()> {
                 .await?,
         "another standalone indexer owns this database"
     );
-    sqlx::query("SELECT t.amount_dust,b.token_decimals,d.deployment_action FROM transfers t,blocks b,deployments d LIMIT 0").execute(&pool).await.context("initialize the Indexer schema with the shipped migrations before startup")?;
+    schema::validate(&mut lock).await?;
     let db = storage::Store::new(pool.clone(), cfg.decimals as i32, cfg.start)
         .with_transfer_extraction(cfg.transfers);
     alerts.attach_store(db.clone());
@@ -220,7 +221,7 @@ async fn run(command: cli::Command, alerts: alerts::Alerts) -> Result<()> {
         "invalid sync alert thresholds"
     );
     metrics.set_running(true);
-    tracing::info!(profile=%cfg.protocol,start=cfg.start,"standalone indexer started");
+    tracing::info!(profile=%cfg.protocol,start=writer.store.start_height,configured_start=cfg.start,"standalone indexer started");
     jobs.spawn(async move {
         let (mut epoch, mut stats, mut verified) = (0, 0, None);
         let (mut failures, mut offline, mut stuck_cycles, mut previous) =

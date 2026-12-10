@@ -32,6 +32,7 @@ class Observer(svc.DeployServiceServicer):
         self.sibling = None
         self.pending = False
         self.fault_scenario = False
+        self.auxiliary = None
         self.traces = {}
         self.key = "04" + "12" * 64
         total = 0
@@ -121,6 +122,8 @@ class Observer(svc.DeployServiceServicer):
     async def getBlocksByHeights(self, request, context):
         for h in range(request.startBlockNumber, min(self.tip, request.endBlockNumber) + 1):
             yield wire.BlockInfoResponse(blockInfo=self.blocks[h].blockInfo)
+            if self.auxiliary and h == 101:
+                yield wire.BlockInfoResponse(blockInfo=self.auxiliary.sibling.blockInfo)
             if h == 2 and self.sibling and request.include_missing:
                 cls = {"pruned": wire.BlockPrunedInfo, "unavailable": wire.BlockUnavailableInfo}[self.sibling]
                 marker = cls(hash=bytes.fromhex(digest("sibling/2")), block_height=h,
@@ -128,6 +131,8 @@ class Observer(svc.DeployServiceServicer):
                 yield wire.BlockInfoResponse(**{self.sibling: marker})
 
     async def getPendingDeploys(self, request, context):
+        if self.auxiliary:
+            return self.auxiliary.pending(self.tip, request)
         payload = common.PendingDeploysResponsePayload()
         if self.pending and (not request.deployerPubkey or request.deployerPubkey == bytes.fromhex(self.key)):
             item = payload.deploys.add(isRejected=True)
@@ -173,6 +178,9 @@ class Observer(svc.DeployServiceServicer):
         values = await request.json()
         if values.get("scenario") == "sync_faults":
             self.enable_fault_scenario()
+        if values.get("scenario") == "auxiliary" and self.auxiliary is None:
+            from auxiliary_fixture import AuxiliaryFixture
+            self.auxiliary = AuxiliaryFixture(self)
         self.tip = min(self.height, max(0, int(values["tip"])))
         self.retry_height = values.get("retry")
         self.retry_hash = values.get("retry_hash")
@@ -184,13 +192,13 @@ class Observer(svc.DeployServiceServicer):
         return web.json_response({"tip": self.tip, "retry": self.retry_height})
 
 
-async def main():
+async def main(observer_type=Observer):
     parser = argparse.ArgumentParser()
     for arg, default in [("blocks", 20), ("deploys", 1000), ("payments", 50)]:
         parser.add_argument("--"+arg, type=int, default=default)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as work:
-        node = Observer(args.blocks, args.deploys, args.payments, work)
+        node = observer_type(args.blocks, args.deploys, args.payments, work)
         server = grpc.aio.server()
         svc.add_DeployServiceServicer_to_server(node, server)
         server.add_insecure_port("[::]:40452")
@@ -202,8 +210,13 @@ async def main():
             return web.json_response({"height": node.height, "tip": node.tip, "traces": node.traces,
                                       "fixture_sha256": node.fixture_sha256})
         async def validators(request):
+            if node.auxiliary:
+                return web.json_response({"validators": node.auxiliary.active(node.tip)})
             return web.json_response({"validators": []})
         async def epoch(request):
+            if node.auxiliary:
+                return web.json_response({"currentEpoch": 5, "epochLength": 20, "quarantineLength": 30,
+                                          "blocksUntilNextEpoch": 120 - node.tip})
             return web.json_response({"currentEpoch": 0, "epochLength": 10000, "quarantineLength": 50000,
                                       "blocksUntilNextEpoch": 10000-node.tip})
         async def coverage(request):

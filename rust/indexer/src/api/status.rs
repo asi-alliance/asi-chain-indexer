@@ -134,7 +134,7 @@ async fn status_data(s: &Shared) -> Result<Value, ApiError> {
             (SELECT count(*) FROM validators), EXISTS(SELECT 1 FROM blocks WHERE block_number=0),
             (SELECT updated_at FROM indexer_state WHERE key='last_indexed_block'),
             COALESCE((SELECT jsonb_object_agg(key,value) FROM indexer_state WHERE key IN
-            ('last_indexed_block','observer_identity','block_finality_status','block_finality_history_status','block_coverage')),'{}'::jsonb)";
+            ('last_indexed_block','initial_history_height','observer_identity','block_finality_status','block_finality_history_status','block_coverage')),'{}'::jsonb)";
     let (validators, has_genesis, last_sync, state) =
         sqlx::query_as::<_, (i64, bool, Option<chrono::NaiveDateTime>, Value)>(state_sql)
             .fetch_one(&s.db)
@@ -153,13 +153,16 @@ async fn status_data(s: &Shared) -> Result<Value, ApiError> {
     let node = s.metrics.observation();
     let tip = node.tip.filter(|_| node.reachable);
     let cfg = &s.config;
+    let initial_height = state["initial_history_height"]
+        .as_str()
+        .and_then(|v| v.parse::<i64>().ok());
     let percentage = tip
         .filter(|v| *v > 0)
         .map_or(0., |v| last_indexed as f64 / v as f64 * 100.);
     let from_genesis = if last_indexed >= 0 {
         has_genesis
     } else {
-        cfg.start == 0
+        initial_height.unwrap_or(cfg.start) == 0
     };
     Ok(json!({
         "indexer": {
@@ -174,7 +177,8 @@ async fn status_data(s: &Shared) -> Result<Value, ApiError> {
             "recent": decode("block_finality_status"), "history": decode("block_finality_history_status")
         },
         "observer_identity": decode("observer_identity"), "database": database,
-        "config": {"sync_interval": cfg.interval.as_secs_f64(), "batch_size": cfg.batch, "start_from_block": cfg.start},
+        "config": {"sync_interval": cfg.interval.as_secs_f64(), "batch_size": cfg.batch,
+            "start_from_block": cfg.start, "initial_history_height": initial_height},
         "client": {"node_host": cfg.host, "grpc_port": cfg.grpc, "http_port": cfg.http},
         "node": {
             "connected": node.reachable, "host": cfg.host, "latest_block": tip,

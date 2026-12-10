@@ -48,6 +48,9 @@ impl Coverage {
     pub fn known(&self) -> &HashSet<String> {
         &self.known
     }
+    pub fn first_pruned_height(&self) -> Option<i64> {
+        self.heights.keys().next().copied()
+    }
     pub fn page(&mut self, entries: &[MissingBlock]) -> u64 {
         let mut new = 0;
         for entry in entries {

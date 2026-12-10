@@ -23,6 +23,10 @@ Select the observer and database in your Compose environment before starting. Op
 
 ## Sync, recovery and metrics
 
+On a fresh database, `START_FROM_BLOCK` selects the first height to index. A start above the finalized tip waits for the chain to advance. If the observer confirms metadata at a later height but omits the requested height, the writer reports both heights and stops before advancing the cursor. An archive observer can supply the missing history. Selecting the reported later height explicitly accepts partial history. After indexing starts, a restart resumes the saved cursor. The `config` object in `/status` exposes the configured `start_from_block` and the accepted `initial_history_height`.
+
+At startup the writer checks the PostgreSQL objects it uses, including the peak TPS table, view and functions from migration 009. An incompatible database produces an error naming the affected objects. Run `python -m src.migrate status` in the Python image and follow the [migration guide](../../migrations/README.md) for the reported database state.
+
 The writer consumes the range through the last finalized height, keeps all served DAG siblings and advances the durable cursor after a complete height. A retryable sibling or an invalid replay holds the cursor. An explicitly pruned body enters the coverage ledger. A missing ancestor starts a bounded, checkpointed walk. HTTP 410 on a required replay terminates the writer so the operator can select an observer with the necessary history.
 
 `/health` checks the process. `/ready` and `/readiness` probe PostgreSQL and the observer. `/status` includes the database cursor, observed tip, coverage and finality. `/api/stats/network` and `/metrics` expose the deployment rates over a 60-second window.
@@ -68,3 +72,5 @@ The sampler runs in a separate container and reads the Indexer process tree's CP
 Run `python3 tests/rust_runtime/sync_faults.py` with the same image variables to exercise SIGKILL and restart, retryable and permanently pruned siblings, bounded ancestor recovery, pending snapshots and unavailable replay history. The `--verify-maintenance` benchmark option checks a dry-run and applied finality backfill, aborts transfer repair with an injected missing report, retries it and compares every stable projection again.
 
 Run `python3 tests/rust_runtime/peak_tps.py` with the same images to verify the historical rollup through PostgreSQL and anonymous Hasura queries on Rust-written deployments.
+
+Run `python3 tests/rust_runtime/auxiliary_parity.py` to compare both writers on populated validator, bond, block-validator, epoch, network statistics, pending deployment and native result alias records. The fixture changes the validator set, marks a pending deployment as rejected and joins two sibling blocks with a common deployment. The test checks expected values and compares stable row digests at two finalized heights.

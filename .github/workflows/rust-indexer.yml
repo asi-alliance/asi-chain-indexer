@@ -89,6 +89,8 @@ jobs:
           docker run --rm --network none "$INDEXER_RUST_IMAGE" --help
       - name: Check durable sync across node errors and process restarts
         run: python3 tests/rust_runtime/sync_faults.py
+      - name: Compare populated validator, epoch, pending and alias records
+        run: python3 tests/rust_runtime/auxiliary_parity.py
       - name: Compare committed rows and verify historical repair
         run: >-
           python3 tests/rust_runtime/benchmark.py --rust-first

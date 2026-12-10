@@ -40,7 +40,9 @@ jobs:
       - name: Verify native decimal in the production image
         run: docker compose run --rm --no-deps indexer python -c 'import _decimal, decimal; assert decimal.Decimal is _decimal.Decimal'
       - name: Start isolated database stack
-        run: docker compose up -d --wait --wait-timeout 180 postgres hasura metrics-cron
+        run: |
+          docker compose up -d --wait --wait-timeout 180 postgres hasura metrics-cron
+          test "$(docker inspect --format '{{.HostConfig.ShmSize}}' "$(docker compose ps -q postgres)")" -eq 1073741824
       - name: Initialize fresh Hasura metadata and verify permissions
         run: bash scripts/full-init-hasura.sh
       - name: Test migrations, ORM, native transfers and GraphQL subscriptions

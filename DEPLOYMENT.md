@@ -6,6 +6,8 @@
 Existing installations must follow [the upgrade runbook](POSTGRES_UPGRADE.md)
 before running deployment commands. The examples below are for fresh databases.
 
+The Compose PostgreSQL service sets `shm_size: 1g` for `/dev/shm`. Parallel reads of transfer pages can exhaust Docker's default 64 MiB and return HTTP 500. When updating an existing Compose installation, recreate the PostgreSQL container during a maintenance window to apply this setting and keep its data volume.
+
 This guide covers deployment scenarios for the ASI-Chain Indexer. The indexer
 talks to an ASI Chain node **over gRPC** (the previous Rust-CLI based client has
 been removed — `feat: remove rust-cli`) and follows the **DAG-aware** schema:
@@ -150,6 +152,7 @@ docker run -d \
   -e POSTGRES_USER=indexer \
   -e POSTGRES_PASSWORD=indexer_pass \
   -e POSTGRES_DB=asichain \
+  --shm-size=1g \
   -p 5432:5432 \
   -v $(pwd)/migrations:/docker-entrypoint-initdb.d \
   postgres:18.6-alpine
@@ -197,6 +200,7 @@ services:
 
   postgres:
     image: postgres:18.6-alpine
+    shm_size: 1g
     environment:
       - POSTGRES_USER=indexer
       - POSTGRES_PASSWORD=${DB_PASSWORD}

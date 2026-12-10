@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -33,13 +34,18 @@ def wait_for(label, check, timeout=45):
 def run(override):
     env = os.environ.copy()
     image = env["INDEXER_FIXTURE_IMAGE"]
-    env.update(BLOCKS="5", DEPLOYS="5", PAYMENTS="2", INDEXER_PYTHON_IMAGE=image)
+    env.update(BLOCKS="5", DEPLOYS="5", PAYMENTS="2")
+    env.setdefault("INDEXER_PYTHON_IMAGE", image)
     env.setdefault("INDEXER_RUST_IMAGE", "asi-chain-indexer-rust:local")
     project = "asi-rust-fault-" + uuid.uuid4().hex[:12]
     compose = ["docker", "compose", "-p", project, "-f", str(HERE / "compose.yml"), "-f", str(override)]
 
     def command(*args, check=True):
-        return subprocess.run(args, text=True, capture_output=True, check=check, env=env)
+        result = subprocess.run(args, text=True, capture_output=True, env=env)
+        if check and result.returncode:
+            print(result.stderr, file=sys.stderr)
+            result.check_returncode()
+        return result
 
     def dc(*args, check=True):
         return command(*compose, *args, check=check).stdout.strip()
@@ -49,9 +55,9 @@ def run(override):
     def inside(service, *args):
         return command("docker", "exec", containers[service], *args).stdout.strip()
 
-    def sql(statement):
+    def sql(statement, database="asichain"):
         return inside("pg-rust", "psql", "-XAt", "-v", "ON_ERROR_STOP=1",
-                      "-U", "indexer", "-d", "asichain", "-c", statement)
+                      "-U", "indexer", "-d", database, "-c", statement)
 
     def http(route, body=None):
         code = ("import json,sys,urllib.request as u;"
@@ -99,11 +105,89 @@ def run(override):
             components.append(f"(SELECT md5(coalesce(jsonb_agg(to_jsonb(t) ORDER BY id)::text,'[]')) FROM {table} t)")
         return sql("SELECT " + ", ".join(components))
 
+    def test_startup():
+        temporary = []
+        sql("CREATE DATABASE startup TEMPLATE asichain")
+        def db(query):
+            return sql(query, "startup")
+        def start(height, database="startup"):
+            container = dc("run", "--pull", "never", "--no-deps", "-d",
+                           "-e", f"START_FROM_BLOCK={height}",
+                           "-e", f"DATABASE_URL=postgresql://indexer:localonly@pg-rust:5432/{database}", "rust")
+            temporary.append(container)
+            return container
+        def logs(container):
+            result = command("docker", "logs", "--tail", "100", container)
+            return result.stdout + result.stderr
+        def process_state(container):
+            return command("docker", "inspect", "-f", "{{.State.Status}}", container).stdout.strip()
+        try:
+            control(0)
+            writer = start(3)
+            wait_for("healthy wait for future start", lambda: command(
+                "docker", "exec", writer, "asi-chain-indexer", "--healthcheck", check=False).returncode == 0)
+            assert db(CURSOR) == "-1" and db("SELECT count(*) FROM blocks") == "0"
+            control(4, start_fault="probe_error")
+            wait_for("failed boundary probe retried", lambda: "fixture boundary probe unavailable" in logs(writer))
+            assert process_state(writer) == "running" and db(CURSOR) == "-1"
+            control(4, start_fault="missing_start")
+            wait_for("missing prefix stops writer", lambda: process_state(writer) == "exited")
+            assert "set START_FROM_BLOCK=4" in logs(writer)
+            assert db(CURSOR) == "-1" and db("SELECT count(*) FROM blocks") == "0"
+            assert db("SELECT value FROM indexer_state WHERE key='initial_history_height'") == ""
+
+            control(4, start_fault="unavailable_start")
+            writer = start(3)
+            wait_for("retry-only fresh start", lambda: "retryable bodies at height 3" in logs(writer))
+            assert db(CURSOR) == "-1" and db("SELECT count(*) FROM blocks") == "0"
+            assert db("SELECT value FROM indexer_state WHERE key='initial_history_height'") == ""
+            command("docker", "stop", writer)
+            control(4, start_fault="pruned")
+            writer = start(4)
+            wait_for("explicit pruned start accepted", lambda: db(CURSOR) == "4")
+            assert db("SELECT count(*) FROM blocks") == "0"
+            assert db("SELECT value FROM indexer_state WHERE key='initial_history_height'") == "4"
+            command("docker", "stop", writer)
+            # Emulate an older database with a pruned prefix and no stored initial height.
+            db("DELETE FROM indexer_state WHERE key='initial_history_height'")
+            control(5, start_fault="unavailable")
+            writer = start(200)
+            wait_for("resume requests next height despite changed config", lambda: "retryable bodies at height 5" in logs(writer))
+            assert db(CURSOR) == "4"
+            assert db("SELECT value FROM indexer_state WHERE key='initial_history_height'") == "4"
+            address = command("docker", "inspect", "-f",
+                              "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", writer).stdout.strip()
+            status = json.loads(inside("observer", "python", "-c",
+                "import sys,urllib.request as u;print(u.urlopen('http://'+sys.argv[1]+':9090/status',timeout=3).read().decode())",
+                address))
+            assert status["config"]["start_from_block"] == 200 and status["config"]["initial_history_height"] == 4
+            assert status["indexer"]["syncing_from_genesis"] is False
+            control(5)
+            wait_for("resumed above pruned prefix", lambda: db(CURSOR) == "5")
+            assert db("SELECT min(block_number) FROM blocks") == "5"
+            command("docker", "stop", writer)
+            sql("CREATE DATABASE startup_mixed TEMPLATE asichain")
+            control(2, start_fault="mixed")
+            writer = start(2, "startup_mixed")
+            wait_for("mixed fresh start holds cursor", lambda: "retryable bodies at height 2" in logs(writer))
+            assert sql(CURSOR, "startup_mixed") == "-1"
+            assert sql("SELECT array_agg(block_number) FROM blocks", "startup_mixed") == "{2}"
+            assert sql("SELECT value FROM indexer_state WHERE key='initial_history_height'", "startup_mixed") == "2"
+            print("PASS future start, transient probe, explicit gap, retry-only and mixed starts, pruned prefix and legacy cursor resume", flush=True)
+        finally:
+            for container in temporary:
+                command("docker", "rm", "-f", container, check=False)
+
     try:
         dc("up", "--pull", "never", "-d", "--wait", "--wait-timeout", "120", "pg-rust", "observer")
         for service in ("pg-rust", "observer"):
             containers[service] = dc("ps", "-aq", service)
+        # The Postgres image starts a socket-only server while migrations run.
+        wait_for("PostgreSQL finished initializing the template database", lambda:
+                 command("docker", "exec", containers["pg-rust"], "pg_isready", "-h", "127.0.0.1",
+                         "-U", "indexer", "-d", "asichain", check=False).returncode == 0)
         assert http("ready")["height"] == 5
+        test_startup()
         control(0, scenario="sync_faults", pending=True)
         dc("up", "--pull", "never", "--no-deps", "-d", "rust")
         containers["rust"] = dc("ps", "-aq", "rust")
@@ -111,6 +195,10 @@ def run(override):
         pending = f"SELECT phlo_price::text || '/' || is_rejected::text FROM pending_deploys WHERE sig='{digest('pending')}'"
         wait_for("exact rejected pending deploy", lambda: sql(pending) == f"{2**80+17}/true")
         assert state("pending_deploys_status")["total_available"] == 3
+        control(2, start_fault="interior_gap")
+        wait_for("missing interior height holds progress", lambda:
+                 "incomplete range after height 0" in command("docker", "logs", "--tail", "100", containers["rust"]).stdout)
+        assert sql(CURSOR) == "0" and sql("SELECT count(*) FROM blocks") == "1"
         control(1, retry=1, pending=False)
         wait_for("two trace retries", lambda: trace_attempts(digest("block/1")) >= 2)
         assert sql(CURSOR) == "0" and sql("SELECT count(*) FROM blocks") == "1"
@@ -188,7 +276,9 @@ def run(override):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="indexer-sync-faults-") as workdir:
         override = Path(workdir) / "faults.yml"
-        override.write_text("services:\n  rust:\n    environment:\n"
+        override.write_text("services:\n  observer:\n"
+                            "    entrypoint: [python, /fixture/startup_observer.py]\n"
+                            "  rust:\n    environment:\n"
                             "      PENDING_DEPLOYS_NODES: observer:40452\n"
                             "      PENDING_DEPLOYS_INTERVAL: '1'\n"
                             "      PENDING_DEPLOYS_TIMEOUT: '0.5'\n"
