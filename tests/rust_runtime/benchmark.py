@@ -14,6 +14,8 @@ def main():
     parser.add_argument("--deploys", type=int, default=1000)
     parser.add_argument("--payments", type=int, default=50)
     parser.add_argument("--rust-first", action="store_true")
+    parser.add_argument("--verify-peaks", action="store_true",
+                        help="compare historical deployment peaks after both timed runs")
     parser.add_argument("--verify-maintenance", action="store_true",
                         help="exercise finality backfill and interrupted transfer repair on this disposable DB")
     args = parser.parse_args()
@@ -74,6 +76,22 @@ def main():
         moves = args.deploys * args.payments
         compare = ["python", "/fixture/compare.py", str(args.deploys), str(moves), str(moves), str(args.blocks)]
         observer(*compare)
+        if args.verify_peaks:
+            peaks = {}
+            for target in ("python", "rust"):
+                query = """
+                    SELECT public.refresh_network_tps_seconds(0);
+                    SELECT jsonb_agg(to_jsonb(p) ORDER BY p.window_seconds)
+                    FROM (VALUES (1), (60)) AS windows(seconds)
+                    CROSS JOIN LATERAL public.get_peak_tps(0, windows.seconds) p;
+                """
+                output = dc("exec", "-T", f"pg-{target}", "psql", "-XAtq", "-v", "ON_ERROR_STOP=1",
+                            "-U", "indexer", "-d", "asichain", "-c", query, capture=True).stdout
+                peaks[target] = json.loads(output)
+            assert peaks["python"] == peaks["rust"], peaks
+            assert [row["window_seconds"] for row in peaks["rust"]] == [1, 60], peaks
+            assert all(row["deployments_count"] > 0 for row in peaks["rust"]), peaks
+            print(json.dumps({"historical_deployment_peaks": peaks["rust"]}), flush=True)
         if args.verify_maintenance:
             def sql(query):
                 return dc("exec", "-T", "pg-rust", "psql", "-v", "ON_ERROR_STOP=1",

@@ -92,7 +92,7 @@ jobs:
       - name: Compare committed rows and verify historical repair
         run: >-
           python3 tests/rust_runtime/benchmark.py --rust-first
-          --blocks 3 --deploys 12 --payments 2 --verify-maintenance
+          --blocks 3 --deploys 12 --payments 2 --verify-maintenance --verify-peaks
       - name: Verify historical peak TPS through PostgreSQL and public Hasura
         run: python3 tests/rust_runtime/peak_tps.py
       - name: Build the optional Python replay extension

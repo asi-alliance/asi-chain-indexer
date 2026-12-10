@@ -36,7 +36,7 @@ The writer consumes the range through the last finalized height, keeps all serve
 
 Use the benchmark's catch-up rates for a fixed backlog. Successful transfers and deployments are separate counts. A deployment can contain multiple transfers.
 
-For historical peak TPS, apply migration 009 and run the network metrics refresh job. It groups stored deployments by chain timestamp. Hasura exposes `get_peak_tps(p_range_hours, p_window_seconds)` to the public role. A one-second window returns the busiest second. A 60-second window returns the highest deployment count in any sliding minute divided by 60. See the [GraphQL guide](../../GRAPHQL_GUIDE.md) for a query.
+For historical peak TPS, apply migration 009 and run the network metrics refresh job. It groups inclusions by the deployment's own timestamp. Hasura exposes `get_peak_tps(p_range_hours, p_window_seconds)` to the public role. The range ends at the newest aggregated deployment second. A one-second window returns the busiest second. A 60-second window returns the highest deployment count in any sliding minute divided by 60. See the [GraphQL guide](../../GRAPHQL_GUIDE.md) for a query.
 
 ```sh
 asi-chain-indexer --start-from 100
@@ -58,7 +58,7 @@ export INDEXER_PYTHON_IMAGE=asi-indexer-python:reference
 export INDEXER_FIXTURE_IMAGE=asi-indexer-fixture:local
 export INDEXER_RUST_IMAGE=asi-chain-indexer-rust:local
 python3 tests/rust_runtime/benchmark.py --blocks 20 --deploys 500 --payments 10 --verify-maintenance
-python3 tests/rust_runtime/benchmark.py --blocks 20 --deploys 1000 --payments 50 --rust-first
+python3 tests/rust_runtime/benchmark.py --blocks 20 --deploys 1000 --payments 50 --rust-first --verify-peaks
 ```
 
 The sampler runs in a separate container and reads the Indexer process tree's CPU time and proportional set size (PSS) from Linux procfs. PSS apportions shared pages among processes. Memory is sampled at 200 ms intervals. PostgreSQL CPU comes from its own container's cgroup. Wall time starts when the observer releases the backlog and ends when the final cursor is visible in PostgreSQL. The fixture, sampler, database and Hasura are outside the Indexer memory measurement.
