@@ -24,7 +24,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order", "raw_value"] }
 sha2 = "0.10"
 sha3 = "0.10"
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "postgres", "json", "chrono"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "postgres"] }
+# Enable type support on the selected driver. The facade forwards these features to all optional drivers when Cargo resolves the lockfile.
+sqlx-postgres = { version = "0.8", default-features = false, features = ["json", "chrono"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tonic = { version = "0.14", features = ["transport"] }
 tracing = "0.1"

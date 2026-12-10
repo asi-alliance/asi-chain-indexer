@@ -34,3 +34,16 @@ platform. They pin Python packages, not Debian repositories or the container bas
 packages. `docker build --target test -t asi-indexer-tests:local .` includes the
 locked tools for integration tests. Both targets use freshly generated stubs;
 local virtual environments and stubs are excluded from the build context.
+
+## Rust dependencies and CI
+
+The standalone service and optional Python replay extension each have a committed Cargo lockfile. Build with Rust 1.97.0 and `--locked`. The service compiles both vendored protobuf profiles. Its SQLx features select PostgreSQL, JSON, timestamps and the Tokio/rustls runtime.
+
+The Rust dependency audit checks both lockfiles against the current RustSec advisory database on pull requests, manual runs and a weekly schedule. The workflow verifies the pinned audit executable's SHA-256, records the advisory database revision and fails on a vulnerability. Reproduce the dependency checks from the repository root with `cargo-audit` installed.
+
+```sh
+cargo audit --file rust/indexer/Cargo.lock
+cargo audit --file rust/transfer-reports/Cargo.lock
+```
+
+The [Rust CI workflow](.github/workflows/rust-indexer.yml) checks formatting, Clippy, release tests, PostgreSQL transactions, image startup, crash recovery and Python parity. The [audit workflow](.github/workflows/rust-audit.yml) defines the tool version and checksum. The [runtime guide](rust/indexer/README.md) includes the larger catch-up benchmarks.

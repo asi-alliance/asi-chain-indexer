@@ -1,0 +1,48 @@
+name: Rust dependency audit
+
+on:
+  pull_request:
+  schedule:
+    - cron: "19 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install verified cargo-audit release
+        working-directory: ${{ runner.temp }}
+        env:
+          VERSION: 0.23.0
+          SHA256: 4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811
+        run: |
+          asset="cargo-audit-x86_64-unknown-linux-musl-v$VERSION"
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/RustSec/rustsec/releases/download/cargo-audit/v$VERSION/$asset.tgz" -o "$asset.tgz"
+          echo "$SHA256  $asset.tgz" | sha256sum --check
+          tar -xzf "$asset.tgz" --strip-components=1 "$asset/cargo-audit"
+          ./cargo-audit audit --version
+
+      - name: Fetch current RustSec advisories
+        run: |
+          git clone --quiet --depth 1 https://github.com/RustSec/advisory-db.git "$RUNNER_TEMP/advisory-db"
+          git -C "$RUNNER_TEMP/advisory-db" log -1 --format='RustSec advisory database %H (%cI)'
+
+      - name: Audit both committed Rust lockfiles
+        run: |
+          status=0
+          for lock in rust/indexer/Cargo.lock rust/transfer-reports/Cargo.lock; do
+            echo "::group::$lock"
+            "$RUNNER_TEMP/cargo-audit" audit --db "$RUNNER_TEMP/advisory-db" --no-fetch \
+              --deny unsound --deny yanked --file "$lock" || status=1
+            echo "::endgroup::"
+          done
+          exit "$status"
