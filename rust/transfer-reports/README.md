@@ -45,3 +45,27 @@ Python reference revision `5493393442c7485b5888b467d7c0a28ae518098c`. Both parse
 The dense fixture used about 10.3% less wall time through the worker. The padding-heavy fixture used about 3.5% more. These are synthetic inputs built from the project's fixtures. The script prints input SHA-256 digests so different runs can confirm identical bytes.
 
 The rust-anything gate matched all 243 recorded cases and 862 additional inputs at seed 258876674. The full uint256 suite with disposable PostgreSQL and Hasura passed 572 tests and skipped 41 classic-profile checks. The classic unit suite passed 410 tests and skipped 25, with 178 integration cases deselected. The 24 existing transfer-report tests also passed with the Python fallback.
+
+## Large transfer batches
+
+Each fixture is one synthetic block with successful user payments, distinct return channels, amounts near the uint256 maximum, and the fixture's precharge and refund events. Each backend received identical bytes. Each sample used a fresh worker warmed with an empty report. The caller checked the deploy order, each successful amount in sequence and the digest of the complete ordered output after timing. All 32 samples passed these checks.
+
+These are medians of four runs per backend, with alternating order, on Python 3.15.2 in a Linux container limited to two CPUs and 5 GiB. Round-trip time covers a call to the Indexer worker and return of the parsed events. CPU time covers parsing inside the worker. RSS is its Linux high-water mark immediately after parsing, before sending the result back.
+
+| Deploys × user payments | Input bytes | Round trip Python / Rust (s) | Parser CPU Python / Rust (s) | Worker RSS Python / Rust (MiB) |
+| --- | ---: | ---: | ---: | ---: |
+| 500 × 10 | 7,484,807 | 0.889 / 0.850 | 0.791 / 0.727 | 115.3 / 119.3 |
+| 1,000 × 10 | 14,969,833 | 1.852 / 1.776 | 1.649 / 1.506 | 203.5 / 210.7 |
+| 500 × 50 | 32,426,475 | 4.111 / 3.848 | 3.645 / 3.273 | 406.4 / 422.2 |
+| 1,000 × 50 | 64,843,315 | 8.230 / 8.277 | 7.203 / 6.820 | 733.1 / 754.7 |
+
+For 50,000 payments the round-trip ranges overlapped (Python 8.17–9.16 s, Rust 7.70–8.28 s). This benchmark isolates the replay parser and its worker boundary. Network requests, database writes and cursor advancement require a separate sync benchmark.
+
+Run from the Indexer repository root after building the extension and test image above. Mounting the script also supports the original pilot image.
+
+```bash
+docker run --rm --network none --cpus 2 --memory 5g --memory-swap 5g \
+  -v "$native_mount" \
+  -v "$PWD/scripts/bench_large_transfer_reports.py:/app/scripts/bench_large_transfer_reports.py:ro" \
+  asi-indexer-rust-pilot python scripts/bench_large_transfer_reports.py
+```
