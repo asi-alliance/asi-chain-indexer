@@ -252,12 +252,14 @@ schema-holder view are public.
 A tracked 008 database obtains the change through `upgrade`. An unversioned
 database already initialized through SQL 009 uses `adopt --revision 009`.
 The migration does not backfill the rollup. The metrics-cron backfills
-`TPS_LOOKBACK_HOURS` (default 720) on its first run, or an operator can call
-`refresh_network_tps_seconds(0, 10)` to backfill all retained history. The first
-backfill scans `deployments`; run it while writers are stopped, or in a
-maintenance window for a large database. After applying the migration, re-run
-`scripts/full-init-hasura.sh` so Hasura tracks `network_peak_tps_view` and grants
-public EXECUTE on `get_peak_tps`.
+`TPS_LOOKBACK_HOURS` (default 720) on its first run. For the complete retained
+history, call `refresh_network_tps_seconds(0, 10)` once: `p_lookback_hours = 0`
+rebuilds all history on every call, so keep `TPS_LOOKBACK_HOURS` bounded
+afterwards. Both the first run and the all-history rebuild scan `deployments`;
+run them while writers are stopped, or in a maintenance window for a large
+database. After applying the migration, re-run `scripts/full-init-hasura.sh` so
+Hasura tracks `network_peak_tps_view` and grants public EXECUTE on
+`get_peak_tps`.
 
 #### Applying the public metadata
 

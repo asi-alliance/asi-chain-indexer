@@ -289,9 +289,9 @@ Analytics view over recent blocks (last 100 non-genesis blocks): `total_blocks`,
 - **`get_block_ancestors(p_block_hash)`** → `SETOF block_ancestors_view` — recursive DAG traversal of `block_parents`, `UNION`-deduplicated.
 - **`get_block_descendants(p_block_hash)`** → `SETOF block_descendants_view` — symmetric to `get_block_ancestors`.
 - **`get_network_metrics(p_range_hours=24, p_divisions=7)`** → `SETOF network_metrics_view` — hybrid: reads `network_metrics_buckets` when available (fast), falls back to raw aggregation (slow) otherwise.
-- **`get_peak_tps(p_range_hours=24, p_window_seconds=1)`** → `SETOF network_peak_tps_view` — highest deployment throughput over a sliding window from `network_tps_seconds`; `p_range_hours=0` means all retained history.
+- **`get_peak_tps(p_range_hours=24, p_window_seconds=1)`** → `SETOF network_peak_tps_view` — highest deployment throughput over a sliding window from `network_tps_seconds`; `p_range_hours=0` means all retained history. Wider windows aggregate the whole selected range, so public clients should request the 1-second window.
 - **`refresh_network_metrics_buckets(p_lookback_hours=720, p_bucket_seconds=600)`** → `void` — cron-friendly incremental upsert of buckets (default: 30 days lookback, 10-min buckets).
-- **`refresh_network_tps_seconds(p_lookback_hours=720, p_rebuild_minutes=10)`** → `void` — first call backfills the per-second rollup; later calls recompute the newest minutes for late-indexed deploys and reorg removals.
+- **`refresh_network_tps_seconds(p_lookback_hours=720, p_rebuild_minutes=10)`** → `void` — first call backfills the per-second rollup; later calls recompute the newest minutes for late-indexed deploys and reorg removals. `p_lookback_hours=0` rebuilds all retained history on every call and is meant for a one-off backfill.
 
 ## Relationships
 

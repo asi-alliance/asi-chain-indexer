@@ -33,10 +33,12 @@ CREATE INDEX IF NOT EXISTS idx_network_tps_seconds_peak
 COMMENT ON TABLE public.network_tps_seconds IS
     'Per-second counts of included deployments, used by get_peak_tps().';
 
--- Incremental refresh for the per-second rollup. The metrics-cron calls this
--- after refresh_network_metrics_buckets(). On the first call it backfills
+-- Refresh for the per-second rollup. The metrics-cron calls this after
+-- refresh_network_metrics_buckets(). On the first call it backfills
 -- p_lookback_hours; later calls recompute a short tail so late-indexed
--- deployments and reorg removals are reflected.
+-- deployments and reorg removals are reflected. p_lookback_hours = 0 rebuilds
+-- all retained history on every call, so use it for a one-off backfill and keep
+-- the cron on a bounded lookback afterwards.
 CREATE OR REPLACE FUNCTION public.refresh_network_tps_seconds(
     p_lookback_hours integer DEFAULT 720,
     p_rebuild_minutes integer DEFAULT 10
@@ -53,10 +55,10 @@ DECLARE
     v_range_end_ms   bigint;
     v_has_rows       boolean;
 BEGIN
-    IF p_lookback_hours < 0 OR p_lookback_hours > 87600 THEN
+    IF p_lookback_hours IS NULL OR p_lookback_hours < 0 OR p_lookback_hours > 87600 THEN
         RAISE EXCEPTION 'p_lookback_hours must be between 0 and 87600';
     END IF;
-    IF p_rebuild_minutes < 1 OR p_rebuild_minutes > 1440 THEN
+    IF p_rebuild_minutes IS NULL OR p_rebuild_minutes < 1 OR p_rebuild_minutes > 1440 THEN
         RAISE EXCEPTION 'p_rebuild_minutes must be between 1 and 1440';
     END IF;
 
@@ -80,23 +82,23 @@ BEGIN
 
     SELECT EXISTS (SELECT 1 FROM public.network_tps_seconds) INTO v_has_rows;
 
-    IF NOT v_has_rows THEN
-        v_backfill_start := CASE
-            WHEN p_lookback_hours = 0 THEN '-infinity'::timestamptz
-            ELSE v_range_end - (p_lookback_hours || ' hours')::interval
-        END;
+    IF p_lookback_hours = 0 THEN
+        -- Explicit all-history rebuild. It repeats on every call with 0.
+        v_backfill_start := '-infinity'::timestamptz;
+    ELSIF NOT v_has_rows THEN
+        v_backfill_start := date_trunc('second',
+            v_range_end - (p_lookback_hours || ' hours')::interval);
     ELSE
         -- Recompute the newest few minutes unconditionally. This catches
         -- deployments indexed after their second was first aggregated and
-        -- removes counts for deployments deleted by a reorg.
-        SELECT GREATEST(
-                       CASE
-                           WHEN p_lookback_hours = 0 THEN '-infinity'::timestamptz
-                           ELSE v_range_end - (p_lookback_hours || ' hours')::interval
-                       END,
+        -- removes counts for deployments deleted by a reorg. The boundary is
+        -- truncated to a whole second so the DELETE and the INSERT below cover
+        -- the same seconds, including a deployment earlier in the boundary
+        -- second than the fractional data edge.
+        SELECT date_trunc('second', GREATEST(
+                       v_range_end - (p_lookback_hours || ' hours')::interval,
                        COALESCE(max(second_start), v_range_end)
-                           - (p_rebuild_minutes || ' minutes')::interval
-               )
+                           - (p_rebuild_minutes || ' minutes')::interval))
         INTO v_backfill_start
         FROM public.network_tps_seconds;
     END IF;
@@ -135,7 +137,8 @@ COMMENT ON FUNCTION public.refresh_network_tps_seconds IS
 
 -- Peak throughput over a sliding window. p_range_hours = 0 means all retained
 -- history. p_window_seconds = 1 is index-optimized; wider windows aggregate the
--- per-second rollup at second resolution.
+-- whole selected range at second resolution, so their cost grows with the range
+-- and public clients should request the 1-second window.
 CREATE OR REPLACE FUNCTION public.get_peak_tps(
     p_range_hours integer DEFAULT 24,
     p_window_seconds integer DEFAULT 1
@@ -149,10 +152,10 @@ DECLARE
     v_range_end   timestamptz;
     v_range_start timestamptz;
 BEGIN
-    IF p_range_hours < 0 OR p_range_hours > 87600 THEN
+    IF p_range_hours IS NULL OR p_range_hours < 0 OR p_range_hours > 87600 THEN
         RAISE EXCEPTION 'p_range_hours must be between 0 and 87600';
     END IF;
-    IF p_window_seconds < 1 OR p_window_seconds > 3600 THEN
+    IF p_window_seconds IS NULL OR p_window_seconds < 1 OR p_window_seconds > 3600 THEN
         RAISE EXCEPTION 'p_window_seconds must be between 1 and 3600';
     END IF;
 
