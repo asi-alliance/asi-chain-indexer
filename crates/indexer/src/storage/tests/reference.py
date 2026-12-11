@@ -1,8 +1,10 @@
 """Emit Python/PostgreSQL observations for the standalone Rust compatibility test.
 
-Run inside the Indexer test environment with TEST_DATABASE_URL pointing to a
-local admin database. The test creates and removes its own database. Pass the
-resulting file to Rust with INDEXER_STORAGE_REFERENCE_FIXTURE.
+This helper belongs to the upstream asi-chain-indexer Python test environment
+and is not used by this repository's CI. Run it from an asi-chain-indexer
+checkout with TEST_DATABASE_URL pointing to a local admin database. The test
+creates and removes its own database. Pass the resulting file to the Rust
+storage test with INDEXER_STORAGE_REFERENCE_FIXTURE.
 """
 import asyncio
 import copy
