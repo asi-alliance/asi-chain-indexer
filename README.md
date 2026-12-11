@@ -10,11 +10,12 @@ and execution reports over gRPC and HTTP, commits them to the ASI Chain Indexer
 PostgreSQL schema in order, and serves the read API and Prometheus metrics.
 
 It is the Rust implementation extracted from
-[asi-chain-indexer#75](https://github.com/asi-alliance/asi-chain-indexer/pull/75).
+[asi-chain-indexer#75](https://github.com/asi-alliance/asi-chain-indexer/pull/75)
+and the canonical home of the Indexer schema baseline and its forward migrations.
 The Python Indexer in
 [asi-alliance/asi-chain-indexer](https://github.com/asi-alliance/asi-chain-indexer)
-remains the reference implementation and owns the canonical Alembic migrations,
-Hasura metadata and the parity benchmark harness.
+remains the reference implementation; its historical Alembic chain, Hasura
+metadata and the parity benchmark harness stay there.
 
 ## Why this service
 
@@ -49,7 +50,7 @@ method, all samples and caveats.
 └───────────────────────────┬──────────────────────────────────┘
                             │ SQL
 ┌───────────────────────────▼──────────────────────────────────┐
-│ PostgreSQL 18.6 — Indexer schema through revision 009        │
+│ PostgreSQL 18.6 - Indexer schema baseline                    │
 └───────────────────────────┬──────────────────────────────────┘
                             │ tracked tables and functions
 ┌───────────────────────────▼──────────────────────────────────┐
@@ -71,15 +72,16 @@ ports.
 ```sh
 cp .env.example .env
 # Set NODE_HOST, the ports and NATIVE_TOKEN_DECIMALS for your observer.
-docker compose up -d postgres indexer metrics-cron
+docker compose up -d
 
 curl http://localhost:9090/health
 curl http://localhost:9090/status
 ```
 
-On an empty volume PostgreSQL initializes from the committed schema snapshot in
-[`migrations/`](migrations/README.md). The `indexer` service waits for a healthy
-database, then validates every object it uses before reading the chain.
+Compose applies the embedded schema baseline through the one-shot `migrate`
+service, then starts the Indexer once the migration succeeds. Check it with
+`docker compose logs migrate`; see [migrations](migrations/README.md) for the
+migration model.
 
 Useful follow-ups:
 
@@ -107,6 +109,9 @@ The binary is `target/release/asi-chain-indexer`:
 asi-chain-indexer --help
 asi-chain-indexer                                  # serve
 asi-chain-indexer --start-from 100                 # fresh database, first height
+asi-chain-indexer migrate status                   # schema version and pending work
+asi-chain-indexer migrate upgrade                  # apply pending migrations
+asi-chain-indexer migrate baseline                 # adopt the baseline schema
 asi-chain-indexer reindex-transfers                # repair native transfer history
 asi-chain-indexer backfill-finality --from-height 0 --to-height 1000 --dry-run
 asi-chain-indexer --healthcheck                    # container health probe
@@ -141,6 +146,9 @@ and constraint. The settings operators change first:
 | `START_FROM_BLOCK` | `0` | First height on a fresh database |
 | `ENABLE_ASI_TRANSFER_EXTRACTION` | `true` | Derive native transfers from replay reports |
 | `MONITORING_PORT` | `9090` | Read API and metrics listener |
+
+Migration commands also read `MIGRATION_STATEMENT_TIMEOUT_SECONDS` (default
+`300`, range 1–86400) and require an explicit `DATABASE_URL`.
 
 ## HTTP API
 
@@ -189,9 +197,18 @@ Stop the writer first.
 
 **Schema.** The service validates the tables, views, column types, numeric
 capacity, rollup key and peak-TPS functions it uses. An incompatible database names
-the affected objects. Initialize a fresh database from this repository's snapshot
-or adopt an existing database with the upstream Alembic commands — see
-[migrations](migrations/README.md).
+the affected objects. Migrations are embedded in the binary and tracked in
+`public._sqlx_migrations`:
+
+```sh
+asi-chain-indexer migrate status     # current, pending, modified or dirty
+asi-chain-indexer migrate upgrade    # apply pending revisions
+asi-chain-indexer migrate baseline   # record the baseline on an existing schema
+```
+
+`upgrade` refuses a non-empty untracked database. `baseline` verifies the full
+catalog before recording anything, so an existing 000–009 database can switch to
+the Rust runner without replaying SQL. See [migrations](migrations/README.md).
 
 ## Metrics
 
@@ -211,7 +228,7 @@ counted per movement.
 | Component | Supported |
 | --- | --- |
 | Rust | 1.97.0 |
-| PostgreSQL | 18.6, schema through revision 009 |
+| PostgreSQL | 18.6, schema baseline `20261212000000` plus forward migrations |
 | Wire profiles | `uint256` and `classic`, selected at runtime |
 | Hasura | v2.51.4, with `HASURA_GRAPHQL_STRINGIFY_NUMERIC_TYPES=true` |
 | Node API | Read-only gRPC and HTTP |
@@ -225,7 +242,7 @@ funds, transfers or mutates node state.
 ```text
 crates/indexer/        Rust service, Dockerfile and service guide
 protos/                Vendored node protocol definitions (both profiles)
-migrations/            Schema snapshot 000–009 and adoption notes
+migrations/            Baseline and forward-only revisions, embedded by the runner
 scripts/               Network metrics and peak-TPS refresh
 docs/                  Configuration and performance references
 docker-compose.yml     PostgreSQL, indexer and metrics cron

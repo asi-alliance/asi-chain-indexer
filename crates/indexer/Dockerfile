@@ -3,8 +3,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends protobuf-compil
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY protos/ protos/
+COPY migrations/ migrations/
 COPY crates/indexer/Cargo.toml crates/indexer/
 COPY crates/indexer/build.rs crates/indexer/
+COPY crates/indexer/fixtures/ crates/indexer/fixtures/
 COPY crates/indexer/src/ crates/indexer/src/
 WORKDIR /build/crates/indexer
 RUN --mount=type=cache,target=/usr/local/cargo/registry \

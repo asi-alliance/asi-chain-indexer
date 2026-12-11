@@ -11,8 +11,8 @@ cargo clippy --locked --release --all-targets -- -D warnings
 cargo test --locked --release
 ```
 
-For storage, lifecycle or protocol changes, also run the PostgreSQL transaction
-tests:
+For storage, lifecycle, protocol or schema changes, also run the PostgreSQL
+transaction and migration tests:
 
 ```sh
 INDEXER_STORAGE_TEST_ADMIN_URL=postgres://postgres@127.0.0.1:5432/postgres \
@@ -35,9 +35,10 @@ disposable databases; never point them at retained data.
   or incompatible reports must not become successful zero-transfer results.
 - Node access stays read-only. Do not add signing, funding, transfers, proposal
   calls or state deletion.
-- Preserve the schema contract in `migrations/`. Schema changes belong upstream in
-  `asi-chain-indexer` and arrive here as a refreshed snapshot with updated startup
-  validation.
+- Preserve the schema contract in `migrations/`. This repository is the canonical
+  home of the schema: add a new forward-only revision, never edit an applied file
+  or the baseline, and update the startup validation when the writer depends on a
+  new object.
 
 ## Documentation
 

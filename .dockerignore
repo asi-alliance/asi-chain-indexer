@@ -1,13 +1,18 @@
-# Ignore everything by default; the Indexer image needs only the workspace manifest,
-# the vendored protocol definitions and the crate sources.
+# Ignore everything by default; the Indexer image needs only the workspace
+# manifest, the vendored protocol definitions, embedded migrations and the
+# crate sources.
 **
 !Cargo.toml
 !Cargo.lock
 !protos/
 !protos/**
+!migrations/
+!migrations/**
 !crates/
 !crates/indexer/
 !crates/indexer/Cargo.toml
 !crates/indexer/build.rs
+!crates/indexer/fixtures/
+!crates/indexer/fixtures/**
 !crates/indexer/src/
 !crates/indexer/src/**

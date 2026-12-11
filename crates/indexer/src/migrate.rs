@@ -1,0 +1,514 @@
+//! Schema migrations: one baseline plus forward-only revisions.
+//!
+//! The runner is sqlx's migrator. Migrations are embedded in the binary, tracked
+//! in `public._sqlx_migrations` with a SHA-384 checksum, and applied inside
+//! transactions under an advisory lock.
+
+use crate::{config, schema};
+use anyhow::{Context, Result, anyhow, ensure};
+use sqlx::migrate::{MigrateError, Migration, Migrator};
+use sqlx::{Connection, Executor, PgConnection};
+use std::collections::BTreeMap;
+
+pub static MIGRATOR: Migrator = sqlx::migrate!("../../migrations");
+
+/// The schema level every released database must reach before the writer starts.
+pub const BASELINE_VERSION: i64 = 20_261_212_000_000;
+
+/// Separate from the writer lock at `(14852, 703)`.
+const MIGRATION_LOCK: (i32, i32) = (14852, 704);
+const TRACKING_TABLE: &str = "public._sqlx_migrations";
+const PROFILE: &str = include_str!("../fixtures/schema-baseline.json");
+const CREATE_TRACKING: &str = r#"
+CREATE TABLE IF NOT EXISTS public._sqlx_migrations (
+    version BIGINT PRIMARY KEY,
+    description TEXT NOT NULL,
+    installed_on TIMESTAMPTZ NOT NULL DEFAULT now(),
+    success BOOLEAN NOT NULL,
+    checksum BYTEA NOT NULL,
+    execution_time BIGINT NOT NULL
+)
+"#;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Status,
+    Upgrade,
+    Baseline,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Status {
+    pub current: Option<i64>,
+    pub pending: Vec<i64>,
+    pub missing: Vec<i64>,
+    pub modified: Vec<i64>,
+    pub dirty: Vec<i64>,
+}
+
+pub async fn run(action: Action) -> Result<()> {
+    let mut connection = connect().await?;
+    let result = match action {
+        Action::Status => status(&mut connection).await.map(|status| report(&status)),
+        Action::Upgrade => upgrade(&mut connection).await,
+        Action::Baseline => baseline(&mut connection).await,
+    };
+    let _ = sqlx::query("SELECT pg_advisory_unlock($1, $2)")
+        .bind(MIGRATION_LOCK.0)
+        .bind(MIGRATION_LOCK.1)
+        .execute(&mut connection)
+        .await;
+    result
+}
+
+async fn connect() -> Result<PgConnection> {
+    let url = config::database_url()?;
+    let mut connection = PgConnection::connect(&url)
+        .await
+        .context("could not connect to the migration database")?;
+    prepare(&mut connection).await?;
+    Ok(connection)
+}
+
+async fn prepare(connection: &mut PgConnection) -> Result<()> {
+    connection
+        .execute("SET search_path TO public, pg_catalog")
+        .await
+        .context("could not set the migration search path")?;
+    connection
+        .execute("SET lock_timeout TO '5s'")
+        .await
+        .context("could not set the migration lock timeout")?;
+    let seconds = config::setting("MIGRATION_STATEMENT_TIMEOUT_SECONDS", 300u64)?;
+    ensure!(
+        (1..=86_400).contains(&seconds),
+        "MIGRATION_STATEMENT_TIMEOUT_SECONDS must be between 1 and 86400"
+    );
+    connection
+        .execute(format!("SET statement_timeout TO '{seconds}s'").as_str())
+        .await
+        .context("could not set the migration statement timeout")?;
+    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1, $2)")
+        .bind(MIGRATION_LOCK.0)
+        .bind(MIGRATION_LOCK.1)
+        .fetch_one(&mut *connection)
+        .await
+        .context("could not take the migration lock")?;
+    ensure!(
+        locked,
+        "another migrate command holds the database migration lock"
+    );
+    Ok(())
+}
+
+pub async fn status(connection: &mut PgConnection) -> Result<Status> {
+    if !tracking_exists(connection).await? {
+        return Ok(Status {
+            current: None,
+            pending: MIGRATOR
+                .migrations
+                .iter()
+                .map(|migration| migration.version)
+                .collect(),
+            modified: Vec::new(),
+            missing: Vec::new(),
+            dirty: Vec::new(),
+        });
+    }
+    let applied: Vec<(i64, bool, Vec<u8>)> = sqlx::query_as(
+        "SELECT version, success, checksum FROM public._sqlx_migrations ORDER BY version",
+    )
+    .fetch_all(&mut *connection)
+    .await
+    .context("could not read public._sqlx_migrations")?;
+    let mut status = Status::default();
+    for (version, success, checksum) in &applied {
+        status.current = Some(status.current.map_or(*version, |v: i64| v.max(*version)));
+        if !success {
+            status.dirty.push(*version);
+        }
+        match MIGRATOR
+            .migrations
+            .iter()
+            .find(|migration| migration.version == *version)
+        {
+            Some(migration) if migration.checksum.as_ref() != checksum.as_slice() => {
+                status.modified.push(*version)
+            }
+            None => status.missing.push(*version),
+            _ => {}
+        }
+    }
+    status.pending = MIGRATOR
+        .migrations
+        .iter()
+        .map(|migration| migration.version)
+        .filter(|version| !applied.iter().any(|(applied, _, _)| applied == version))
+        .collect();
+    Ok(status)
+}
+
+fn report(status: &Status) {
+    match status.current {
+        Some(version) => println!("current: {version}"),
+        None => println!("current: unversioned"),
+    }
+    if status.pending.is_empty() {
+        println!("pending: none");
+    } else {
+        println!("pending: {}", list(&status.pending));
+    }
+    if !status.modified.is_empty() {
+        println!("modified: {}", list(&status.modified));
+    }
+    if !status.missing.is_empty() {
+        println!("missing: {}", list(&status.missing));
+    }
+    if !status.dirty.is_empty() {
+        println!("dirty: {}", list(&status.dirty));
+    }
+}
+
+async fn upgrade(connection: &mut PgConnection) -> Result<()> {
+    guard_untracked_schema(connection).await?;
+    let before = applied_count(connection).await?;
+    MIGRATOR
+        .run(&mut *connection)
+        .await
+        .map_err(migration_error)?;
+    let after = applied_count(connection).await?;
+    println!("applied: {}", after.saturating_sub(before));
+    Ok(())
+}
+
+/// Record an already provisioned schema as the baseline without replaying SQL.
+async fn baseline(connection: &mut PgConnection) -> Result<()> {
+    let applied = applied_count(connection).await?;
+    ensure!(
+        applied == 0,
+        "database already has applied migrations; use `migrate status` or `migrate upgrade`"
+    );
+    let expected: BTreeMap<String, String> =
+        serde_json::from_str(PROFILE).context("the embedded baseline profile is invalid")?;
+    let actual = schema::catalog(connection).await?;
+    let mut mismatches: Vec<String> = expected
+        .iter()
+        .filter(|(key, value)| actual.get(*key) != Some(*value))
+        .map(|(key, _)| key.clone())
+        .chain(
+            actual
+                .keys()
+                .filter(|key| !expected.contains_key(*key))
+                .cloned(),
+        )
+        .collect();
+    mismatches.sort();
+    mismatches.dedup();
+    ensure!(
+        mismatches.is_empty(),
+        "schema does not match baseline {BASELINE_VERSION}: {}. Back up the database, stop writers and compare it with migrations/README.md",
+        mismatches
+            .iter()
+            .take(8)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let migration = baseline_migration()?;
+    let mut transaction = connection
+        .begin()
+        .await
+        .context("could not start the baseline transaction")?;
+    sqlx::query(CREATE_TRACKING)
+        .execute(&mut *transaction)
+        .await
+        .context("could not create public._sqlx_migrations")?;
+    sqlx::query(
+        "INSERT INTO public._sqlx_migrations (version, description, success, checksum, execution_time) \
+         VALUES ($1, $2, TRUE, $3, 0)",
+    )
+    .bind(migration.version)
+    .bind(migration.description.as_ref())
+    .bind(migration.checksum.as_ref())
+    .execute(&mut *transaction)
+    .await
+    .context("could not record the baseline")?;
+    transaction
+        .commit()
+        .await
+        .context("could not commit the baseline")?;
+    println!("baseline: {BASELINE_VERSION} recorded; no SQL was replayed");
+    Ok(())
+}
+
+fn baseline_migration() -> Result<&'static Migration> {
+    MIGRATOR
+        .migrations
+        .iter()
+        .find(|migration| migration.version == BASELINE_VERSION)
+        .context("the embedded baseline migration is missing")
+}
+
+async fn guard_untracked_schema(connection: &mut PgConnection) -> Result<()> {
+    if applied_count(connection).await? > 0 {
+        return Ok(());
+    }
+    let objects: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'public' AND c.relkind IN ('r', 'v', 'm', 'S', 'f', 'p')
+              AND c.relname NOT IN ('alembic_version', '_sqlx_migrations')
+        )",
+    )
+    .fetch_one(&mut *connection)
+    .await
+    .context("could not inspect the public schema")?;
+    ensure!(
+        !objects,
+        "database contains public objects but has no tracked migrations; verify the schema and run `migrate baseline`"
+    );
+    Ok(())
+}
+
+async fn tracking_exists(connection: &mut PgConnection) -> Result<bool> {
+    sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+        .bind(TRACKING_TABLE)
+        .fetch_one(&mut *connection)
+        .await
+        .context("could not inspect public._sqlx_migrations")
+}
+
+async fn applied_count(connection: &mut PgConnection) -> Result<i64> {
+    if !tracking_exists(connection).await? {
+        return Ok(0);
+    }
+    sqlx::query_scalar("SELECT count(*) FROM public._sqlx_migrations")
+        .fetch_one(&mut *connection)
+        .await
+        .context("could not count applied migrations")
+}
+
+fn migration_error(error: MigrateError) -> anyhow::Error {
+    match error {
+        MigrateError::VersionMismatch(version) => anyhow!(
+            "migration {version} was modified after it was applied; restore the released file or add a new migration"
+        ),
+        MigrateError::VersionMissing(version) => anyhow!(
+            "migration {version} is recorded in the database but missing from this binary; deploy the matching release"
+        ),
+        MigrateError::Dirty(version) => anyhow!(
+            "migration {version} is marked dirty; inspect public._sqlx_migrations before retrying"
+        ),
+        other => anyhow!("migration failed: {other}"),
+    }
+}
+
+fn list(versions: &[i64]) -> String {
+    versions
+        .iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
+    use std::str::FromStr;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    async fn disposable() -> Result<(PgPool, String)> {
+        let url = std::env::var("INDEXER_STORAGE_TEST_ADMIN_URL")?;
+        let options = PgConnectOptions::from_str(&url)?;
+        ensure!(
+            matches!(options.get_host(), "127.0.0.1" | "localhost" | "::1")
+                || options.get_host().starts_with('/'),
+            "local test PostgreSQL required"
+        );
+        let admin = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.clone())
+            .await?;
+        let name = format!(
+            "indexer_migrate_test_{}_{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        );
+        sqlx::query(&format!("CREATE DATABASE {name}"))
+            .execute(&admin)
+            .await?;
+        Ok((admin, name))
+    }
+
+    async fn connection(name: &str) -> Result<PgConnection> {
+        let options =
+            PgConnectOptions::from_str(&std::env::var("INDEXER_STORAGE_TEST_ADMIN_URL")?)?
+                .database(name);
+        let mut connection = PgConnection::connect_with(&options).await?;
+        prepare(&mut connection).await?;
+        Ok(connection)
+    }
+
+    async fn drop_database(admin: &PgPool, name: &str) {
+        let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
+            .execute(admin)
+            .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires INDEXER_STORAGE_TEST_ADMIN_URL for a local PostgreSQL role with CREATEDB"]
+    async fn fresh_upgrade_is_idempotent_and_status_reports_it() -> Result<()> {
+        let (admin, name) = disposable().await?;
+        let run = async {
+            let mut connection = connection(&name).await?;
+            upgrade(&mut connection).await?;
+            let status = status(&mut connection).await?;
+            ensure!(status.current == Some(BASELINE_VERSION), "{status:?}");
+            ensure!(status.pending.is_empty() && status.modified.is_empty());
+            upgrade(&mut connection).await?;
+            ensure!(applied_count(&mut connection).await? == 1);
+            ensure!(
+                schema::catalog(&mut connection).await?
+                    == serde_json::from_str::<BTreeMap<String, String>>(PROFILE)?
+            );
+            Ok(())
+        }
+        .await;
+        drop_database(&admin, &name).await;
+        run
+    }
+
+    #[tokio::test]
+    #[ignore = "requires INDEXER_STORAGE_TEST_ADMIN_URL for a local PostgreSQL role with CREATEDB"]
+    async fn upgrade_refuses_an_untracked_schema() -> Result<()> {
+        let (admin, name) = disposable().await?;
+        let run = async {
+            let mut connection = connection(&name).await?;
+            sqlx::raw_sql(include_str!(
+                "../../../migrations/20261212000000_baseline.sql"
+            ))
+            .execute(&mut connection)
+            .await?;
+            let error = upgrade(&mut connection).await.unwrap_err().to_string();
+            ensure!(error.contains("migrate baseline"), "{error}");
+            ensure!(!tracking_exists(&mut connection).await?);
+            Ok(())
+        }
+        .await;
+        drop_database(&admin, &name).await;
+        run
+    }
+
+    #[tokio::test]
+    #[ignore = "requires INDEXER_STORAGE_TEST_ADMIN_URL for a local PostgreSQL role with CREATEDB"]
+    async fn baseline_stamps_an_existing_schema() -> Result<()> {
+        let (admin, name) = disposable().await?;
+        let run = async {
+            let mut connection = connection(&name).await?;
+            sqlx::raw_sql(include_str!(
+                "../../../migrations/20261212000000_baseline.sql"
+            ))
+            .execute(&mut connection)
+            .await?;
+            baseline(&mut connection).await?;
+            let status = status(&mut connection).await?;
+            ensure!(status.current == Some(BASELINE_VERSION), "{status:?}");
+            ensure!(status.pending.is_empty());
+            upgrade(&mut connection).await?;
+            ensure!(applied_count(&mut connection).await? == 1);
+            baseline(&mut connection).await.unwrap_err();
+            Ok(())
+        }
+        .await;
+        drop_database(&admin, &name).await;
+        run
+    }
+
+    #[tokio::test]
+    #[ignore = "requires INDEXER_STORAGE_TEST_ADMIN_URL for a local PostgreSQL role with CREATEDB"]
+    async fn baseline_accepts_a_legacy_alembic_version_table() -> Result<()> {
+        let (admin, name) = disposable().await?;
+        let run = async {
+            let mut connection = connection(&name).await?;
+            sqlx::raw_sql(include_str!(
+                "../../../migrations/20261212000000_baseline.sql"
+            ))
+            .execute(&mut connection)
+            .await?;
+            sqlx::raw_sql(
+                "CREATE TABLE public.alembic_version(version_num varchar(32) PRIMARY KEY);
+                 INSERT INTO public.alembic_version VALUES ('009');",
+            )
+            .execute(&mut connection)
+            .await?;
+            baseline(&mut connection).await?;
+            ensure!(status(&mut connection).await?.current == Some(BASELINE_VERSION));
+            Ok(())
+        }
+        .await;
+        drop_database(&admin, &name).await;
+        run
+    }
+
+    #[tokio::test]
+    #[ignore = "requires INDEXER_STORAGE_TEST_ADMIN_URL for a local PostgreSQL role with CREATEDB"]
+    async fn baseline_rejects_a_mismatched_schema() -> Result<()> {
+        let (admin, name) = disposable().await?;
+        let run = async {
+            let mut connection = connection(&name).await?;
+            sqlx::raw_sql(include_str!(
+                "../../../migrations/20261212000000_baseline.sql"
+            ))
+            .execute(&mut connection)
+            .await?;
+            sqlx::query("CREATE TABLE public.unexpected_table (id integer)")
+                .execute(&mut connection)
+                .await?;
+            let error = baseline(&mut connection).await.unwrap_err().to_string();
+            ensure!(error.contains("relation:unexpected_table"), "{error}");
+            ensure!(!tracking_exists(&mut connection).await?);
+            Ok(())
+        }
+        .await;
+        drop_database(&admin, &name).await;
+        run
+    }
+
+    #[tokio::test]
+    #[ignore = "requires INDEXER_STORAGE_TEST_ADMIN_URL for a local PostgreSQL role with CREATEDB"]
+    async fn a_modified_checksum_is_rejected() -> Result<()> {
+        let (admin, name) = disposable().await?;
+        let run = async {
+            let mut connection = connection(&name).await?;
+            upgrade(&mut connection).await?;
+            sqlx::query("UPDATE public._sqlx_migrations SET checksum = '\\x00'::bytea")
+                .execute(&mut connection)
+                .await?;
+            let status = status(&mut connection).await?;
+            ensure!(status.modified == vec![BASELINE_VERSION], "{status:?}");
+            let error = upgrade(&mut connection).await.unwrap_err().to_string();
+            ensure!(error.contains("modified after it was applied"), "{error}");
+            Ok(())
+        }
+        .await;
+        drop_database(&admin, &name).await;
+        run
+    }
+
+    #[tokio::test]
+    #[ignore = "requires INDEXER_STORAGE_TEST_ADMIN_URL for a local PostgreSQL role with CREATEDB"]
+    async fn concurrent_migrate_commands_are_rejected() -> Result<()> {
+        let (admin, name) = disposable().await?;
+        let run = async {
+            let first = connection(&name).await?;
+            let error = connection(&name).await.unwrap_err().to_string();
+            ensure!(error.contains("migration lock"), "{error}");
+            drop(first);
+            Ok(())
+        }
+        .await;
+        drop_database(&admin, &name).await;
+        run
+    }
+}

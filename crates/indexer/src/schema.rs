@@ -1,8 +1,88 @@
 use anyhow::{Context, Result, ensure};
 use sqlx::PgConnection;
+use std::collections::BTreeMap;
+
+// Structural catalog used by `migrate baseline`. It compares SQL definitions,
+// not data, and ignores the migration bookkeeping tables.
+const CATALOG: &str = r#"
+WITH relations AS (
+    SELECT c.oid, c.relname, c.relkind, c.relowner FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public' AND c.relkind IN ('r', 'v')
+      AND c.relname NOT IN ('alembic_version', '_sqlx_migrations')
+), objects AS (
+    SELECT 'relation:' || relname AS key, relkind::text AS definition FROM relations
+    UNION ALL
+    SELECT 'column:' || r.relname || ':' || a.attname,
+           json_build_array(format_type(a.atttypid, a.atttypmod), a.attnotnull,
+                            a.attgenerated, pg_get_expr(d.adbin, d.adrelid))::text
+    FROM relations r JOIN pg_attribute a ON a.attrelid = r.oid
+    LEFT JOIN pg_attrdef d ON d.adrelid = r.oid AND d.adnum = a.attnum
+    WHERE a.attnum > 0 AND NOT a.attisdropped
+    UNION ALL
+    SELECT 'constraint:' || r.relname || ':' || c.conname, pg_get_constraintdef(c.oid)
+    FROM relations r JOIN pg_constraint c ON c.conrelid = r.oid
+    UNION ALL
+    SELECT 'index:' || i.relname,
+           json_build_array(pg_get_indexdef(i.oid), x.indisvalid, x.indisready)::text
+    FROM relations r JOIN pg_index x ON x.indrelid = r.oid
+    JOIN pg_class i ON i.oid = x.indexrelid
+    UNION ALL
+    SELECT 'view:' || relname, pg_get_viewdef(oid) FROM relations WHERE relkind = 'v'
+    UNION ALL
+    SELECT 'trigger:' || r.relname || ':' || t.tgname,
+           json_build_array(pg_get_triggerdef(t.oid), t.tgenabled)::text
+    FROM relations r JOIN pg_trigger t ON t.tgrelid = r.oid WHERE NOT t.tgisinternal
+    UNION ALL
+    -- Internal trigger names contain database-local OIDs; use their FK and role.
+    SELECT 'fk-trigger:' || r.relname || ':' || c.conname || ':' ||
+           n.nspname || '.' || target.relname || ':' || p.proname,
+           json_build_array(pn.nspname, t.tgtype, t.tgenabled,
+                            t.tgdeferrable, t.tginitdeferred)::text
+    FROM relations r JOIN pg_constraint c ON c.conrelid = r.oid AND c.contype = 'f'
+    JOIN pg_trigger t ON t.tgconstraint = c.oid AND t.tgisinternal
+    JOIN pg_class target ON target.oid = t.tgrelid
+    JOIN pg_namespace n ON n.oid = target.relnamespace
+    JOIN pg_proc p ON p.oid = t.tgfoid
+    JOIN pg_namespace pn ON pn.oid = p.pronamespace
+    UNION ALL
+    -- Sequence allocation state is data; only structure and ownership are compared.
+    SELECT 'sequence:' || r.relname || ':' || a.attname || ':' ||
+           n.nspname || '.' || s.relname,
+           json_build_array(format_type(q.seqtypid, NULL), q.seqstart,
+                            q.seqincrement, q.seqmin, q.seqmax, q.seqcache,
+                            q.seqcycle, d.deptype, s.relowner = r.relowner)::text
+    FROM relations r JOIN pg_attribute a ON a.attrelid = r.oid
+    JOIN pg_depend d ON d.refclassid = 'pg_class'::regclass AND d.refobjid = r.oid
+                    AND d.refobjsubid = a.attnum AND d.classid = 'pg_class'::regclass
+                    AND d.deptype IN ('a', 'i')
+    JOIN pg_class s ON s.oid = d.objid AND s.relkind = 'S'
+    JOIN pg_namespace n ON n.oid = s.relnamespace
+    JOIN pg_sequence q ON q.seqrelid = s.oid
+    WHERE a.attnum > 0 AND NOT a.attisdropped
+    UNION ALL
+    SELECT 'function:' || p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')',
+           pg_get_functiondef(p.oid)
+    FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'public' AND p.prokind = 'f'
+      AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass
+                      AND d.objid = p.oid AND d.deptype = 'e')
+)
+SELECT key, definition FROM objects ORDER BY key
+"#;
+
+/// Full structural catalog of the public schema, excluding migration bookkeeping.
+pub async fn catalog(connection: &mut PgConnection) -> Result<BTreeMap<String, String>> {
+    let rows: Vec<(String, String)> = sqlx::query_as(CATALOG)
+        .fetch_all(&mut *connection)
+        .await
+        .context("could not inspect the public Indexer schema")?;
+    Ok(rows.into_iter().collect())
+}
 
 // Check the writer's dependencies and the public peak-TPS contract in one
-// catalog snapshot. Both the SQL bootstrap and Alembic produce these objects.
+// catalog snapshot. The baseline and adopted legacy schemas both produce these
+// objects.
 // Neither version markers nor unrelated additions determine compatibility.
 const CHECK: &str = r#"
 WITH relations(name, kind) AS (
@@ -75,9 +155,9 @@ pub async fn validate(connection: &mut PgConnection) -> Result<()> {
     ensure!(
         incompatible.is_empty(),
         concat!(
-            "Indexer requires the public schema through migration 009; missing or incompatible: {}. ",
-            "Check the database with `python -m src.migrate status` and follow migrations/README.md ",
-            "to initialize, adopt or upgrade it before starting the Indexer."
+            "Indexer requires the ASI Chain Indexer schema baseline; missing or incompatible: {}. ",
+            "Check the database with `asi-chain-indexer migrate status` and follow migrations/README.md ",
+            "to initialize, baseline or upgrade it before starting the Indexer."
         ),
         incompatible.join(", ")
     );
@@ -89,26 +169,11 @@ pub(crate) mod tests {
     use super::*;
     use sqlx::PgPool;
 
-    pub async fn check_008(pool: &PgPool) -> Result<()> {
+    pub async fn check_baseline(pool: &PgPool) -> Result<()> {
         let mut tx = pool.begin().await?;
-        // A stale or manually set marker is not evidence that the DDL ran.
-        sqlx::query("UPDATE public.indexer_state SET value='009' WHERE key='schema_version'")
-            .execute(&mut *tx)
-            .await?;
-        let error = validate(&mut tx).await.unwrap_err().to_string();
-        ensure!(
-            error.contains("public.network_tps_seconds")
-                && error.contains("get_peak_tps(integer,integer)"),
-            "missing migration 009 was not diagnosed: {error}"
-        );
-        tx.rollback().await?;
-        Ok(())
-    }
-
-    pub async fn check_009(pool: &PgPool) -> Result<()> {
-        let mut tx = pool.begin().await?;
-        validate(&mut tx).await.context("clean SQL bootstrap")?;
+        validate(&mut tx).await.context("clean schema baseline")?;
         sqlx::raw_sql(
+            // A database adopted from the legacy Python chain keeps this table.
             "CREATE TABLE public.alembic_version(version_num varchar(32) PRIMARY KEY);
             INSERT INTO public.alembic_version VALUES ('009');
             ALTER TABLE public.blocks ADD optional_indexer_note text;
@@ -118,7 +183,7 @@ pub(crate) mod tests {
         .await?;
         validate(&mut tx)
             .await
-            .context("Alembic-tracked schema with an additive column")?;
+            .context("legacy adopted schema with an additive column")?;
 
         sqlx::raw_sql(
             "CREATE SCHEMA shadow;

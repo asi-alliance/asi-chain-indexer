@@ -68,21 +68,26 @@ jobs:
           docker pull postgres:18.6-alpine
           docker build -f crates/indexer/Dockerfile -t "$INDEXER_IMAGE" .
           docker run --rm --network none "$INDEXER_IMAGE" --help
-      - name: Initialize the schema snapshot and start the service
+      - name: Migrate the database and start the service
         run: |
           docker run -d --name schema-db --network host \
             -e POSTGRES_HOST_AUTH_METHOD=trust \
-            -v "$PWD/migrations:/docker-entrypoint-initdb.d:ro" \
             postgres:18.6-alpine
           for _ in $(seq 1 60); do
             docker exec schema-db pg_isready -U postgres >/dev/null 2>&1 && break
             sleep 1
           done
-          docker exec schema-db psql -U postgres -tAc \
-            "SELECT to_regclass('public.network_peak_tps_view') IS NOT NULL"
+          database_url=postgresql://postgres@127.0.0.1:5432/postgres
+          docker run --rm --network host -e "DATABASE_URL=$database_url" \
+            "$INDEXER_IMAGE" migrate upgrade
+          docker run --rm --network host -e "DATABASE_URL=$database_url" \
+            "$INDEXER_IMAGE" migrate status | tee status.txt
+          grep -q '^current: 20261212000000$' status.txt
+          test "$(docker exec schema-db psql -U postgres -tAc \
+            "SELECT to_regclass('public.network_peak_tps_view') IS NOT NULL")" = "t"
           set +e
           output=$(docker run --rm --network host \
-            -e DATABASE_URL=postgresql://postgres@127.0.0.1:5432/postgres \
+            -e "DATABASE_URL=$database_url" \
             -e NODE_HOST=127.0.0.1 -e GRPC_PORT=1 -e HTTP_PORT=1 \
             -e LOG_FORMAT=text "$INDEXER_IMAGE" 2>&1)
           status=$?
@@ -90,7 +95,7 @@ jobs:
           printf '%s\n' "$output"
           test "$status" -ne 0
           grep -q "observer startup probe failed" <<<"$output"
-          if grep -q "requires the public schema" <<<"$output"; then
-            echo "The service rejected the committed schema snapshot" >&2
+          if grep -q "requires the ASI Chain Indexer schema baseline" <<<"$output"; then
+            echo "The service rejected the migrated schema" >&2
             exit 1
           fi

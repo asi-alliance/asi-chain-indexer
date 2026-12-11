@@ -4,6 +4,7 @@ mod cli;
 mod config;
 mod coverage;
 mod metrics;
+mod migrate;
 mod node;
 mod schema;
 mod storage;
@@ -83,6 +84,9 @@ async fn main() -> Result<()> {
             .init();
     } else {
         tracing_subscriber::fmt().with_env_filter(filter).init();
+    }
+    if let cli::Command::Migrate(action) = &command {
+        return migrate::run(*action).await;
     }
     let alerts = if matches!(command, cli::Command::Serve(_)) {
         alerts::Alerts::from_env()?

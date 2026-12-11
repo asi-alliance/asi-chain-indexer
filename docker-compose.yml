@@ -1,9 +1,18 @@
 # Docker Compose stack for the standalone ASI Chain Indexer.
 #
-# The PostgreSQL service initializes a fresh volume from the committed schema
-# snapshot in migrations/. Hasura metadata is maintained in asi-chain-indexer;
-# this stack exposes the Indexer REST API and Prometheus metrics.
+# The one-shot migrate service applies the embedded schema baseline to a fresh
+# database and any pending forward migrations to an existing one. Hasura metadata
+# is maintained in asi-chain-indexer; this stack exposes the Indexer REST API and
+# Prometheus metrics.
 name: asi-chain-indexer-rust
+
+x-indexer-image: &indexer-image
+  build:
+    context: .
+    dockerfile: crates/indexer/Dockerfile
+  image: asi-chain-indexer-rust:local
+  networks:
+    - indexer-network
 
 services:
   postgres:
@@ -17,7 +26,6 @@ services:
     volumes:
       # PostgreSQL 18 uses PGDATA=/var/lib/postgresql/18/docker.
       - postgres18_data:/var/lib/postgresql
-      - ./migrations:/docker-entrypoint-initdb.d:ro
     ports:
       - "${POSTGRES_PORT:-5432}:5432"
     healthcheck:
@@ -28,15 +36,27 @@ services:
     networks:
       - indexer-network
 
+  # Applies pending migrations once, then exits. The indexer waits for success.
+  migrate:
+    <<: *indexer-image
+    container_name: asi-indexer-rust-migrate
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql://indexer:indexer_pass@postgres:5432/asichain}
+      MIGRATION_STATEMENT_TIMEOUT_SECONDS: ${MIGRATION_STATEMENT_TIMEOUT_SECONDS:-300}
+    command: ["migrate", "upgrade"]
+    restart: "no"
+
   indexer:
-    build:
-      context: .
-      dockerfile: crates/indexer/Dockerfile
-    image: asi-chain-indexer-rust:local
+    <<: *indexer-image
     container_name: asi-indexer-rust
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     environment:
       NODE_HOST: ${NODE_HOST:-host.docker.internal}
       GRPC_PORT: ${GRPC_PORT:-40452}
@@ -84,8 +104,6 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     restart: unless-stopped
-    networks:
-      - indexer-network
     logging:
       driver: "json-file"
       options:
@@ -99,6 +117,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgresql://indexer:indexer_pass@postgres:5432/asichain}
       LOOKBACK_HOURS: ${LOOKBACK_HOURS:-168}

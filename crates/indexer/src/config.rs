@@ -37,6 +37,17 @@ pub fn setting<T: FromStr>(name: &str, default: T) -> Result<T> {
     }
 }
 
+/// Explicit connection string for migration commands. Unlike the service, the
+/// migration CLI never falls back to a default database.
+pub fn database_url() -> Result<String> {
+    let value = env::var("DATABASE_URL")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .context("set DATABASE_URL explicitly for migrate commands")?;
+    Ok(value.replacen("postgresql+asyncpg://", "postgresql://", 1))
+}
+
 fn duration(name: &str, default: f64, min: f64) -> Result<Duration> {
     let v = setting(name, default)?;
     ensure!(v >= min, "{name} must be at least {min}");

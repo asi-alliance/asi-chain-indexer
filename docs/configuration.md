@@ -32,8 +32,16 @@ or startup fails.
 | `DATABASE_URL` | `postgresql://indexer:indexer_pass@localhost:5432/asichain` | PostgreSQL connection string. A `postgresql+asyncpg://` prefix is accepted and normalized |
 | `DATABASE_POOL_SIZE` | `20` | Writer connection pool size |
 | `DATABASE_POOL_TIMEOUT` | `10` | Connection acquisition timeout |
+| `MIGRATION_STATEMENT_TIMEOUT_SECONDS` | `300` | Statement timeout for `migrate` commands only (1–86400) |
 
-Startup requires the schema through revision 009. See [migrations](../migrations/README.md).
+Startup requires the schema baseline plus every forward migration released with
+the binary. The writer never migrates; use
+[`migrate`](../README.md#operations) before starting it. See
+[migrations](../migrations/README.md).
+
+Migration commands (`migrate status|upgrade|baseline`) require an explicit
+`DATABASE_URL`, use the session advisory lock `(14852,704)` and read
+`MIGRATION_STATEMENT_TIMEOUT_SECONDS` (default `300`, range 1–86400).
 
 The writer takes a PostgreSQL session advisory lock (`14852,703`). A second
 writer on the same database is rejected, including one started for

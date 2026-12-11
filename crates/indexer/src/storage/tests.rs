@@ -82,29 +82,14 @@ async fn exercise(pool: &PgPool) -> Result<()> {
         .await
         .unwrap_err();
     ensure!(
-        error.to_string().contains("migration 009"),
+        error.to_string().contains("schema baseline"),
         "unexpected empty database error: {error}"
     );
-    for migration in [
-        include_str!("../../../../migrations/000_comprehensive_initial_schema.sql"),
-        include_str!("../../../../migrations/001_bigint_amounts.sql"),
-        include_str!("../../../../migrations/002_executed_transfers.sql"),
-        include_str!("../../../../migrations/003_native_transfer_calls.sql"),
-        include_str!("../../../../migrations/004_uint256_phlo_prices.sql"),
-        include_str!("../../../../migrations/005_network_metrics_empty_range.sql"),
-        include_str!("../../../../migrations/006_native_transfer_lifecycle_plans.sql"),
-        include_str!("../../../../migrations/007_transfer_index_names.sql"),
-        include_str!("../../../../migrations/008_public_aggregates_search_and_actions.sql"),
-    ] {
-        sqlx::raw_sql(migration).execute(pool).await?;
+    {
+        let mut connection = pool.acquire().await?;
+        crate::migrate::MIGRATOR.run(&mut *connection).await?;
     }
-    crate::schema::tests::check_008(pool).await?;
-    sqlx::raw_sql(include_str!(
-        "../../../../migrations/009_network_peak_tps.sql"
-    ))
-    .execute(pool)
-    .await?;
-    crate::schema::tests::check_009(pool).await?;
+    crate::schema::tests::check_baseline(pool).await?;
     if let Some(path) = std::env::var_os("INDEXER_STORAGE_REFERENCE_FIXTURE") {
         return compare_python(pool, &serde_json::from_slice(&std::fs::read(path)?)?).await;
     }

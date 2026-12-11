@@ -31,11 +31,16 @@ at `38e6c716dbe240061a214a4497c4bb9ca9f306a2`.
   statistics; `/health`, `/ready`, `/readiness`, `/status` and `/metrics`.
 - Throttled Mattermost alerts for stalled sync, unreachable observers, cursor
   stalls, lag and retention margin.
-- Compose stack with PostgreSQL 18.6, the service and the network metrics cron.
-- Committed PostgreSQL schema snapshot 000–009 for fresh databases, with startup
-  validation of the exact objects the writer uses.
-- CI for formatting, strict Clippy, release tests, PostgreSQL transaction tests,
-  release image builds and RustSec audits.
+- Compose stack with PostgreSQL 18.6, a one-shot migration service, the Indexer
+  and the network metrics cron.
+- Rust-native schema management: one baseline produced from the historical
+  000–009 schema, embedded in the binary and applied by the sqlx migrator.
+- `asi-chain-indexer migrate status|upgrade|baseline` with SHA-384 checksums,
+  transaction-per-migration and `public._sqlx_migrations`.
+- `migrate baseline` verifies the full public catalog and adopts an existing
+  000–009 database without replaying SQL.
+- CI for formatting, strict Clippy, release tests, PostgreSQL transaction and
+  migration tests, release image builds and RustSec audits.
 
 ### Changed
 
@@ -49,7 +54,8 @@ at `38e6c716dbe240061a214a4497c4bb9ca9f306a2`.
 
 ### Compatibility
 
-- PostgreSQL 18.6 with the schema through revision 009.
+- PostgreSQL 18.6 with the schema baseline `20261212000000` and forward
+  migrations applied by the embedded runner.
 - Hasura v2.51.4 with numeric stringification enabled; metadata remains in
   `asi-chain-indexer`.
 

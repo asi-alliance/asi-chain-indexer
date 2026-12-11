@@ -1,11 +1,14 @@
+use crate::migrate::Action;
 use anyhow::{Context, Result, bail, ensure};
 
-pub const USAGE: &str = "asi-chain-indexer [--start-from HEIGHT] | --healthcheck | reindex-transfers | backfill-finality [--from-height H] [--to-height H] [--batch-size N] [--dry-run]";
+pub const USAGE: &str = "asi-chain-indexer [--start-from HEIGHT] | --healthcheck | migrate status|upgrade|baseline | reindex-transfers | backfill-finality [--from-height H] [--to-height H] [--batch-size N] [--dry-run]";
+
 #[derive(Debug, PartialEq)]
 pub enum Command {
     Serve(Option<i64>),
     Health,
     Help,
+    Migrate(Action),
     Repair,
     Finality {
         from: i64,
@@ -14,6 +17,7 @@ pub enum Command {
         dry_run: bool,
     },
 }
+
 pub fn command(mut args: impl Iterator<Item = String>) -> Result<Command> {
     let Some(first) = args.next() else {
         return Ok(Command::Serve(None));
@@ -28,6 +32,19 @@ pub fn command(mut args: impl Iterator<Item = String>) -> Result<Command> {
                 .parse()?;
             ensure!(height >= 0, "start height must be nonnegative");
             Command::Serve(Some(height))
+        }
+        "migrate" => {
+            let action = match args
+                .next()
+                .context("migrate requires status, upgrade or baseline")?
+                .as_str()
+            {
+                "status" => Action::Status,
+                "upgrade" => Action::Upgrade,
+                "baseline" => Action::Baseline,
+                _ => bail!("{USAGE}"),
+            };
+            Command::Migrate(action)
         }
         "reindex-transfers" => Command::Repair,
         "backfill-finality" => {
@@ -73,6 +90,7 @@ pub fn command(mut args: impl Iterator<Item = String>) -> Result<Command> {
     ensure!(args.next().is_none(), "unexpected arguments: {USAGE}");
     Ok(cmd)
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -83,5 +101,11 @@ mod tests {
         assert!(parse("backfill-finality --from-height 4 --to-height 3").is_err());
         assert!(parse("backfill-finality --batch-size 257").is_err());
         assert!(parse("--healthcheck extra").is_err());
+        assert_eq!(
+            parse("migrate baseline").unwrap(),
+            Command::Migrate(Action::Baseline)
+        );
+        assert!(parse("migrate").is_err());
+        assert!(parse("migrate rollback").is_err());
     }
 }
