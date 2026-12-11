@@ -12,28 +12,51 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 const BASELINE_SQL: &str = include_str!("../../../migrations/20261212000000_baseline.sql");
+const METRICS_SQL: &str =
+    include_str!("../../../migrations/20261212120000_optimize_network_metrics_refresh.sql");
 
-/// One baseline plus future forward revisions. The list is explicit so the
-/// binary embeds exactly what it ships without pulling the sqlx macro stack.
+/// The schema level every released database starts from.
+pub const BASELINE_VERSION: i64 = 20_261_212_000_000;
+/// Single-pass network metrics rollup refresh.
+pub const METRICS_VERSION: i64 = 20_261_212_120_000;
+
+/// One baseline plus forward revisions. The list is explicit so the binary
+/// embeds exactly what it ships without pulling the sqlx macro stack.
 /// sqlx has no stable constructor for an embedded source, so this initializes
 /// the same fields as `sqlx::migrate!`.
 pub(crate) fn migrator() -> Migrator {
     Migrator {
-        migrations: Cow::Owned(vec![Migration::new(
-            BASELINE_VERSION,
-            Cow::Borrowed("baseline"),
-            MigrationType::Simple,
-            Cow::Borrowed(BASELINE_SQL),
-            false,
-        )]),
+        migrations: Cow::Owned(vec![
+            Migration::new(
+                BASELINE_VERSION,
+                Cow::Borrowed("baseline"),
+                MigrationType::Simple,
+                Cow::Borrowed(BASELINE_SQL),
+                false,
+            ),
+            Migration::new(
+                METRICS_VERSION,
+                Cow::Borrowed("optimize network metrics refresh"),
+                MigrationType::Simple,
+                Cow::Borrowed(METRICS_SQL),
+                false,
+            ),
+        ]),
         ignore_missing: false,
         locking: true,
         no_tx: false,
     }
 }
 
-/// The schema level every released database must reach before the writer starts.
-pub const BASELINE_VERSION: i64 = 20_261_212_000_000;
+#[cfg(test)]
+fn baseline_migrator() -> Migrator {
+    Migrator {
+        migrations: Cow::Owned(vec![baseline_migration().expect("embedded baseline")]),
+        ignore_missing: false,
+        locking: true,
+        no_tx: false,
+    }
+}
 
 /// Separate from the writer lock at `(14852, 703)`.
 const MIGRATION_LOCK: (i32, i32) = (14852, 704);
@@ -386,10 +409,30 @@ mod tests {
             let mut connection = connection(&name).await?;
             upgrade(&mut connection).await?;
             let status = status(&mut connection).await?;
-            ensure!(status.current == Some(BASELINE_VERSION), "{status:?}");
+            ensure!(status.current == Some(METRICS_VERSION), "{status:?}");
             ensure!(status.pending.is_empty() && status.modified.is_empty());
             upgrade(&mut connection).await?;
-            ensure!(applied_count(&mut connection).await? == 1);
+            ensure!(applied_count(&mut connection).await? == 2);
+            let function: Option<String> = sqlx::query_scalar(
+                "SELECT to_regprocedure('public.refresh_network_metrics_buckets(integer,integer)')::text",
+            )
+            .fetch_one(&mut connection)
+            .await?;
+            ensure!(function.is_some(), "metrics refresh function missing");
+            Ok(())
+        }
+        .await;
+        drop_database(&admin, &name).await;
+        run
+    }
+
+    #[tokio::test]
+    #[ignore = "requires INDEXER_STORAGE_TEST_ADMIN_URL for a local PostgreSQL role with CREATEDB"]
+    async fn baseline_catalog_matches_the_embedded_profile() -> Result<()> {
+        let (admin, name) = disposable().await?;
+        let run = async {
+            let mut connection = connection(&name).await?;
+            baseline_migrator().run(&mut connection).await?;
             ensure!(
                 schema::catalog(&mut connection).await?
                     == serde_json::from_str::<BTreeMap<String, String>>(PROFILE)?
@@ -434,11 +477,12 @@ mod tests {
             .execute(&mut connection)
             .await?;
             baseline(&mut connection).await?;
-            let status = status(&mut connection).await?;
-            ensure!(status.current == Some(BASELINE_VERSION), "{status:?}");
-            ensure!(status.pending.is_empty());
+            let before = status(&mut connection).await?;
+            ensure!(before.current == Some(BASELINE_VERSION), "{before:?}");
+            ensure!(before.pending == vec![METRICS_VERSION], "{before:?}");
             upgrade(&mut connection).await?;
-            ensure!(applied_count(&mut connection).await? == 1);
+            ensure!(applied_count(&mut connection).await? == 2);
+            ensure!(status(&mut connection).await?.current == Some(METRICS_VERSION));
             baseline(&mut connection).await.unwrap_err();
             Ok(())
         }
@@ -508,9 +552,83 @@ mod tests {
                 .execute(&mut connection)
                 .await?;
             let status = status(&mut connection).await?;
-            ensure!(status.modified == vec![BASELINE_VERSION], "{status:?}");
+            ensure!(
+                status.modified == vec![BASELINE_VERSION, METRICS_VERSION],
+                "{status:?}"
+            );
             let error = upgrade(&mut connection).await.unwrap_err().to_string();
             ensure!(error.contains("modified after it was applied"), "{error}");
+            Ok(())
+        }
+        .await;
+        drop_database(&admin, &name).await;
+        run
+    }
+
+    #[tokio::test]
+    #[ignore = "requires INDEXER_STORAGE_TEST_ADMIN_URL for a local PostgreSQL role with CREATEDB"]
+    async fn metrics_refresh_aggregates_and_is_idempotent() -> Result<()> {
+        let (admin, name) = disposable().await?;
+        let run = async {
+            let mut connection = connection(&name).await?;
+            upgrade(&mut connection).await?;
+            let base = chrono::Utc::now().timestamp_millis();
+            for i in 0..3i64 {
+                let hash = format!("metrics-block-{i}");
+                let deploy = format!("metrics-deploy-{i}");
+                let timestamp = base + i * 300_000;
+                sqlx::query(
+                    "INSERT INTO public.blocks (block_hash, block_number, timestamp, proposer, finalization_status) \
+                     VALUES ($1, $2, $3, 'validator', 'finalized')",
+                )
+                .bind(&hash)
+                .bind(i + 1)
+                .bind(timestamp)
+                .execute(&mut connection)
+                .await?;
+                sqlx::query(
+                    "INSERT INTO public.deployments (deploy_id, block_hash, block_number, deployer, \
+                     deployer_address, term, timestamp, sig) \
+                     VALUES ($1, $2, $3, 'deployer', 'deployer_address', 'Nil', $4, 'sig')",
+                )
+                .bind(&deploy)
+                .bind(&hash)
+                .bind(i + 1)
+                .bind(timestamp)
+                .execute(&mut connection)
+                .await?;
+                sqlx::query(
+                    "INSERT INTO public.transfers (deploy_id, block_hash, block_number, from_address, \
+                     to_address, amount_dust, amount_asi, timestamp) \
+                     VALUES ($1, $2, $3, 'from', 'to', 1::numeric, 0::numeric, $4)",
+                )
+                .bind(&deploy)
+                .bind(&hash)
+                .bind(i + 1)
+                .bind(timestamp)
+                .execute(&mut connection)
+                .await?;
+            }
+            sqlx::query("SELECT public.refresh_network_metrics_buckets(1, 300)")
+                .execute(&mut connection)
+                .await?;
+            let sums: (i64, i64, i64) = sqlx::query_as(
+                "SELECT count(*), COALESCE(sum(deployments_count), 0)::bigint, \
+                 COALESCE(sum(transfers_count), 0)::bigint FROM public.network_metrics_buckets",
+            )
+            .fetch_one(&mut connection)
+            .await?;
+            ensure!(sums.0 > 0 && sums.1 == 3 && sums.2 == 3, "{sums:?}");
+            sqlx::query("SELECT public.refresh_network_metrics_buckets(1, 300)")
+                .execute(&mut connection)
+                .await?;
+            let sums: (i64, i64, i64) = sqlx::query_as(
+                "SELECT count(*), COALESCE(sum(deployments_count), 0)::bigint, \
+                 COALESCE(sum(transfers_count), 0)::bigint FROM public.network_metrics_buckets",
+            )
+            .fetch_one(&mut connection)
+            .await?;
+            ensure!(sums.1 == 3 && sums.2 == 3, "{sums:?}");
             Ok(())
         }
         .await;

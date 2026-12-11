@@ -46,6 +46,18 @@ at `38e6c716dbe240061a214a4497c4bb9ca9f306a2`.
 
 - `/health` and `/status` report the package version instead of hardcoded values.
 
+### Fixed
+
+- `refresh_network_metrics_buckets()` now aggregates raw rows in one indexed pass
+  instead of joining every deployment and transfer to every bucket. A 30-day
+  backfill on a 518k-row fixture fell from more than 20 minutes to about one
+  second; a normal three-minute tail takes about ten milliseconds.
+- The rollup refresh takes a transaction-scoped advisory lock, so overlapping
+  cron runs exit instead of piling up.
+- `metrics-cron` runs an initial refresh before `crond`, covers 30 days by
+  default, invokes the script through `sh`, and applies connect and statement
+  timeouts. The script also accepts `postgresql+asyncpg://` database URLs.
+
 ### Performance
 
 - On a 1,000-deployment, 50,000-transfer backlog, catch-up fell from 217.09 s to

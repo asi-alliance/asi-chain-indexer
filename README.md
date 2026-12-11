@@ -87,6 +87,7 @@ Useful follow-ups:
 
 ```sh
 docker compose logs -f indexer
+docker compose logs metrics-cron          # initial rollup and three-minute refresh
 curl http://localhost:9090/metrics
 curl 'http://localhost:9090/api/blocks?page=1&limit=5'
 ```
@@ -211,6 +212,12 @@ catalog before recording anything, so an existing 000–009 database can switch 
 the Rust runner without replaying SQL. See [migrations](migrations/README.md).
 
 ## Metrics
+
+The `metrics-cron` service refreshes the statistics rollups at startup and every
+three minutes. `network_metrics_buckets` covers thirty days by default and is
+the fast path for the Explorer's statistics query; an empty table falls back to
+a slower raw aggregation. See [migrations](migrations/README.md#network-metrics-rollup)
+for the refresh model and timeouts.
 
 | Metric | Measurement |
 | --- | --- |

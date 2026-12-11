@@ -121,10 +121,11 @@ services:
         condition: service_completed_successfully
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgresql://indexer:indexer_pass@postgres:5432/asichain}
-      LOOKBACK_HOURS: ${LOOKBACK_HOURS:-168}
+      LOOKBACK_HOURS: ${LOOKBACK_HOURS:-720}
       BUCKET_SECONDS: ${BUCKET_SECONDS:-300}
       TPS_LOOKBACK_HOURS: ${TPS_LOOKBACK_HOURS:-720}
       TPS_REBUILD_MINUTES: ${TPS_REBUILD_MINUTES:-10}
+      STATEMENT_TIMEOUT_MS: ${STATEMENT_TIMEOUT_MS:-120000}
     volumes:
       - ./scripts:/scripts:ro
     networks:
@@ -137,7 +138,9 @@ services:
         apk update >/dev/null 2>&1
         apk add --no-cache postgresql18-client dcron >/dev/null 2>&1
         echo "[metrics-cron] Installed psql & dcron."
-        echo "*/3 * * * * /scripts/refresh-network-metrics-once.sh >> /proc/1/fd/1 2>&1" | crontab -
+        echo "*/3 * * * * sh /scripts/refresh-network-metrics-once.sh >> /proc/1/fd/1 2>&1" | crontab -
+        echo "[metrics-cron] Running initial refresh..."
+        sh /scripts/refresh-network-metrics-once.sh || echo "[metrics-cron] Initial refresh failed; crond will retry."
         echo "[metrics-cron] Starting crond -f..."
         crond -f -l 2
       '

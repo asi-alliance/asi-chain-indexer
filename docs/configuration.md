@@ -47,6 +47,22 @@ The writer takes a PostgreSQL session advisory lock (`14852,703`). A second
 writer on the same database is rejected, including one started for
 `reindex-transfers`. `backfill-finality` does not take the writer lock.
 
+## Network metrics rollup
+
+These variables configure the `metrics-cron` service. They are not read by the
+writer process.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `LOOKBACK_HOURS` | `720` | History covered by `network_metrics_buckets` (30 days) |
+| `BUCKET_SECONDS` | `300` | Bucket width |
+| `TPS_LOOKBACK_HOURS` | `720` | History covered by the per-second peak-TPS rollup |
+| `TPS_REBUILD_MINUTES` | `10` | Tail rebuilt on every peak-TPS refresh |
+| `STATEMENT_TIMEOUT_MS` | `120000` | Per-statement timeout for the refresh script |
+
+The script also accepts `PGCONNECT_TIMEOUT` (default `5`) and runs once at
+container start before `crond` schedules it every three minutes.
+
 ## Sync and recovery
 
 | Variable | Default | Description |
