@@ -1,0 +1,63 @@
+# Catch-up performance
+
+The standalone Indexer was compared with the Python Indexer on identical
+deterministic backlogs, identical gRPC blocks and HTTP replay reports, and fresh
+PostgreSQL 18.6 databases. Both services committed the same ledger rows and the
+same final cursor.
+
+## Whole-service results
+
+Medians of three paired runs. Each service and each PostgreSQL container had a
+two-CPU quota. The timer started when the observer released the backlog and ended
+when the final cursor became visible in PostgreSQL.
+
+| Workload | Service | Catch-up | Deploys/s | Transfers/s | Indexer CPU | Peak memory (PSS) | PostgreSQL CPU |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 500 deploys × 10 transfers | Python | 27.44 s | 18.2 | 182 | 22.60 s | 292.6 MiB | 7.87 s |
+| 500 deploys × 10 transfers | Rust | **3.64 s** | **137.5** | **1,375** | **0.60 s** | **22.1 MiB** | **2.83 s** |
+| 1,000 deploys × 50 transfers | Python | 217.09 s | 4.6 | 230 | 167.23 s | 381.9 MiB | 64.64 s |
+| 1,000 deploys × 50 transfers | Rust | **28.69 s** | **34.9** | **1,743** | **4.68 s** | **49.8 MiB** | **24.02 s** |
+
+On the 50,000-transfer workload the Rust writer caught up **7.6× faster**, used
+**87% less peak process-tree memory** and **97% less process CPU time**.
+
+A separate run with migration 009 installed in both databases finished in
+**26.85 s for Rust** and **211.02 s for Python**. After ingestion both databases
+returned identical peak windows: 50 deployments in one second and 1,000 in 60
+seconds (16.67 TPS). That run is not part of the three-pair medians.
+
+## Method
+
+- Python 3.15.2 production image from `5493393` and Rust 1.97.0 release image
+  from `b0bb0dc`, both on the `uint256` profile with 18 decimals.
+- WSL2 and Docker Desktop on Linux containers, Docker Engine 28.5.1, Compose
+  2.40.3, eight logical CPUs and about 7.7 GiB of RAM available.
+- A deterministic local gRPC/HTTP observer, two fresh databases and genesis
+  already indexed. The services ran sequentially and alternated order between
+  pairs. Database initialization, fixture generation and post-run comparisons
+  were outside the timer.
+- The sampler polled Linux procfs at 200 ms intervals. Peak PSS apportions
+  shared pages. PostgreSQL CPU is the change in its own cgroup counter.
+- Each pair checked both final cursors, counts and SHA-256 digests of stable
+  projections across 15 tables and views. Eight contained ledger or balance data
+  in this fixture; the other seven were empty in both databases.
+
+Fixture digests:
+
+| Workload | Fixture SHA-256 |
+| --- | --- |
+| 500 × 10 | `6369162e7bf61e60a25c226fb64d6aa66f890234d3510e52ad44bd0ab42f8139` |
+| 1,000 × 50 | `56a891aa7cd8e3753ecf97913f64f034d5d2f943cbe6371b2957cabed497343b` |
+
+## Interpretation
+
+These numbers measure a fixed backlog of successful native transfers read from a
+local synthetic observer. Live replay latency, report mix, storage, network
+distance and concurrent reads change catch-up time and resource use. Successful
+transfers and deployments are separate counts: one deployment can carry several
+transfers.
+
+The Python service remains the reference implementation, and the benchmark
+harness lives with it. See
+[the benchmark harness](https://github.com/asi-alliance/asi-chain-indexer/tree/dev/tests/rust_runtime)
+and [the original report](https://github.com/asi-alliance/asi-chain-indexer/blob/7a5c80bbb7b40a27bfdbe8defa998f52dbb2d466/docs/benchmarks/standalone-rust.md).

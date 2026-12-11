@@ -1,0 +1,14 @@
+# Normalize text to LF in the repository and in checkouts. Shell scripts,
+# Dockerfiles and SQL snapshots run inside Linux containers.
+* text=auto eol=lf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+
+# Byte-preserved upstream copies. Keep their original whitespace.
+LICENSE -whitespace
+protos/** -whitespace
+migrations/*.sql -whitespace

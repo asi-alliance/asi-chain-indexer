@@ -1,0 +1,130 @@
+# Docker Compose stack for the standalone ASI Chain Indexer.
+#
+# The PostgreSQL service initializes a fresh volume from the committed schema
+# snapshot in migrations/. Hasura metadata is maintained in asi-chain-indexer;
+# this stack exposes the Indexer REST API and Prometheus metrics.
+name: asi-chain-indexer-rust
+
+services:
+  postgres:
+    image: postgres:18.6-alpine
+    container_name: asi-indexer-rust-db
+    shm_size: 1g
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-asichain}
+      POSTGRES_USER: ${POSTGRES_USER:-indexer}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-indexer_pass}
+    volumes:
+      # PostgreSQL 18 uses PGDATA=/var/lib/postgresql/18/docker.
+      - postgres18_data:/var/lib/postgresql
+      - ./migrations:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "${POSTGRES_USER:-indexer}", "-d", "${POSTGRES_DB:-asichain}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - indexer-network
+
+  indexer:
+    build:
+      context: .
+      dockerfile: crates/indexer/Dockerfile
+    image: asi-chain-indexer-rust:local
+    container_name: asi-indexer-rust
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      NODE_HOST: ${NODE_HOST:-host.docker.internal}
+      GRPC_PORT: ${GRPC_PORT:-40452}
+      HTTP_PORT: ${HTTP_PORT:-40453}
+      NODE_PROTOCOL_PROFILE: ${NODE_PROTOCOL_PROFILE:-uint256}
+      NODE_TIMEOUT: ${NODE_TIMEOUT:-30}
+      GRPC_MAX_RECEIVE_MESSAGE_BYTES: ${GRPC_MAX_RECEIVE_MESSAGE_BYTES:-67108864}
+      NATIVE_TOKEN_DECIMALS: ${NATIVE_TOKEN_DECIMALS:-18}
+
+      DATABASE_URL: ${DATABASE_URL:-postgresql://indexer:indexer_pass@postgres:5432/asichain}
+      DATABASE_POOL_SIZE: ${DATABASE_POOL_SIZE:-20}
+
+      START_FROM_BLOCK: ${START_FROM_BLOCK:-0}
+      SYNC_INTERVAL: ${SYNC_INTERVAL:-5}
+      MAINTENANCE_INTERVAL: ${MAINTENANCE_INTERVAL:-60}
+      BATCH_SIZE: ${BATCH_SIZE:-50}
+      BLOCK_PREFETCH: ${BLOCK_PREFETCH:-2}
+      ANCESTOR_RECOVERY_STEPS: ${ANCESTOR_RECOVERY_STEPS:-64}
+      FINALITY_RECENT_HEIGHTS: ${FINALITY_RECENT_HEIGHTS:-64}
+      RETENTION_ALERT_BLOCKS: ${RETENTION_ALERT_BLOCKS:-50}
+      ENABLE_ASI_TRANSFER_EXTRACTION: ${ENABLE_ASI_TRANSFER_EXTRACTION:-true}
+      PENDING_DEPLOYS_NODES: ${PENDING_DEPLOYS_NODES:-}
+
+      MONITORING_PORT: ${MONITORING_PORT:-9090}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+
+      ALERTS_ENABLED: ${ALERTS_ENABLED:-false}
+      MATTERMOST_WEBHOOK_URL: ${MATTERMOST_WEBHOOK_URL:-}
+      MATTERMOST_CHANNEL: ${MATTERMOST_CHANNEL:-}
+      MATTERMOST_USERNAME: ${MATTERMOST_USERNAME:-asi-indexer}
+      ALERT_ENVIRONMENT: ${ALERT_ENVIRONMENT:-unknown}
+      ALERT_THROTTLE_SEC: ${ALERT_THROTTLE_SEC:-3600}
+      ALERT_TIMEOUT_SEC: ${ALERT_TIMEOUT_SEC:-5}
+      ALERT_MAX_TEXT_LEN: ${ALERT_MAX_TEXT_LEN:-300}
+      ALERT_STORE_TIMEOUT_SEC: ${ALERT_STORE_TIMEOUT_SEC:-1.0}
+      SYNC_STALL_THRESHOLD: ${SYNC_STALL_THRESHOLD:-3}
+      NODE_UNREACHABLE_CYCLES: ${NODE_UNREACHABLE_CYCLES:-3}
+      LAG_ALERT_BLOCKS: ${LAG_ALERT_BLOCKS:-500}
+      LAG_ALERT_CYCLES: ${LAG_ALERT_CYCLES:-60}
+      LAG_RECOVERY_RATIO: ${LAG_RECOVERY_RATIO:-0.9}
+      CURSOR_STUCK_CYCLES: ${CURSOR_STUCK_CYCLES:-3}
+    ports:
+      - "${MONITORING_PORT:-9090}:${MONITORING_PORT:-9090}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+    networks:
+      - indexer-network
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Keeps the 5-minute network buckets and the historical peak-TPS rollup current.
+  metrics-cron:
+    image: alpine:3.24
+    container_name: asi-indexer-rust-metrics-cron
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql://indexer:indexer_pass@postgres:5432/asichain}
+      LOOKBACK_HOURS: ${LOOKBACK_HOURS:-168}
+      BUCKET_SECONDS: ${BUCKET_SECONDS:-300}
+      TPS_LOOKBACK_HOURS: ${TPS_LOOKBACK_HOURS:-720}
+      TPS_REBUILD_MINUTES: ${TPS_REBUILD_MINUTES:-10}
+    volumes:
+      - ./scripts:/scripts:ro
+    networks:
+      - indexer-network
+    restart: unless-stopped
+    entrypoint: >
+      sh -c '
+        set -e
+        echo "[metrics-cron] Container starting..."
+        apk update >/dev/null 2>&1
+        apk add --no-cache postgresql18-client dcron >/dev/null 2>&1
+        echo "[metrics-cron] Installed psql & dcron."
+        echo "*/3 * * * * /scripts/refresh-network-metrics-once.sh >> /proc/1/fd/1 2>&1" | crontab -
+        echo "[metrics-cron] Starting crond -f..."
+        crond -f -l 2
+      '
+
+networks:
+  indexer-network:
+    driver: bridge
+
+volumes:
+  postgres18_data:

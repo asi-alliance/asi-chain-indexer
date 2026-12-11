@@ -1,0 +1,57 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-11
+
+First standalone release, extracted from
+[asi-chain-indexer#75](https://github.com/asi-alliance/asi-chain-indexer/pull/75)
+at `38e6c716dbe240061a214a4497c4bb9ca9f306a2`.
+
+### Added
+
+- Single binary that reads the observer over gRPC and HTTP, writes the ASI Chain
+  Indexer PostgreSQL schema in order, and serves the read API and Prometheus
+  metrics.
+- `uint256` and `classic` wire profiles compiled into the binary, with startup
+  validation of the configured native token precision against the observer.
+- Bounded block prefetch that overlaps observer reads with PostgreSQL writes.
+- Durable cursor with restart recovery, DAG sibling retention, bounded ancestor
+  recovery, pruned-body coverage accounting and explicit HTTP 410 handling.
+- Native transfer extraction from phase-marked execution reports, including
+  historical repair through `reindex-transfers`.
+- Finality sweeps and `backfill-finality` with `--dry-run` and bounded batches.
+- Validator, epoch and consensus maintenance that reuses the sync cycle header and
+  stops idle polling.
+- Read API for blocks, deployments, transfers, validators, addresses and network
+  statistics; `/health`, `/ready`, `/readiness`, `/status` and `/metrics`.
+- Throttled Mattermost alerts for stalled sync, unreachable observers, cursor
+  stalls, lag and retention margin.
+- Compose stack with PostgreSQL 18.6, the service and the network metrics cron.
+- Committed PostgreSQL schema snapshot 000–009 for fresh databases, with startup
+  validation of the exact objects the writer uses.
+- CI for formatting, strict Clippy, release tests, PostgreSQL transaction tests,
+  release image builds and RustSec audits.
+
+### Changed
+
+- `/health` and `/status` report the package version instead of hardcoded values.
+
+### Performance
+
+- On a 1,000-deployment, 50,000-transfer backlog, catch-up fell from 217.09 s to
+  28.69 s (median of three paired runs) with 87% less peak memory and 97% less
+  process CPU time. See [docs/performance.md](docs/performance.md).
+
+### Compatibility
+
+- PostgreSQL 18.6 with the schema through revision 009.
+- Hasura v2.51.4 with numeric stringification enabled; metadata remains in
+  `asi-chain-indexer`.
+
+[Unreleased]: https://github.com/asi-alliance/asi-chain-indexer-rust/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/asi-alliance/asi-chain-indexer-rust/releases/tag/v0.1.0

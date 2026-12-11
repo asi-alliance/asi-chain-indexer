@@ -1,0 +1,193 @@
+use super::*;
+
+pub(super) async fn prepare_movements(db: &mut PgConnection) -> Result<()> {
+    // Each pooled PostgreSQL session has its own staging table. Each transaction
+    // starts with an empty set, including after a cancelled or failed repair.
+    sqlx::query(
+        "CREATE TEMP TABLE IF NOT EXISTS indexer_repair_movements (
+        deploy text NOT NULL, idx integer NOT NULL, result text UNIQUE,
+        src text NOT NULL, pk text, dst text NOT NULL, raw numeric NOT NULL,
+        scaled numeric NOT NULL, decimals integer NOT NULL, status text NOT NULL,
+        existing_id bigint UNIQUE, PRIMARY KEY(deploy,idx)
+    ) ON COMMIT DELETE ROWS",
+    )
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+pub(super) async fn apply_movements(
+    db: &mut PgConnection,
+    block: BlockRef<'_>,
+    owned: Option<&HashSet<String>>,
+) -> Result<()> {
+    if let Some(owned) = owned {
+        sqlx::query(
+            "UPDATE pg_temp.indexer_repair_movements w SET existing_id=t.id
+            FROM transfers t WHERE t.native_result_id=w.result",
+        )
+        .execute(&mut *db)
+        .await?;
+        let ids = owned.iter().map(String::as_str).collect::<Vec<_>>();
+        sqlx::query("DELETE FROM transfers t WHERE t.deploy_id=ANY($1)
+            AND NOT EXISTS(SELECT FROM pg_temp.indexer_repair_movements w WHERE w.existing_id=t.id)")
+            .bind(ids).execute(&mut *db).await?;
+    } else {
+        // A genesis mint or bond has one movement per synthetic deploy. Its
+        // signed replay result is absent, including on pre-event-index ledgers.
+        sqlx::query(
+            "UPDATE pg_temp.indexer_repair_movements w SET existing_id=(
+            SELECT t.id FROM transfers t WHERE t.block_hash=$1 AND t.deploy_id=w.deploy
+            ORDER BY (t.event_index IS NOT DISTINCT FROM w.idx) DESC, t.id LIMIT 1)",
+        )
+        .bind(block.hash)
+        .execute(&mut *db)
+        .await?;
+        sqlx::query(
+            "DELETE FROM transfers t WHERE t.block_hash=$1 AND NOT EXISTS(
+            SELECT FROM pg_temp.indexer_repair_movements w WHERE w.existing_id=t.id)",
+        )
+        .bind(block.hash)
+        .execute(&mut *db)
+        .await?;
+    }
+    // Release only changed event slots before remapping them. This also handles two
+    // valid results whose stored event indices were accidentally transposed.
+    sqlx::query(
+        "UPDATE transfers t SET event_index=NULL FROM pg_temp.indexer_repair_movements w
+        WHERE t.id=w.existing_id AND (t.deploy_id,t.event_index) IS DISTINCT FROM (w.deploy,w.idx)",
+    )
+    .execute(&mut *db)
+    .await?;
+    sqlx::query("UPDATE transfers t SET
+        (deploy_id,block_hash,block_number,event_index,native_result_id,from_address,from_public_key,
+         to_address,amount_dust,amount_asi,token_decimals,timestamp,status)=
+        (w.deploy,$1,$2,w.idx,w.result,w.src,w.pk,w.dst,w.raw,w.scaled,w.decimals,$3,w.status)
+        FROM pg_temp.indexer_repair_movements w WHERE t.id=w.existing_id AND
+        (t.deploy_id,t.block_hash,t.block_number,t.event_index,t.native_result_id,t.from_address,
+         t.from_public_key,t.to_address,t.amount_dust,t.amount_asi,t.token_decimals,t.timestamp,t.status)
+        IS DISTINCT FROM (w.deploy,$1,$2,w.idx,w.result,w.src,w.pk,w.dst,w.raw,w.scaled,w.decimals,$3,w.status)")
+        .bind(block.hash).bind(block.height).bind(block.time).execute(&mut *db).await?;
+    sqlx::query("INSERT INTO transfers(deploy_id,block_hash,block_number,event_index,native_result_id,
+        from_address,from_public_key,to_address,amount_dust,amount_asi,token_decimals,timestamp,status)
+        SELECT deploy,$1,$2,idx,result,src,pk,dst,raw,scaled,decimals,$3,status
+        FROM pg_temp.indexer_repair_movements WHERE existing_id IS NULL ORDER BY deploy,idx")
+        .bind(block.hash).bind(block.height).bind(block.time).execute(&mut *db).await?;
+    Ok(())
+}
+impl Store {
+    /// Replay one already indexed block without changing the owner of a deploy
+    /// that was included on multiple branches, or advancing the sync cursor.
+    pub async fn repair_block(
+        &self,
+        block: &Value,
+        trace: Option<&[u8]>,
+        allowed: &HashSet<String>,
+    ) -> Result<()> {
+        let info = &block["blockInfo"];
+        let hash = required(info, "blockHash")?;
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 14852))")
+            .bind(hash)
+            .execute(&mut *tx)
+            .await?;
+        let (height,time,decimals):(i64,i64,i32)=sqlx::query_as("SELECT block_number,timestamp,token_decimals FROM blocks WHERE block_hash=$1 FOR UPDATE")
+            .bind(hash).fetch_optional(&mut *tx).await?.context("repair requires an indexed block")?;
+        ensure!(
+            Some(height) == number(&info["blockNumber"])
+                && Some(time) == number(&info["timestamp"]),
+            "replay block identity differs from stored block"
+        );
+        let deploys = items(block, "deploys")?;
+        let ids = deploys
+            .iter()
+            .map(|d| required(d, "sig"))
+            .collect::<Result<Vec<_>>>()?;
+        ensure!(
+            ids.iter().copied().collect::<HashSet<_>>().len() == ids.len(),
+            "duplicate repair deployment"
+        );
+        if let Some(count) = info.get("deployCount") {
+            ensure!(
+                count.as_u64() == Some(ids.len() as u64),
+                "incomplete deployment list for repair"
+            )
+        }
+        let omitted:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM deployments WHERE block_hash=$1 AND deploy_id<>ALL($2) AND coalesce(deployment_type,'') NOT IN ('genesis_bond','genesis_mint'))")
+            .bind(hash).bind(&ids).fetch_one(&mut *tx).await?;
+        ensure!(!omitted, "stored deployment missing from repair block");
+        if height == 0 {
+            genesis::store(
+                &mut tx,
+                hash,
+                time,
+                decimals,
+                deploys,
+                items(info, "bonds")?,
+                true,
+            )
+            .await?;
+        } else {
+            let parents = parent_list(info)?;
+            let recorded: Vec<String> = sqlx::query_scalar(
+                "SELECT parent_hash FROM block_parents WHERE block_hash=$1 ORDER BY parent_index",
+            )
+            .bind(hash)
+            .fetch_all(&mut *tx)
+            .await?;
+            ensure!(
+                parents == recorded,
+                "replay DAG parent edges differ from stored block"
+            );
+            ensure!(
+                find_missing(&mut tx, &parents, height, self.start_height, allowed)
+                    .await?
+                    .is_empty(),
+                "missing repair ancestor"
+            );
+            if !ids.is_empty() {
+                let reports = crate::trace::decode(
+                    trace.context("missing native replay report for repair")?,
+                    hash,
+                    &ids,
+                )?;
+                let existing: Vec<(String, String)> = sqlx::query_as(
+                    "SELECT deploy_id,block_hash FROM deployments WHERE deploy_id=ANY($1) ORDER BY deploy_id FOR UPDATE",
+                )
+                .bind(&ids)
+                .fetch_all(&mut *tx)
+                .await?;
+                ensure!(
+                    existing.len() == ids.len(),
+                    "missing deployment during transfer repair"
+                );
+                let owned = existing
+                    .into_iter()
+                    .filter(|(_, owner)| owner == hash)
+                    .map(|(id, _)| id)
+                    .collect();
+                lifecycle::reconcile(
+                    &mut tx,
+                    BlockRef {
+                        hash,
+                        height,
+                        time,
+                        decimals,
+                    },
+                    deploys,
+                    reports,
+                    Some(&owned),
+                )
+                .await?;
+            } else {
+                let recorded:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM native_transfer_calls WHERE block_hash=$1) OR EXISTS(SELECT FROM native_transfer_results WHERE block_hash=$1)").bind(hash).fetch_one(&mut *tx).await?;
+                ensure!(!recorded, "empty block has existing native observations");
+            }
+            if parents.len() >= 2 {
+                lifecycle::merge_aliases(&mut tx, hash).await?
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+}

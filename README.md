@@ -1,0 +1,254 @@
+# ASI Chain Indexer — Rust
+
+[![CI](https://github.com/asi-alliance/asi-chain-indexer-rust/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/asi-alliance/asi-chain-indexer-rust/actions/workflows/ci.yml)
+[![Rust 1.97.0](https://img.shields.io/badge/rust-1.97.0-orange)](rust-toolchain.toml)
+[![PostgreSQL 18.6](https://img.shields.io/badge/postgresql-18.6-blue)](docker-compose.yml)
+[![License: Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+
+A standalone Indexer for ASI Chain observers. One binary reads blocks, deploys
+and execution reports over gRPC and HTTP, commits them to the ASI Chain Indexer
+PostgreSQL schema in order, and serves the read API and Prometheus metrics.
+
+It is the Rust implementation extracted from
+[asi-chain-indexer#75](https://github.com/asi-alliance/asi-chain-indexer/pull/75).
+The Python Indexer in
+[asi-alliance/asi-chain-indexer](https://github.com/asi-alliance/asi-chain-indexer)
+remains the reference implementation and owns the canonical Alembic migrations,
+Hasura metadata and the parity benchmark harness.
+
+## Why this service
+
+On a deterministic backlog of **1,000 deployments carrying 50,000 successful
+transfers**, the Rust writer reached the committed cursor in **28.7 s** while the
+Python reference took **217.1 s** — **7.6× faster**, with **87% less peak memory**
+and **97% less process CPU time**.
+
+| Workload and service | Catch-up | Deploys/s | Transfers/s | Peak PSS |
+| --- | ---: | ---: | ---: | ---: |
+| 1,000 × 50 — Python | 217.09 s | 4.6 | 230 | 381.9 MiB |
+| 1,000 × 50 — Rust | **28.69 s** | **34.9** | **1,743** | **49.8 MiB** |
+
+Both services produced the same ledger rows and final cursor. Medians of three
+paired runs on identical fixtures; see [performance](docs/performance.md) for the
+method, all samples and caveats.
+
+## Architecture
+
+```text
+┌──────────────────────────────────────────────────────────────┐
+│ ASI Chain observer                                           │
+│ finalized blocks, validator feed, replay reports             │
+└───────────────────────────┬──────────────────────────────────┘
+                            │ gRPC + HTTP (read-only)
+┌───────────────────────────▼──────────────────────────────────┐
+│ asi-chain-indexer (this repository)                          │
+│                                                              │
+│  sync loop ─ prefetch ─ replay parser ─ ordered transactions │
+│  finality sweeps · validator/epoch/consensus maintenance      │
+│  transfer repair · REST API · Prometheus metrics · alerts     │
+└───────────────────────────┬──────────────────────────────────┘
+                            │ SQL
+┌───────────────────────────▼──────────────────────────────────┐
+│ PostgreSQL 18.6 — Indexer schema through revision 009        │
+└───────────────────────────┬──────────────────────────────────┘
+                            │ tracked tables and functions
+┌───────────────────────────▼──────────────────────────────────┐
+│ Hasura GraphQL — metadata maintained in asi-chain-indexer    │
+└──────────────────────────────────────────────────────────────┘
+```
+
+The service keeps pending, inclusion, execution and finality separate, stores
+every ordered DAG parent edge and allows multiple siblings per height. The
+durable cursor advances only after a complete height. Successful native
+movements come from validated, phase-marked execution reports, never from source
+text.
+
+## Quick start
+
+Requirements: Docker with Compose, network access to an observer's gRPC and HTTP
+ports.
+
+```sh
+cp .env.example .env
+# Set NODE_HOST, the ports and NATIVE_TOKEN_DECIMALS for your observer.
+docker compose up -d postgres indexer metrics-cron
+
+curl http://localhost:9090/health
+curl http://localhost:9090/status
+```
+
+On an empty volume PostgreSQL initializes from the committed schema snapshot in
+[`migrations/`](migrations/README.md). The `indexer` service waits for a healthy
+database, then validates every object it uses before reading the chain.
+
+Useful follow-ups:
+
+```sh
+docker compose logs -f indexer
+curl http://localhost:9090/metrics
+curl 'http://localhost:9090/api/blocks?page=1&limit=5'
+```
+
+## Build from source
+
+The pinned toolchain is Rust 1.97.0. Building needs `protoc` because both wire
+profiles are compiled into the binary.
+
+```sh
+rustup show                     # rust-toolchain.toml selects 1.97.0
+protoc --version
+cargo build --release --locked
+cargo test --release --locked
+```
+
+The binary is `target/release/asi-chain-indexer`:
+
+```sh
+asi-chain-indexer --help
+asi-chain-indexer                                  # serve
+asi-chain-indexer --start-from 100                 # fresh database, first height
+asi-chain-indexer reindex-transfers                # repair native transfer history
+asi-chain-indexer backfill-finality --from-height 0 --to-height 1000 --dry-run
+asi-chain-indexer --healthcheck                    # container health probe
+```
+
+The storage tests that need PostgreSQL are marked ignored. Point them at a local
+role with `CREATEDB`:
+
+```sh
+INDEXER_STORAGE_TEST_ADMIN_URL=postgres://postgres@127.0.0.1:5432/postgres \
+  cargo test --release --locked -- --ignored
+```
+
+The image is built from the repository root:
+
+```sh
+docker build -f crates/indexer/Dockerfile -t asi-chain-indexer-rust:local .
+```
+
+## Configuration
+
+Settings are environment variables validated at startup. The
+[configuration reference](docs/configuration.md) lists every variable, default
+and constraint. The settings operators change first:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `DATABASE_URL` | local `asichain` database | PostgreSQL connection string |
+| `NODE_HOST` / `GRPC_PORT` / `HTTP_PORT` | `localhost` / `40452` / `40453` | Observer endpoints |
+| `NODE_PROTOCOL_PROFILE` | `uint256` | `uint256` or `classic` wire profile |
+| `NATIVE_TOKEN_DECIMALS` | `18` | Checked against the observer at startup |
+| `START_FROM_BLOCK` | `0` | First height on a fresh database |
+| `ENABLE_ASI_TRANSFER_EXTRACTION` | `true` | Derive native transfers from replay reports |
+| `MONITORING_PORT` | `9090` | Read API and metrics listener |
+
+## HTTP API
+
+| Endpoint | Description |
+| --- | --- |
+| `GET /health` | Process liveness |
+| `GET /ready`, `GET /readiness` | Database and observer readiness (`503` when unavailable) |
+| `GET /status` | Cursor, tip, lag, coverage, finality and configuration |
+| `GET /metrics` | Prometheus exposition |
+| `GET /api/stats/network` | Network summary, deployment mix and trailing rates |
+| `GET /api/blocks` | Paginated blocks |
+| `GET /api/blocks/search?q=` | Block search |
+| `GET /api/blocks/{height}` | Block by height |
+| `GET /api/deployments` | Paginated deployments, filterable by deployer and error flag |
+| `GET /api/deployments/search?q=` | Deployment search |
+| `GET /api/deployments/{id}` | Deployment by identifier |
+| `GET /api/transfers` | Paginated successful native transfers |
+| `GET /api/validators` | Current validator set |
+| `GET /api/address/{address}` | Balance for a vault address |
+| `GET /api/address/{address}/transfers` | Transfer history for a vault address |
+
+Pages use `page` (from 1) and `limit` (maximum 100). Amounts and integers above
+JavaScript's safe range are serialized as strings.
+
+## Operations
+
+**One writer per database.** The writer holds a PostgreSQL session advisory lock.
+Stop the Python writer before starting this service on the same database, and the
+reverse. `backfill-finality` intentionally runs without the writer lock.
+
+**Restart and history.** A restart resumes the durable cursor. A later start
+height is accepted only when the observer confirms it and history is intentionally
+partial; otherwise the writer reports both heights and stops. Pruned bodies are
+recorded in the coverage ledger. HTTP 410 for a required replay stops the writer
+so an operator can select an observer that still serves the history.
+
+**Idle cost.** Maintenance reuses the finalized header from the sync cycle. A
+caught-up writer asks the observer for one header per cycle and reads the validator
+feed only when maintenance runs, by default every 60 seconds.
+
+**Finality and repair.** `backfill-finality` promotes stored heights in bounded
+batches and supports `--dry-run`. `reindex-transfers` rebuilds native transfer
+history atomically per block, preserves recorded precision and canonical deploy
+owners, and clears the upstream repair marker only after the whole pass succeeds.
+Stop the writer first.
+
+**Schema.** The service validates the tables, views, column types, numeric
+capacity, rollup key and peak-TPS functions it uses. An incompatible database names
+the affected objects. Initialize a fresh database from this repository's snapshot
+or adopt an existing database with the upstream Alembic commands — see
+[migrations](migrations/README.md).
+
+## Metrics
+
+| Metric | Measurement |
+| --- | --- |
+| `indexer_chain_deployments_per_second` | Stored deploy inclusions in the minute ending at the latest indexed non-genesis block timestamp |
+| `indexer_indexing_deployments_per_second` | Newly committed deploys in the last minute of wall time |
+| `process_cpu_seconds_total` | CPU seconds used by the Linux service process |
+| `process_resident_memory_bytes` | Current resident memory of the Linux service process |
+
+Catch-up throughput and chain TPS are different measurements: deployments are
+counted by their containing block timestamps, while successful transfers are
+counted per movement.
+
+## Compatibility
+
+| Component | Supported |
+| --- | --- |
+| Rust | 1.97.0 |
+| PostgreSQL | 18.6, schema through revision 009 |
+| Wire profiles | `uint256` and `classic`, selected at runtime |
+| Hasura | v2.51.4, with `HASURA_GRAPHQL_STRINGIFY_NUMERIC_TYPES=true` |
+| Node API | Read-only gRPC and HTTP |
+
+Monetary values stay exact: raw amounts are `uint256`-bounded and stored as
+`NUMERIC`, with per-row token precision preserved. The service never signs,
+funds, transfers or mutates node state.
+
+## Repository layout
+
+```text
+crates/indexer/        Rust service, Dockerfile and service guide
+protos/                Vendored node protocol definitions (both profiles)
+migrations/            Schema snapshot 000–009 and adoption notes
+scripts/               Network metrics and peak-TPS refresh
+docs/                  Configuration and performance references
+docker-compose.yml     PostgreSQL, indexer and metrics cron
+```
+
+## Development
+
+```sh
+cargo fmt -- --check
+cargo clippy --locked --release --all-targets -- -D warnings
+cargo test --locked --release
+cargo test --locked --release -- --ignored     # needs INDEXER_STORAGE_TEST_ADMIN_URL
+```
+
+CI runs the same checks on Rust 1.97.0 with a PostgreSQL service, builds the
+release image, and audits the committed lockfile with RustSec.
+
+## Releases
+
+Versions follow the workspace package version. See [CHANGELOG.md](CHANGELOG.md)
+and the [releases](https://github.com/asi-alliance/asi-chain-indexer-rust/releases)
+page.
+
+## License
+
+Apache License 2.0 — see [LICENSE](LICENSE).

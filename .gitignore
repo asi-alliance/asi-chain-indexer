@@ -1,0 +1,17 @@
+/target/
+**/target/
+
+# Local configuration
+.env
+.env.*
+!.env.example
+
+# Local runtime data
+/data/
+*.log
+
+# Editors
+.idea/
+.vscode/
+*.swp
+.DS_Store
