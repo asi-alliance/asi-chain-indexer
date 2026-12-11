@@ -21,8 +21,8 @@ file instead.
 
 ## How the runner works
 
-The binary embeds every file at build time through `sqlx::migrate!`. There are no
-migration files to mount at runtime.
+The binary embeds every file at build time and applies it with the sqlx
+migrator. There are no migration files to mount at runtime.
 
 - Applied versions are recorded in `public._sqlx_migrations`.
 - Every file has a SHA-384 checksum. Editing an applied file makes `upgrade`

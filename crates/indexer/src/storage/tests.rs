@@ -87,7 +87,7 @@ async fn exercise(pool: &PgPool) -> Result<()> {
     );
     {
         let mut connection = pool.acquire().await?;
-        crate::migrate::MIGRATOR.run(&mut *connection).await?;
+        crate::migrate::migrator().run(&mut *connection).await?;
     }
     crate::schema::tests::check_baseline(pool).await?;
     if let Some(path) = std::env::var_os("INDEXER_STORAGE_REFERENCE_FIXTURE") {

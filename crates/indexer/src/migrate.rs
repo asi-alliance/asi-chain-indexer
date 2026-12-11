@@ -6,11 +6,31 @@
 
 use crate::{config, schema};
 use anyhow::{Context, Result, anyhow, ensure};
-use sqlx::migrate::{MigrateError, Migration, Migrator};
 use sqlx::{Connection, Executor, PgConnection};
+use sqlx_core::migrate::{MigrateError, Migration, MigrationType, Migrator};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-pub static MIGRATOR: Migrator = sqlx::migrate!("../../migrations");
+const BASELINE_SQL: &str = include_str!("../../../migrations/20261212000000_baseline.sql");
+
+/// One baseline plus future forward revisions. The list is explicit so the
+/// binary embeds exactly what it ships without pulling the sqlx macro stack.
+/// sqlx has no stable constructor for an embedded source, so this initializes
+/// the same fields as `sqlx::migrate!`.
+pub(crate) fn migrator() -> Migrator {
+    Migrator {
+        migrations: Cow::Owned(vec![Migration::new(
+            BASELINE_VERSION,
+            Cow::Borrowed("baseline"),
+            MigrationType::Simple,
+            Cow::Borrowed(BASELINE_SQL),
+            false,
+        )]),
+        ignore_missing: false,
+        locking: true,
+        no_tx: false,
+    }
+}
 
 /// The schema level every released database must reach before the writer starts.
 pub const BASELINE_VERSION: i64 = 20_261_212_000_000;
@@ -102,10 +122,11 @@ async fn prepare(connection: &mut PgConnection) -> Result<()> {
 }
 
 pub async fn status(connection: &mut PgConnection) -> Result<Status> {
+    let migrator = migrator();
     if !tracking_exists(connection).await? {
         return Ok(Status {
             current: None,
-            pending: MIGRATOR
+            pending: migrator
                 .migrations
                 .iter()
                 .map(|migration| migration.version)
@@ -127,7 +148,7 @@ pub async fn status(connection: &mut PgConnection) -> Result<Status> {
         if !success {
             status.dirty.push(*version);
         }
-        match MIGRATOR
+        match migrator
             .migrations
             .iter()
             .find(|migration| migration.version == *version)
@@ -139,7 +160,7 @@ pub async fn status(connection: &mut PgConnection) -> Result<Status> {
             _ => {}
         }
     }
-    status.pending = MIGRATOR
+    status.pending = migrator
         .migrations
         .iter()
         .map(|migration| migration.version)
@@ -172,7 +193,7 @@ fn report(status: &Status) {
 async fn upgrade(connection: &mut PgConnection) -> Result<()> {
     guard_untracked_schema(connection).await?;
     let before = applied_count(connection).await?;
-    MIGRATOR
+    migrator()
         .run(&mut *connection)
         .await
         .map_err(migration_error)?;
@@ -241,11 +262,12 @@ async fn baseline(connection: &mut PgConnection) -> Result<()> {
     Ok(())
 }
 
-fn baseline_migration() -> Result<&'static Migration> {
-    MIGRATOR
+fn baseline_migration() -> Result<Migration> {
+    migrator()
         .migrations
         .iter()
         .find(|migration| migration.version == BASELINE_VERSION)
+        .cloned()
         .context("the embedded baseline migration is missing")
 }
 

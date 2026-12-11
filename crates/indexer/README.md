@@ -38,8 +38,9 @@ runtime.
 
 ## Migrations
 
-The crate embeds `../../migrations` through `sqlx::migrate!`. The binary is the
-only migration artifact; the runtime image does not copy SQL files.
+The crate embeds `../../migrations` at build time and applies it with the sqlx
+migrator. The binary is the only migration artifact; the runtime image does not
+copy SQL files.
 
 ```sh
 DATABASE_URL=postgresql://indexer:indexer_pass@localhost:5432/asichain \
