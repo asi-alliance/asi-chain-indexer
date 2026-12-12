@@ -72,10 +72,16 @@ async fn postgres_atomicity_and_dag() -> Result<()> {
         .await?;
     let run = exercise(&pool).await;
     pool.close().await;
-    sqlx::query(&format!("DROP DATABASE {name}"))
+    let cleanup = sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
         .execute(&admin)
-        .await?;
-    run
+        .await;
+    match (run, cleanup) {
+        (result, Ok(_)) => result,
+        (Ok(()), Err(cleanup)) => Err(cleanup.into()),
+        (Err(test), Err(cleanup)) => {
+            Err(test.context(format!("also failed to drop {name}: {cleanup}")))
+        }
+    }
 }
 /// Merge aliases as (deploy, call block, result block), ordered for comparison.
 async fn aliased_calls(pool: &PgPool) -> Result<Vec<(String, String, String)>> {
