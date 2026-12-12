@@ -12,7 +12,12 @@ All notable changes to this project are documented here. The format follows
   `native_transfer_calls` instead of seeking through every deploy ID and probing
   each one for a second event. On a 97k-block, 90.8k-call synthetic fixture the
   repeated-deploy scan falls from about 950 ms to 26 ms and the full statement
-  from about 1.10 s to 0.53 s. Ancestor enumeration remains the dominant cost.
+  from about 1.10 s to 0.53 s. Ancestor enumeration remains the dominant cost on
+  wide fan-out fixtures.
+- The grouped plan can cross PostgreSQL's JIT threshold on a batch fixture with
+  one repeated deploy. `merge_aliases` now disables JIT for that statement and
+  restores the transaction setting; the median full INSERT on the batch profile
+  falls from 55.9 ms with JIT on to 4.6 ms, below the 15.1 ms recursive baseline.
 
 ## [0.1.0] - 2026-12-11
 

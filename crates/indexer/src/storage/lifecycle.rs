@@ -305,7 +305,21 @@ pub(super) async fn merge_aliases(db: &mut PgConnection, hash: &str) -> Result<(
     // Aggregate them in one grouped pass over native_transfer_calls instead of
     // seeking through every deploy ID and probing each one for a second zero call.
     // The lateral lookup keeps the duplicate self-join inside each repeated deploy.
-    sqlx::query(r"WITH RECURSIVE repeated AS MATERIALIZED (
+    //
+    // The grouped plan's row estimate is deliberately conservative. On a
+    // 97k-block batch fixture it estimated 308 repeated deploys when one was
+    // present; that estimate can push this otherwise small merge over
+    // PostgreSQL's JIT threshold, and plan compilation then dominates the merge.
+    // Disable JIT for this statement and restore the transaction's setting.
+    let jit: String = sqlx::query_scalar("SELECT current_setting('jit')")
+        .fetch_one(&mut *db)
+        .await?;
+    if jit == "on" {
+        sqlx::query("SELECT set_config('jit','off',true)")
+            .execute(&mut *db)
+            .await?;
+    }
+    let result = sqlx::query(r"WITH RECURSIVE repeated AS MATERIALIZED (
         SELECT deploy_id FROM native_transfer_calls WHERE event_index=0 GROUP BY deploy_id HAVING count(*)>1
     ), candidates AS MATERIALIZED (
          SELECT candidate.* FROM repeated d CROSS JOIN LATERAL (
@@ -325,6 +339,16 @@ pub(super) async fn merge_aliases(db: &mut PgConnection, hash: &str) -> Result<(
          ancestors(hash) AS (SELECT parent_hash FROM block_parents,boundary WHERE block_hash=$1 AND floor IS NOT NULL UNION
          SELECT p.parent_hash FROM block_parents p JOIN ancestors a ON a.hash=p.block_hash JOIN blocks b ON b.block_hash=p.block_hash CROSS JOIN boundary WHERE b.block_number>floor)
          INSERT INTO native_transfer_result_aliases(result_id,call_id) SELECT c.result,c.call FROM candidates c JOIN ancestors a ON a.hash=c.call_block JOIN ancestors b ON b.hash=c.result_block ON CONFLICT DO NOTHING")
-        .bind(hash).execute(db).await?;
+        .bind(hash)
+        .execute(&mut *db)
+        .await;
+    if jit == "on" {
+        // A failed merge leaves the transaction aborted; its rollback resets the
+        // local setting. Do not mask the original error with a restore failure.
+        let _ = sqlx::query("SELECT set_config('jit','on',true)")
+            .execute(&mut *db)
+            .await;
+    }
+    result?;
     Ok(())
 }
