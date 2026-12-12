@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Performance
+
+- `merge_aliases` finds repeated deploys with one grouped pass over
+  `native_transfer_calls` instead of seeking through every deploy ID and probing
+  each one for a second event. On a 97k-block, 90.8k-call synthetic fixture the
+  repeated-deploy scan falls from about 950 ms to 26 ms and the full statement
+  from about 1.10 s to 0.53 s. Ancestor enumeration remains the dominant cost.
+
 ## [0.1.0] - 2026-12-11
 
 First standalone release, extracted from

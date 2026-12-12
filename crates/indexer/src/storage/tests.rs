@@ -77,6 +77,18 @@ async fn postgres_atomicity_and_dag() -> Result<()> {
         .await?;
     run
 }
+/// Merge aliases as (deploy, call block, result block), ordered for comparison.
+async fn aliased_calls(pool: &PgPool) -> Result<Vec<(String, String, String)>> {
+    Ok(sqlx::query_as(
+        "SELECT c.deploy_id,c.block_hash,r.block_hash
+         FROM native_transfer_result_aliases a
+         JOIN native_transfer_calls c ON c.id=a.call_id
+         JOIN native_transfer_results r ON r.id=a.result_id
+         ORDER BY c.deploy_id,c.block_hash,r.block_hash",
+    )
+    .fetch_all(pool)
+    .await?)
+}
 async fn exercise(pool: &PgPool) -> Result<()> {
     let error = crate::schema::validate(&mut *pool.acquire().await?)
         .await
@@ -152,10 +164,29 @@ async fn exercise(pool: &PgPool) -> Result<()> {
     );
     let merge = block("m", 3, &["b", "c"], vec![]);
     ensure!(store.index_block(&merge, None, &allowed).await?.inserted);
-    let aliases: i64 = sqlx::query_scalar("SELECT count(*) FROM native_transfer_result_aliases")
-        .fetch_one(pool)
-        .await?;
-    ensure!(aliases == 1);
+    let expected = [("same".to_owned(), "b".to_owned(), "c".to_owned())];
+    let aliases = aliased_calls(pool).await?;
+    ensure!(
+        aliases.as_slice() == expected,
+        "the replay on branch b must alias its unanswered call to the result on branch c: {aliases:?}"
+    );
+    let non_repeated: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM native_transfer_result_aliases a
+         JOIN native_transfer_calls c ON c.id=a.call_id WHERE c.deploy_id<>'same'",
+    )
+    .fetch_one(pool)
+    .await?;
+    ensure!(
+        non_repeated == 0,
+        "non-repeated deploys must not be aliased"
+    );
+    let self_alias: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM native_transfer_result_aliases a
+         JOIN native_transfer_results r ON r.id=a.result_id WHERE r.call_id=a.call_id",
+    )
+    .fetch_one(pool)
+    .await?;
+    ensure!(self_alias == 0, "a call must never alias its own result");
     let row:(String,String,i32,i64,Option<String>)=sqlx::query_as("SELECT amount_dust::text,amount_asi::text,event_index,timestamp,from_public_key FROM transfers WHERE deploy_id='later'").fetch_one(pool).await?;
     let stored_scaled = format!("{}{}", human(MAX_UINT, 18)?, "0".repeat(77 - 18));
     ensure!(
@@ -320,6 +351,11 @@ async fn exercise(pool: &PgPool) -> Result<()> {
         );
         ensure!(store.cursor().await? == Some(3));
     }
+    let aliases = aliased_calls(pool).await?;
+    ensure!(
+        aliases.as_slice() == expected,
+        "repeated merge repair must keep the same single alias: {aliases:?}"
+    );
     let bad = report("c", "later", vec![response(false)]);
     ensure!(
         repair

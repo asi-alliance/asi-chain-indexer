@@ -301,20 +301,12 @@ pub(super) async fn reconcile(
     Ok(total)
 }
 pub(super) async fn merge_aliases(db: &mut PgConnection, hash: &str) -> Result<()> {
-    // Every occurrence with any native calls has call zero. Seek between deploy IDs in
-    // the (deploy_id, event_index) index and probe only the second zero for each.
+    // A repeated deploy has at least two event_index=0 calls in different blocks.
+    // Aggregate them in one grouped pass over native_transfer_calls instead of
+    // seeking through every deploy ID and probing each one for a second zero call.
     // The lateral lookup keeps the duplicate self-join inside each repeated deploy.
-    sqlx::query(r"WITH RECURSIVE heads(id) AS (
-        (SELECT deploy_id FROM native_transfer_calls ORDER BY deploy_id LIMIT 1)
-        UNION ALL
-        SELECT n.deploy_id FROM heads h CROSS JOIN LATERAL (
-            SELECT deploy_id FROM native_transfer_calls
-            WHERE deploy_id>h.id ORDER BY deploy_id LIMIT 1
-        ) n
-    ), repeated AS MATERIALIZED (
-        SELECT h.id AS deploy_id FROM heads h WHERE EXISTS (
-            SELECT FROM native_transfer_calls WHERE deploy_id=h.id AND event_index=0 OFFSET 1
-        )
+    sqlx::query(r"WITH RECURSIVE repeated AS MATERIALIZED (
+        SELECT deploy_id FROM native_transfer_calls WHERE event_index=0 GROUP BY deploy_id HAVING count(*)>1
     ), candidates AS MATERIALIZED (
          SELECT candidate.* FROM repeated d CROSS JOIN LATERAL (
            SELECT dup.id AS call, dup.block_hash AS call_block, r.id AS result,
