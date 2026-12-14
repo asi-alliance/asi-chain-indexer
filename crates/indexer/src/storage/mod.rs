@@ -1,5 +1,6 @@
 mod classify;
 mod genesis;
+mod intents;
 mod lifecycle;
 mod maintenance;
 mod repair;
@@ -299,6 +300,11 @@ impl Store {
             .await?
         } else if self.extract && parents.len() >= 2 {
             lifecycle::merge_aliases(&mut tx, hash).await?
+        }
+        if !self.extract {
+            transfers +=
+                intents::store_terms(&mut tx, hash, height, timestamp, deploys, self.decimals)
+                    .await?;
         }
         if !justifications.is_empty() {
             sqlx::query("INSERT INTO block_validators(block_hash,validator_public_key) SELECT $1,j->>'validator' FROM jsonb_array_elements($2) j WHERE j->>'validator'<>'' ON CONFLICT DO NOTHING").bind(hash).bind(sqlx::types::Json(justifications)).execute(&mut *tx).await?;

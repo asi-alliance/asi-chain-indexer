@@ -393,6 +393,198 @@ async fn exercise(pool: &PgPool) -> Result<()> {
             .await?;
     ensure!(decimals == 18);
     check_repair_projection(pool, &store, &repair).await?;
+    check_unverified_transfers(pool, &store, PK, ADDR).await?;
+    Ok(())
+}
+
+async fn check_unverified_transfers(
+    pool: &PgPool,
+    store: &Store,
+    pk: &str,
+    from: &str,
+) -> Result<()> {
+    let to = asi_address(&"02".repeat(64));
+    let term =
+        super::intents::template(super::intents::CLIENT, from, &to, "100000000000000000000n");
+    let body = block(
+        "intents",
+        4,
+        &["root"],
+        vec![
+            json!({"sig":"uit-errored","deployer":pk,"term":term,"errored":true}),
+            json!({"sig":"uit-invalid","deployer":pk,"term":format!("{term} | Nil")}),
+            json!({"sig":"uit-valid","deployer":pk,"term":term}),
+        ],
+    );
+    let outcome = store
+        .clone()
+        .with_transfer_extraction(false)
+        .index_block(&body, None, &HashSet::new())
+        .await?;
+    ensure!(outcome.transfers == 1, "fallback transfer count");
+    let scaled = format!("100.000000000000000000{}", "0".repeat(77 - 18));
+    let row: (String, String, String, String, String, i32, i64) = sqlx::query_as(
+        "SELECT status,from_address,to_address,amount_dust::text,amount_asi::text,
+                token_decimals,timestamp
+         FROM transfers WHERE deploy_id='uit-valid'",
+    )
+    .fetch_one(pool)
+    .await?;
+    ensure!(
+        row.0 == "unverified"
+            && row.1 == from
+            && row.2 == to
+            && row.3 == "100000000000000000000"
+            && row.4 == scaled
+            && row.5 == 18
+            && row.6 == 1004,
+        "unexpected fallback transfer row: {row:?}"
+    );
+    let matches_block_time: bool = sqlx::query_scalar(
+        "SELECT created_at = (to_timestamp(timestamp::double precision / 1000.0) AT TIME ZONE 'UTC')
+         FROM transfers WHERE deploy_id='uit-valid'",
+    )
+    .fetch_one(pool)
+    .await?;
+    ensure!(
+        matches_block_time,
+        "fallback created_at must use block time"
+    );
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM transfers WHERE block_hash='intents'")
+            .fetch_one(pool)
+            .await?;
+    ensure!(
+        count == 1,
+        "errored and malformed terms must not create rows"
+    );
+
+    let sdk_term = super::intents::template(super::intents::SDK, from, &to, "42");
+    let confirmed = block(
+        "confirmed",
+        5,
+        &["root"],
+        vec![json!({"sig":"uit-confirmed","deployer":pk,"term":sdk_term})],
+    );
+    let wire = report("confirmed", "uit-confirmed", vec![call(), response(true)]);
+    let outcome = store
+        .index_block(&confirmed, Some(&wire), &HashSet::new())
+        .await?;
+    ensure!(outcome.transfers == 1);
+    let confirmed: Vec<String> =
+        sqlx::query_scalar("SELECT status FROM transfers WHERE deploy_id='uit-confirmed'")
+            .fetch_all(pool)
+            .await?;
+    ensure!(
+        confirmed == ["success"],
+        "replay extraction must not store an unverified fallback"
+    );
+
+    sqlx::query("DELETE FROM transfers WHERE deploy_id='uit-valid'")
+        .execute(pool)
+        .await?;
+    sqlx::query("SELECT public.refresh_network_metrics_buckets(1, 300)")
+        .execute(pool)
+        .await?;
+    let bucket_count = |ts: i64| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT transfers_count FROM network_metrics_buckets
+                 WHERE bucket_start <= to_timestamp($1::double precision / 1000.0)
+                   AND bucket_end > to_timestamp($1::double precision / 1000.0)",
+            )
+            .bind(ts)
+            .fetch_one(&pool)
+            .await
+        }
+    };
+    let before_backfill = bucket_count(1004).await?;
+    ensure!(
+        store.backfill_transfer_intents().await? == 1,
+        "backfill should restore the missing source-derived transfer"
+    );
+    let after_backfill = bucket_count(1004).await?;
+    ensure!(
+        after_backfill == before_backfill + 1,
+        "backfill must reconcile existing metric buckets: before={before_backfill}, after={after_backfill}"
+    );
+    sqlx::query("SELECT public.refresh_network_metrics_buckets(1, 300)")
+        .execute(pool)
+        .await?;
+    ensure!(
+        bucket_count(1004).await? == after_backfill,
+        "incremental refresh must preserve reconciled bucket counts"
+    );
+    let backfilled: (String, String, String) = sqlx::query_as(
+        "SELECT status,amount_dust::text,amount_asi::text FROM transfers WHERE deploy_id='uit-valid'",
+    )
+    .fetch_one(pool)
+    .await?;
+    ensure!(
+        backfilled == ("unverified".into(), "100000000000000000000".into(), scaled),
+        "unexpected backfilled row: {backfilled:?}"
+    );
+    ensure!(
+        store.backfill_transfer_intents().await? == 0,
+        "backfill must be idempotent"
+    );
+
+    let repair = Store::new(pool.clone(), 8, 0);
+    let replay_term = super::intents::template(super::intents::SDK, from, &to, "42");
+    let replay = block(
+        "replayed",
+        6,
+        &["root"],
+        vec![json!({"sig":"uit-replayed","deployer":pk,"term":replay_term})],
+    );
+    store
+        .clone()
+        .with_transfer_extraction(false)
+        .index_block(&replay, None, &HashSet::new())
+        .await?;
+    let replay_wire = report("replayed", "uit-replayed", vec![call(), response(true)]);
+    repair
+        .repair_block(&replay, Some(&replay_wire), &HashSet::new())
+        .await?;
+    let replayed_status: Vec<String> =
+        sqlx::query_scalar("SELECT status FROM transfers WHERE deploy_id='uit-replayed'")
+            .fetch_all(pool)
+            .await?;
+    ensure!(
+        replayed_status == ["success"],
+        "repair must replace an unverified row with a confirmed transfer"
+    );
+
+    let rejected_term = super::intents::template(super::intents::SDK, from, &to, "43");
+    let rejected = block(
+        "rejected",
+        7,
+        &["root"],
+        vec![json!({"sig":"uit-rejected","deployer":pk,"term":rejected_term})],
+    );
+    store
+        .clone()
+        .with_transfer_extraction(false)
+        .index_block(&rejected, None, &HashSet::new())
+        .await?;
+    let rejected_wire = report("rejected", "uit-rejected", vec![call(), response(false)]);
+    repair
+        .repair_block(&rejected, Some(&rejected_wire), &HashSet::new())
+        .await?;
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM transfers WHERE deploy_id='uit-rejected'")
+            .fetch_one(pool)
+            .await?;
+    let calls: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM native_transfer_calls WHERE deploy_id='uit-rejected'",
+    )
+    .fetch_one(pool)
+    .await?;
+    ensure!(
+        remaining == 0 && calls == 1,
+        "a rejected replay must remove the fallback row while retaining the call observation"
+    );
     Ok(())
 }
 

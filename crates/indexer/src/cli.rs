@@ -1,7 +1,7 @@
 use crate::migrate::Action;
 use anyhow::{Context, Result, bail, ensure};
 
-pub const USAGE: &str = "asi-chain-indexer [--start-from HEIGHT] | --healthcheck | migrate status|upgrade|baseline | reindex-transfers | backfill-finality [--from-height H] [--to-height H] [--batch-size N] [--dry-run]";
+pub const USAGE: &str = "asi-chain-indexer [--start-from HEIGHT] | --healthcheck | migrate status|upgrade|baseline | reindex-transfers | backfill-transfer-intents | backfill-finality [--from-height H] [--to-height H] [--batch-size N] [--dry-run]";
 
 #[derive(Debug, PartialEq)]
 pub enum Command {
@@ -10,6 +10,7 @@ pub enum Command {
     Help,
     Migrate(Action),
     Repair,
+    BackfillIntents,
     Finality {
         from: i64,
         to: Option<i64>,
@@ -47,6 +48,7 @@ pub fn command(mut args: impl Iterator<Item = String>) -> Result<Command> {
             Command::Migrate(action)
         }
         "reindex-transfers" => Command::Repair,
+        "backfill-transfer-intents" => Command::BackfillIntents,
         "backfill-finality" => {
             let (mut from, mut to, mut batch, mut dry_run) = (0, None, 16, false);
             while let Some(opt) = args.next() {
@@ -104,6 +106,10 @@ mod tests {
         assert_eq!(
             parse("migrate baseline").unwrap(),
             Command::Migrate(Action::Baseline)
+        );
+        assert_eq!(
+            parse("backfill-transfer-intents").unwrap(),
+            Command::BackfillIntents
         );
         assert!(parse("migrate").is_err());
         assert!(parse("migrate rollback").is_err());

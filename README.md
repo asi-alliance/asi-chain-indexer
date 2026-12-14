@@ -114,6 +114,7 @@ asi-chain-indexer migrate status                   # schema version and pending 
 asi-chain-indexer migrate upgrade                  # apply pending migrations
 asi-chain-indexer migrate baseline                 # adopt the baseline schema
 asi-chain-indexer reindex-transfers                # repair native transfer history
+asi-chain-indexer backfill-transfer-intents        # fill unverified source-derived transfers locally
 asi-chain-indexer backfill-finality --from-height 0 --to-height 1000 --dry-run
 asi-chain-indexer --healthcheck                    # container health probe
 ```
@@ -145,7 +146,7 @@ and constraint. The settings operators change first:
 | `NODE_PROTOCOL_PROFILE` | `uint256` | `uint256` or `classic` wire profile |
 | `NATIVE_TOKEN_DECIMALS` | `18` | Checked against the observer at startup |
 | `START_FROM_BLOCK` | `0` | First height on a fresh database |
-| `ENABLE_ASI_TRANSFER_EXTRACTION` | `true` | Derive native transfers from replay reports |
+| `ENABLE_ASI_TRANSFER_EXTRACTION` | `true` | Derive confirmed native transfers from replay reports; when `false`, store source-derived `unverified` transfers instead |
 | `MONITORING_PORT` | `9090` | Read API and metrics listener |
 
 Migration commands also read `MIGRATION_STATEMENT_TIMEOUT_SECONDS` (default
@@ -166,13 +167,37 @@ Migration commands also read `MIGRATION_STATEMENT_TIMEOUT_SECONDS` (default
 | `GET /api/deployments` | Paginated deployments, filterable by deployer and error flag |
 | `GET /api/deployments/search?q=` | Deployment search |
 | `GET /api/deployments/{id}` | Deployment by identifier |
-| `GET /api/transfers` | Paginated successful native transfers |
+| `GET /api/transfers` | Paginated transfers, including unverified source-derived requests |
 | `GET /api/validators` | Current validator set |
 | `GET /api/address/{address}` | Balance for a vault address |
 | `GET /api/address/{address}/transfers` | Transfer history for a vault address |
 
 Pages use `page` (from 1) and `limit` (maximum 100). Amounts and integers above
 JavaScript's safe range are serialized as strings.
+
+### Unverified transfers
+
+When `ENABLE_ASI_TRANSFER_EXTRACTION=false`, the writer does not fetch or decode
+replay reports for indexing. It still parses standard single-transfer terms from
+the Rust client and Wallet SDK (Rust profile, up to 8 KiB) using the block's
+recorded precision (18 decimals on Rust nodes) and stores matching requests in
+the existing `transfers` table with `status='unverified'` and exact amounts. The
+sender must match the deployer; errored deploys and malformed or unsupported
+terms are skipped. This needs no extra node requests.
+
+Unverified rows are immediately available through the existing `/api/transfers`
+endpoint and Hasura `transfers` queries (including Explorer), which should show
+them as unverified rather than as confirmed movements. Balances and confirmed
+history remain based on finalized ledger state. When replay extraction is
+enabled, confirmed transfers keep `status='success'`; `reindex-transfers`
+replaces an unverified row when it confirms the corresponding movement.
+`network_metrics_buckets.transfers_count` counts unverified rows as well.
+
+For history already indexed while fallback storage was unavailable, run
+`asi-chain-indexer backfill-transfer-intents` once with the writer stopped. It
+reads stored deployment terms and blocks only, makes no node requests, is
+idempotent, and reconciles already materialized metrics buckets that overlap the
+backfilled timestamps.
 
 ## Operations
 
@@ -194,7 +219,8 @@ feed only when maintenance runs, by default every 60 seconds.
 batches and supports `--dry-run`. `reindex-transfers` rebuilds native transfer
 history atomically per block, preserves recorded precision and canonical deploy
 owners, and clears the upstream repair marker only after the whole pass succeeds.
-Stop the writer first.
+`backfill-transfer-intents` fills unverified source-derived transfers from stored
+terms without contacting an observer. Stop the writer first for both commands.
 
 **Schema.** The service validates the tables, views, column types, numeric
 capacity, rollup key and peak-TPS functions it uses. An incompatible database names
@@ -227,8 +253,9 @@ for the refresh model and timeouts.
 | `process_resident_memory_bytes` | Current resident memory of the Linux service process |
 
 Catch-up throughput and chain TPS are different measurements: deployments are
-counted by their containing block timestamps, while successful transfers are
-counted per movement.
+counted by their containing block timestamps, while transfer rows include
+confirmed movements and source-derived `unverified` requests when extraction is
+disabled.
 
 ## Compatibility
 
