@@ -76,7 +76,7 @@ fn raw_amount(v: &Value) -> Result<String> {
     unsigned(&s)?;
     Ok(s)
 }
-fn human(raw: &str, decimals: i32) -> Result<String> {
+pub(crate) fn human(raw: &str, decimals: i32) -> Result<String> {
     ensure!((0..=77).contains(&decimals), "invalid token precision");
     unsigned(raw)?;
     if decimals == 0 {

@@ -167,12 +167,38 @@ Migration commands also read `MIGRATION_STATEMENT_TIMEOUT_SECONDS` (default
 | `GET /api/deployments/search?q=` | Deployment search |
 | `GET /api/deployments/{id}` | Deployment by identifier |
 | `GET /api/transfers` | Paginated successful native transfers |
+| `GET /api/transfer-intents` | [Unverified transfer requests](#transfer-intents) from stored deploy source |
 | `GET /api/validators` | Current validator set |
 | `GET /api/address/{address}` | Balance for a vault address |
 | `GET /api/address/{address}/transfers` | Transfer history for a vault address |
 
-Pages use `page` (from 1) and `limit` (maximum 100). Amounts and integers above
-JavaScript's safe range are serialized as strings.
+Except for the cursor below, pages use `page` (from 1) and `limit` (maximum
+100). Amounts and integers above JavaScript's safe range are serialized as strings.
+
+### Transfer intents
+
+`GET /api/transfer-intents?limit=20` reads already indexed deploys even when
+`ENABLE_ASI_TRANSFER_EXTRACTION=false`. It makes no node requests and needs no
+backfill. A finalized block can contain a rejected vault transfer. Show these
+requests separately as **unverified**, and use `/api/transfers` for actual
+movements, totals and accounting.
+
+The response contains `intents` and `next_cursor`. Each intent has
+`verification: "unverified"`, `deploy_id`, `timestamp`, `block_number`,
+`block_hash`, `block_finalization_status`, `from_address`, `to_address`,
+`requested_amount_dust`, `requested_amount_asi` and `token_decimals`. Both
+amounts are exact strings using the block's recorded precision.
+
+The query pages through candidate deploys in descending block number and deploy
+ID order. Pass the URL-encoded `next_cursor` as `before` until it is `null`.
+`limit` bounds candidates (default 20, maximum 100). A page can be empty and
+still have a cursor. Only standard single-transfer terms from the Rust client
+and Wallet SDK, up to 8 KiB, qualify. The sender must match the deployer.
+The endpoint skips errored deploys and those already represented by a replay
+call or a transfer. Refresh from the first page after replay or repair.
+
+Consumers using a reverse proxy must expose this GET route explicitly.
+The existing Hasura tables and successful transfer history are unchanged.
 
 ## Operations
 

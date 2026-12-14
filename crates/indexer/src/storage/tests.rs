@@ -393,6 +393,7 @@ async fn exercise(pool: &PgPool) -> Result<()> {
             .await?;
     ensure!(decimals == 18);
     check_repair_projection(pool, &store, &repair).await?;
+    crate::api::check_intents(pool, &store, PK, ADDR).await?;
     Ok(())
 }
 

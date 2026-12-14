@@ -51,7 +51,7 @@ impl Params {
 
 // PostgreSQL returns NUMERIC fields as text in the projections below. Apply
 // the same safe integer rule as the Python API to the remaining bigint fields.
-fn safe_integers(value: &mut Value) {
+pub(super) fn safe_integers(value: &mut Value) {
     const LIMIT: i64 = (1_i64 << 53) - 1;
     match value {
         Value::Array(values) => values.iter_mut().for_each(safe_integers),
