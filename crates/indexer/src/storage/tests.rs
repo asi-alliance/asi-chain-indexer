@@ -393,7 +393,113 @@ async fn exercise(pool: &PgPool) -> Result<()> {
             .await?;
     ensure!(decimals == 18);
     check_repair_projection(pool, &store, &repair).await?;
-    crate::api::check_intents(pool, &store, PK, ADDR).await?;
+    check_unverified_transfers(pool, &store, PK, ADDR).await?;
+    Ok(())
+}
+
+async fn check_unverified_transfers(
+    pool: &PgPool,
+    store: &Store,
+    pk: &str,
+    from: &str,
+) -> Result<()> {
+    let to = asi_address(&"02".repeat(64));
+    let term =
+        super::intents::template(super::intents::CLIENT, from, &to, "100000000000000000000n");
+    let body = block(
+        "intents",
+        4,
+        &["root"],
+        vec![
+            json!({"sig":"uit-errored","deployer":pk,"term":term,"errored":true}),
+            json!({"sig":"uit-invalid","deployer":pk,"term":format!("{term} | Nil")}),
+            json!({"sig":"uit-valid","deployer":pk,"term":term}),
+        ],
+    );
+    let outcome = store
+        .clone()
+        .with_transfer_extraction(false)
+        .index_block(&body, None, &HashSet::new())
+        .await?;
+    ensure!(outcome.transfers == 1, "fallback transfer count");
+    let scaled = format!("100.000000000000000000{}", "0".repeat(77 - 18));
+    let row: (String, String, String, String, String, i32, i64) = sqlx::query_as(
+        "SELECT status,from_address,to_address,amount_dust::text,amount_asi::text,
+                token_decimals,timestamp
+         FROM transfers WHERE deploy_id='uit-valid'",
+    )
+    .fetch_one(pool)
+    .await?;
+    ensure!(
+        row.0 == "unverified"
+            && row.1 == from
+            && row.2 == to
+            && row.3 == "100000000000000000000"
+            && row.4 == scaled
+            && row.5 == 18
+            && row.6 == 1004,
+        "unexpected fallback transfer row: {row:?}"
+    );
+    let matches_block_time: bool = sqlx::query_scalar(
+        "SELECT created_at = (to_timestamp(timestamp::double precision / 1000.0) AT TIME ZONE 'UTC')
+         FROM transfers WHERE deploy_id='uit-valid'",
+    )
+    .fetch_one(pool)
+    .await?;
+    ensure!(
+        matches_block_time,
+        "fallback created_at must use block time"
+    );
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM transfers WHERE block_hash='intents'")
+            .fetch_one(pool)
+            .await?;
+    ensure!(
+        count == 1,
+        "errored and malformed terms must not create rows"
+    );
+
+    let sdk_term = super::intents::template(super::intents::SDK, from, &to, "42");
+    let confirmed = block(
+        "confirmed",
+        5,
+        &["root"],
+        vec![json!({"sig":"uit-confirmed","deployer":pk,"term":sdk_term})],
+    );
+    let wire = report("confirmed", "uit-confirmed", vec![call(), response(true)]);
+    let outcome = store
+        .index_block(&confirmed, Some(&wire), &HashSet::new())
+        .await?;
+    ensure!(outcome.transfers == 1);
+    let confirmed: Vec<String> =
+        sqlx::query_scalar("SELECT status FROM transfers WHERE deploy_id='uit-confirmed'")
+            .fetch_all(pool)
+            .await?;
+    ensure!(
+        confirmed == ["success"],
+        "replay extraction must not store an unverified fallback"
+    );
+
+    sqlx::query("DELETE FROM transfers WHERE deploy_id='uit-valid'")
+        .execute(pool)
+        .await?;
+    ensure!(
+        store.backfill_transfer_intents().await? == 1,
+        "backfill should restore the missing source-derived transfer"
+    );
+    let backfilled: (String, String, String) = sqlx::query_as(
+        "SELECT status,amount_dust::text,amount_asi::text FROM transfers WHERE deploy_id='uit-valid'",
+    )
+    .fetch_one(pool)
+    .await?;
+    ensure!(
+        backfilled == ("unverified".into(), "100000000000000000000".into(), scaled),
+        "unexpected backfilled row: {backfilled:?}"
+    );
+    ensure!(
+        store.backfill_transfer_intents().await? == 0,
+        "backfill must be idempotent"
+    );
     Ok(())
 }
 

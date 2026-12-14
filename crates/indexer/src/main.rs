@@ -148,6 +148,15 @@ async fn run(command: cli::Command, alerts: alerts::Alerts) -> Result<()> {
     schema::validate(&mut lock).await?;
     let db = storage::Store::new(pool.clone(), cfg.decimals as i32, cfg.start)
         .with_transfer_extraction(cfg.transfers);
+    if command == cli::Command::BackfillIntents {
+        let result = tokio::select! {
+            result = db.backfill_transfer_intents() => result.map(|transfers| {
+                tracing::info!(transfers, "unverified transfer backfill complete");
+            }),
+            lost = watch_writer(lock) => lost,
+        };
+        return result;
+    }
     alerts.attach_store(db.clone());
     ensure!(
         !matches!(command, cli::Command::Serve(_))

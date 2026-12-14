@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- When `ENABLE_ASI_TRANSFER_EXTRACTION=false`, standard Rust client and Wallet
+  SDK single-transfer terms are stored in the existing `transfers` table with
+  `status='unverified'`, exact amounts and block timestamps, without replay
+  requests. Existing `/api/transfers` and Hasura queries expose them.
+- `backfill-transfer-intents` fills `unverified` transfers for already indexed
+  deployments from stored terms without contacting an observer. It is
+  idempotent and requires the writer lock.
+
 ### Performance
 
 - `merge_aliases` finds repeated deploys with one grouped pass over

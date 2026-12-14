@@ -1,9 +1,5 @@
-mod intents;
 mod reads;
 mod status;
-
-#[cfg(test)]
-pub(crate) use intents::tests::check_intents;
 
 use crate::{
     config::{self, Config},
@@ -173,7 +169,6 @@ pub fn router(
         .route("/api/deployments/search", get(reads::search_deployments))
         .route("/api/deployments/{deploy_id}", get(reads::deployment))
         .route("/api/transfers", get(reads::transfers))
-        .route("/api/transfer-intents", get(intents::list))
         .route("/api/validators", get(reads::validators))
         .route("/api/stats/network", get(status::network))
         .route("/api/address/{address}", get(balance))

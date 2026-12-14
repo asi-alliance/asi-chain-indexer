@@ -45,7 +45,8 @@ Migration commands (`migrate status|upgrade|baseline`) require an explicit
 
 The writer takes a PostgreSQL session advisory lock (`14852,703`). A second
 writer on the same database is rejected, including one started for
-`reindex-transfers`. `backfill-finality` does not take the writer lock.
+`reindex-transfers` or `backfill-transfer-intents`. `backfill-finality` does not
+take the writer lock.
 
 ## Network metrics rollup
 
@@ -74,7 +75,7 @@ container start before `crond` schedules it every three minutes.
 | `ANCESTOR_RECOVERY_STEPS` | `64` | Maximum ancestors walked by a single recovery pass |
 | `FINALITY_RECENT_HEIGHTS` | `64` | Recent window for the finality sweep |
 | `MAINTENANCE_INTERVAL` | `60` | Validator, epoch and consensus refresh cadence while the cursor is idle |
-| `ENABLE_ASI_TRANSFER_EXTRACTION` | `true` | Derive native transfers from replay reports. Startup is refused while the upstream `native_transfer_backfill_required` marker is set |
+| `ENABLE_ASI_TRANSFER_EXTRACTION` | `true` | Derive confirmed native transfers from replay reports. When `false`, store source-derived `unverified` transfers from standard client terms without replay requests. Startup is refused while the upstream `native_transfer_backfill_required` marker is set |
 | `PENDING_DEPLOYS_NODES` | empty | Validator HTTP endpoints (`host:port`, comma-separated) whose deploy buffers form the pending view. Empty disables the poll |
 | `PENDING_DEPLOYS_INTERVAL` | `1` | Pending poll interval (maximum 10 when nodes are configured) |
 | `PENDING_DEPLOYS_TIMEOUT` | `0.5` | Pending poll request timeout; must not exceed the interval |
