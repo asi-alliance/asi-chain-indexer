@@ -193,6 +193,30 @@ pub(super) async fn store_terms(
     insert_rows(db, &rows).await
 }
 
+async fn reconcile_buckets(db: &mut PgConnection, rows: &[Value]) -> Result<()> {
+    for batch in rows.chunks(512) {
+        sqlx::query(
+            r#"UPDATE network_metrics_buckets b
+            SET transfers_count = (
+                SELECT count(*) FROM transfers t
+                WHERE t.timestamp >= floor(extract(epoch FROM b.bucket_start) * 1000)::bigint
+                  AND t.timestamp < floor(extract(epoch FROM b.bucket_end) * 1000)::bigint
+            )
+            WHERE b.bucket_start IN (
+                SELECT DISTINCT b2.bucket_start
+                FROM jsonb_to_recordset($1) r(ts bigint)
+                JOIN network_metrics_buckets b2
+                  ON r.ts >= floor(extract(epoch FROM b2.bucket_start) * 1000)::bigint
+                 AND r.ts < floor(extract(epoch FROM b2.bucket_end) * 1000)::bigint
+            )"#,
+        )
+        .bind(sqlx::types::Json(batch))
+        .execute(&mut *db)
+        .await?;
+    }
+    Ok(())
+}
+
 type BackfillRow = (String, String, i64, String, String, String, i32, i64);
 
 impl Store {
@@ -242,7 +266,16 @@ impl Store {
             }
             if !out.is_empty() {
                 let mut tx = self.pool.begin().await?;
-                changed += insert_rows(&mut tx, &out).await?;
+                // Serialize with refresh_network_metrics_buckets so a concurrent
+                // rollup cannot overwrite the reconciled counts.
+                sqlx::query("SELECT pg_advisory_xact_lock(14852, 705)")
+                    .execute(&mut *tx)
+                    .await?;
+                let inserted = insert_rows(&mut tx, &out).await?;
+                if inserted > 0 {
+                    reconcile_buckets(&mut tx, &out).await?;
+                    changed += inserted;
+                }
                 tx.commit().await?;
             }
         }

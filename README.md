@@ -195,8 +195,9 @@ replaces an unverified row when it confirms the corresponding movement.
 
 For history already indexed while fallback storage was unavailable, run
 `asi-chain-indexer backfill-transfer-intents` once with the writer stopped. It
-reads stored deployment terms and blocks only, makes no node requests, and is
-idempotent.
+reads stored deployment terms and blocks only, makes no node requests, is
+idempotent, and reconciles already materialized metrics buckets that overlap the
+backfilled timestamps.
 
 ## Operations
 

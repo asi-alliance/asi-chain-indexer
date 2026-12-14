@@ -14,7 +14,8 @@ All notable changes to this project are documented here. The format follows
   requests. Existing `/api/transfers` and Hasura queries expose them.
 - `backfill-transfer-intents` fills `unverified` transfers for already indexed
   deployments from stored terms without contacting an observer. It is
-  idempotent and requires the writer lock.
+  idempotent, requires the writer lock, and reconciles already materialized
+  metrics buckets for the affected timestamps.
 
 ### Performance
 
