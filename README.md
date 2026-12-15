@@ -9,14 +9,6 @@ A standalone Indexer for ASI Chain observers. One binary reads blocks, deploys
 and execution reports over gRPC and HTTP, commits them to the ASI Chain Indexer
 PostgreSQL schema in order, and serves the read API and Prometheus metrics.
 
-It is the Rust implementation extracted from
-[asi-chain-indexer#75](https://github.com/asi-alliance/asi-chain-indexer/pull/75)
-and the canonical home of the Indexer schema baseline and its forward migrations.
-The Python Indexer in
-[asi-alliance/asi-chain-indexer](https://github.com/asi-alliance/asi-chain-indexer)
-remains the reference implementation; its historical Alembic chain, Hasura
-metadata and the parity benchmark harness stay there.
-
 ## Why this service
 
 On a deterministic backlog of **1,000 deployments carrying 50,000 successful
