@@ -1,16 +1,16 @@
--- Recompute the newest network metrics bucket on every refresh.
+-- Recompute the network metrics lookback on every refresh.
 --
 -- The previous revision advanced v_range_start to max(bucket_end) on every
 -- run. When max(timestamp) first entered a new bucket, it inserted that bucket
 -- while only a prefix of its rows existed, then skipped over the bucket on the
 -- next run. Rows indexed later into that bucket were never counted.
 --
--- Resume at the newest existing bucket_start instead so the current trailing
--- bucket is upserted on every run until it is complete. Once max(timestamp)
--- crosses its end, the same query recomputes the completed bucket and creates
--- the next trailing bucket. The bucket-generation bound also omits the empty
--- bucket that previously started at v_range_end when the span was an exact
--- multiple of the bucket width.
+-- Recompute every bucket in the configured lookback window instead, aligned
+-- to the existing bucket grid. This also catches late rows whose timestamps
+-- belong to an older materialized bucket (non-monotonic ingestion and DAG
+-- siblings). The bucket-generation bound still omits the empty bucket that
+-- previously started at v_range_end when the span was an exact multiple of
+-- the bucket width.
 
 CREATE OR REPLACE FUNCTION public.refresh_network_metrics_buckets(
     p_lookback_hours integer DEFAULT 720,
@@ -19,13 +19,13 @@ CREATE OR REPLACE FUNCTION public.refresh_network_metrics_buckets(
     LANGUAGE plpgsql
     AS $$
 DECLARE
-    v_max_ms       bigint;
-    v_range_end    timestamptz;
-    v_range_start  timestamptz;
-    v_latest_start timestamptz;
-    v_start_ms     bigint;
-    v_end_ms       bigint;
-    v_bucket_ms    bigint;
+    v_max_ms      bigint;
+    v_range_end   timestamptz;
+    v_range_start timestamptz;
+    v_first_start timestamptz;
+    v_start_ms    bigint;
+    v_end_ms      bigint;
+    v_bucket_ms   bigint;
 BEGIN
     IF p_lookback_hours IS NULL OR p_lookback_hours < 0 OR p_lookback_hours > 87600 THEN
         RAISE EXCEPTION 'p_lookback_hours must be between 0 and 87600';
@@ -53,17 +53,16 @@ BEGIN
     v_range_end := to_timestamp(v_max_ms / 1000.0) + interval '1 second';
     v_range_start := v_range_end - make_interval(hours => p_lookback_hours);
 
-    -- Recompute the newest existing bucket inside the window. Do not advance
-    -- to max(bucket_end): that skipped the bucket that was still receiving
-    -- rows. With an empty table this starts the lookback backfill.
-    SELECT max(bucket_start)
-    INTO v_latest_start
+    -- Keep the existing bucket phase while recomputing the full lookback.
+    -- With an empty table this starts the lookback backfill.
+    SELECT min(bucket_start)
+    INTO v_first_start
     FROM public.network_metrics_buckets
-    WHERE bucket_end > v_range_start
+    WHERE bucket_start >= v_range_start
       AND bucket_start < v_range_end;
 
-    IF v_latest_start IS NOT NULL THEN
-        v_range_start := GREATEST(v_range_start, v_latest_start);
+    IF v_first_start IS NOT NULL THEN
+        v_range_start := v_first_start;
     END IF;
 
     IF v_range_start >= v_range_end THEN
@@ -135,4 +134,4 @@ END;
 $$;
 
 COMMENT ON FUNCTION public.refresh_network_metrics_buckets(integer, integer)
-    IS 'Single-pass incremental rollup that re-upserts the trailing bucket; advisory-locked and index-friendly.';
+    IS 'Single-pass lookback rollup that re-upserts every bucket in the window; advisory-locked and index-friendly.';

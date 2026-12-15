@@ -828,6 +828,57 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires INDEXER_STORAGE_TEST_ADMIN_URL for a local PostgreSQL role with CREATEDB"]
+    async fn metrics_refresh_recounts_late_rows_in_older_buckets() -> Result<()> {
+        let (admin, name) = disposable().await?;
+        let run = async {
+            let mut connection = connection(&name).await?;
+            upgrade(&mut connection).await?;
+            let base = chrono::Utc::now().timestamp_millis();
+
+            // Materialize buckets spanning several five-minute windows.
+            insert_metrics_row(&mut connection, "late", 1, base).await?;
+            insert_metrics_row(&mut connection, "late", 2, base + 620_000).await?;
+            sqlx::query("SELECT public.refresh_network_metrics_buckets(1, 300)")
+                .execute(&mut connection)
+                .await?;
+
+            // A later insert carries an older timestamp, as when a DAG sibling
+            // is ingested after newer heights. Its materialized bucket must be
+            // recounted even though the trailing bucket is not affected.
+            insert_metrics_row(&mut connection, "late", 3, base + 500).await?;
+            sqlx::query("SELECT public.refresh_network_metrics_buckets(1, 300)")
+                .execute(&mut connection)
+                .await?;
+
+            let older: (i64, i64) = sqlx::query_as(
+                "SELECT deployments_count, transfers_count \
+                 FROM public.network_metrics_buckets \
+                 WHERE bucket_start <= to_timestamp($1::double precision / 1000.0) \
+                   AND bucket_end > to_timestamp($1::double precision / 1000.0)",
+            )
+            .bind(base + 500)
+            .fetch_one(&mut connection)
+            .await?;
+            ensure!(
+                older == (2, 2),
+                "late row must be counted in its older bucket: {older:?}"
+            );
+            let sum: (i64, i64) = sqlx::query_as(
+                "SELECT COALESCE(sum(deployments_count), 0)::bigint, \
+                 COALESCE(sum(transfers_count), 0)::bigint FROM public.network_metrics_buckets",
+            )
+            .fetch_one(&mut connection)
+            .await?;
+            ensure!(sum == (3, 3), "all rows must be counted once: {sum:?}");
+            Ok(())
+        }
+        .await;
+        drop_database(&admin, &name).await;
+        run
+    }
+
+    #[tokio::test]
+    #[ignore = "requires INDEXER_STORAGE_TEST_ADMIN_URL for a local PostgreSQL role with CREATEDB"]
     async fn concurrent_migrate_commands_are_rejected() -> Result<()> {
         let (admin, name) = disposable().await?;
         let run = async {

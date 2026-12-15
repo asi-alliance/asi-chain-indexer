@@ -63,10 +63,11 @@ writer process.
 
 The script also accepts `PGCONNECT_TIMEOUT` (default `5`) and runs once at
 container start before `crond` schedules it every three minutes. The bucket
-refresh re-upserts the newest existing 300-second bucket on every run so late
-rows are counted in the live tail; existing historical buckets can be rebuilt
-from raw tables with `scripts/rebuild-network-metrics-buckets.sh` (dry run by
-default; see [migrations](../migrations/README.md#rebuilding-existing-buckets)).
+refresh recomputes the configured lookback window on every run, aligned to the
+existing 300-second bucket grid, so late rows in older buckets and the live tail
+are counted; existing historical buckets can be rebuilt from raw tables with
+`scripts/rebuild-network-metrics-buckets.sh` (dry run by default; see
+[migrations](../migrations/README.md#rebuilding-existing-buckets)).
 
 ## Sync and recovery
 
