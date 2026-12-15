@@ -14,11 +14,15 @@ use std::collections::BTreeMap;
 const BASELINE_SQL: &str = include_str!("../../../migrations/20261212000000_baseline.sql");
 const METRICS_SQL: &str =
     include_str!("../../../migrations/20261212120000_optimize_network_metrics_refresh.sql");
+const METRICS_TAIL_SQL: &str =
+    include_str!("../../../migrations/20261215010000_fix_network_metrics_tail.sql");
 
 /// The schema level every released database starts from.
 pub const BASELINE_VERSION: i64 = 20_261_212_000_000;
 /// Single-pass network metrics rollup refresh.
 pub const METRICS_VERSION: i64 = 20_261_212_120_000;
+/// Recompute the trailing network metrics bucket on each refresh.
+pub const METRICS_TAIL_VERSION: i64 = 20_261_215_010_000;
 
 /// One baseline plus forward revisions. The list is explicit so the binary
 /// embeds exactly what it ships without pulling the sqlx macro stack.
@@ -41,6 +45,13 @@ pub(crate) fn migrator() -> Migrator {
                 Cow::Borrowed(METRICS_SQL),
                 false,
             ),
+            Migration::new(
+                METRICS_TAIL_VERSION,
+                Cow::Borrowed("fix network metrics tail"),
+                MigrationType::Simple,
+                Cow::Borrowed(METRICS_TAIL_SQL),
+                false,
+            ),
         ]),
         ignore_missing: false,
         locking: true,
@@ -52,6 +63,25 @@ pub(crate) fn migrator() -> Migrator {
 fn baseline_migrator() -> Migrator {
     Migrator {
         migrations: Cow::Owned(vec![baseline_migration().expect("embedded baseline")]),
+        ignore_missing: false,
+        locking: true,
+        no_tx: false,
+    }
+}
+
+#[cfg(test)]
+fn previous_migrator() -> Migrator {
+    Migrator {
+        migrations: Cow::Owned(vec![
+            baseline_migration().expect("embedded baseline"),
+            Migration::new(
+                METRICS_VERSION,
+                Cow::Borrowed("optimize network metrics refresh"),
+                MigrationType::Simple,
+                Cow::Borrowed(METRICS_SQL),
+                false,
+            ),
+        ]),
         ignore_missing: false,
         locking: true,
         no_tx: false,
@@ -361,7 +391,10 @@ mod tests {
     use super::*;
     use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
     use std::str::FromStr;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    static NEXT_TEST_DB: AtomicU64 = AtomicU64::new(0);
 
     async fn disposable() -> Result<(PgPool, String)> {
         let url = std::env::var("INDEXER_STORAGE_TEST_ADMIN_URL")?;
@@ -376,9 +409,10 @@ mod tests {
             .connect_with(options.clone())
             .await?;
         let name = format!(
-            "indexer_migrate_test_{}_{}",
+            "indexer_migrate_test_{}_{}_{}",
             std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),
+            NEXT_TEST_DB.fetch_add(1, Ordering::Relaxed)
         );
         sqlx::query(&format!("CREATE DATABASE {name}"))
             .execute(&admin)
@@ -401,6 +435,48 @@ mod tests {
             .await;
     }
 
+    async fn insert_metrics_row(
+        connection: &mut PgConnection,
+        prefix: &str,
+        height: i64,
+        timestamp: i64,
+    ) -> Result<()> {
+        let hash = format!("{prefix}-block-{height}");
+        let deploy = format!("{prefix}-deploy-{height}");
+        sqlx::query(
+            "INSERT INTO public.blocks (block_hash, block_number, timestamp, proposer, finalization_status) \
+             VALUES ($1, $2, $3, 'validator', 'finalized')",
+        )
+        .bind(&hash)
+        .bind(height)
+        .bind(timestamp)
+        .execute(&mut *connection)
+        .await?;
+        sqlx::query(
+            "INSERT INTO public.deployments (deploy_id, block_hash, block_number, deployer, \
+             deployer_address, term, timestamp, sig) \
+             VALUES ($1, $2, $3, 'deployer', 'deployer_address', 'Nil', $4, 'sig')",
+        )
+        .bind(&deploy)
+        .bind(&hash)
+        .bind(height)
+        .bind(timestamp)
+        .execute(&mut *connection)
+        .await?;
+        sqlx::query(
+            "INSERT INTO public.transfers (deploy_id, block_hash, block_number, from_address, \
+             to_address, amount_dust, amount_asi, timestamp) \
+             VALUES ($1, $2, $3, 'from', 'to', 1::numeric, 0::numeric, $4)",
+        )
+        .bind(&deploy)
+        .bind(&hash)
+        .bind(height)
+        .bind(timestamp)
+        .execute(&mut *connection)
+        .await?;
+        Ok(())
+    }
+
     #[tokio::test]
     #[ignore = "requires INDEXER_STORAGE_TEST_ADMIN_URL for a local PostgreSQL role with CREATEDB"]
     async fn fresh_upgrade_is_idempotent_and_status_reports_it() -> Result<()> {
@@ -409,10 +485,10 @@ mod tests {
             let mut connection = connection(&name).await?;
             upgrade(&mut connection).await?;
             let status = status(&mut connection).await?;
-            ensure!(status.current == Some(METRICS_VERSION), "{status:?}");
+            ensure!(status.current == Some(METRICS_TAIL_VERSION), "{status:?}");
             ensure!(status.pending.is_empty() && status.modified.is_empty());
             upgrade(&mut connection).await?;
-            ensure!(applied_count(&mut connection).await? == 2);
+            ensure!(applied_count(&mut connection).await? == 3);
             let function: Option<String> = sqlx::query_scalar(
                 "SELECT to_regprocedure('public.refresh_network_metrics_buckets(integer,integer)')::text",
             )
@@ -479,10 +555,13 @@ mod tests {
             baseline(&mut connection).await?;
             let before = status(&mut connection).await?;
             ensure!(before.current == Some(BASELINE_VERSION), "{before:?}");
-            ensure!(before.pending == vec![METRICS_VERSION], "{before:?}");
+            ensure!(
+                before.pending == vec![METRICS_VERSION, METRICS_TAIL_VERSION],
+                "{before:?}"
+            );
             upgrade(&mut connection).await?;
-            ensure!(applied_count(&mut connection).await? == 2);
-            ensure!(status(&mut connection).await?.current == Some(METRICS_VERSION));
+            ensure!(applied_count(&mut connection).await? == 3);
+            ensure!(status(&mut connection).await?.current == Some(METRICS_TAIL_VERSION));
             baseline(&mut connection).await.unwrap_err();
             Ok(())
         }
@@ -553,7 +632,7 @@ mod tests {
                 .await?;
             let status = status(&mut connection).await?;
             ensure!(
-                status.modified == vec![BASELINE_VERSION, METRICS_VERSION],
+                status.modified == vec![BASELINE_VERSION, METRICS_VERSION, METRICS_TAIL_VERSION],
                 "{status:?}"
             );
             let error = upgrade(&mut connection).await.unwrap_err().to_string();
@@ -629,6 +708,168 @@ mod tests {
             .fetch_one(&mut connection)
             .await?;
             ensure!(sums.1 == 3 && sums.2 == 3, "{sums:?}");
+            Ok(())
+        }
+        .await;
+        drop_database(&admin, &name).await;
+        run
+    }
+
+    #[tokio::test]
+    #[ignore = "requires INDEXER_STORAGE_TEST_ADMIN_URL for a local PostgreSQL role with CREATEDB"]
+    async fn upgrade_from_previous_metrics_version_fixes_tail_refresh() -> Result<()> {
+        let (admin, name) = disposable().await?;
+        let run = async {
+            let mut connection = connection(&name).await?;
+            previous_migrator().run(&mut connection).await?;
+            ensure!(applied_count(&mut connection).await? == 2);
+            let base = chrono::Utc::now().timestamp_millis();
+            insert_metrics_row(&mut connection, "upgrade", 1, base).await?;
+            sqlx::query("SELECT public.refresh_network_metrics_buckets(1, 300)")
+                .execute(&mut connection)
+                .await?;
+            insert_metrics_row(&mut connection, "upgrade", 2, base + 2_000).await?;
+            sqlx::query("SELECT public.refresh_network_metrics_buckets(1, 300)")
+                .execute(&mut connection)
+                .await?;
+            let old_sum: (i64, i64) = sqlx::query_as(
+                "SELECT COALESCE(sum(deployments_count), 0)::bigint, \
+                 COALESCE(sum(transfers_count), 0)::bigint FROM public.network_metrics_buckets",
+            )
+            .fetch_one(&mut connection)
+            .await?;
+            ensure!(
+                old_sum == (1, 1),
+                "previous refresh should skip late rows: {old_sum:?}"
+            );
+
+            let pending = status(&mut connection).await?;
+            ensure!(pending.current == Some(METRICS_VERSION), "{pending:?}");
+            ensure!(pending.pending == vec![METRICS_TAIL_VERSION], "{pending:?}");
+            upgrade(&mut connection).await?;
+            let after = status(&mut connection).await?;
+            ensure!(after.current == Some(METRICS_TAIL_VERSION), "{after:?}");
+            ensure!(applied_count(&mut connection).await? == 3);
+
+            sqlx::query("SELECT public.refresh_network_metrics_buckets(1, 300)")
+                .execute(&mut connection)
+                .await?;
+            let new_sum: (i64, i64) = sqlx::query_as(
+                "SELECT COALESCE(sum(deployments_count), 0)::bigint, \
+                 COALESCE(sum(transfers_count), 0)::bigint FROM public.network_metrics_buckets",
+            )
+            .fetch_one(&mut connection)
+            .await?;
+            ensure!(
+                new_sum == (2, 2),
+                "fixed refresh must count late row: {new_sum:?}"
+            );
+            Ok(())
+        }
+        .await;
+        drop_database(&admin, &name).await;
+        run
+    }
+
+    #[tokio::test]
+    #[ignore = "requires INDEXER_STORAGE_TEST_ADMIN_URL for a local PostgreSQL role with CREATEDB"]
+    async fn metrics_refresh_recomputes_the_partial_tail_bucket() -> Result<()> {
+        let (admin, name) = disposable().await?;
+        let run = async {
+            let mut connection = connection(&name).await?;
+            upgrade(&mut connection).await?;
+            let base = chrono::Utc::now().timestamp_millis();
+
+            insert_metrics_row(&mut connection, "tail", 1, base).await?;
+            sqlx::query("SELECT public.refresh_network_metrics_buckets(1, 300)")
+                .execute(&mut connection)
+                .await?;
+
+            // The second row starts the next bucket while max(timestamp) is
+            // still only two seconds into its 300-second window.
+            insert_metrics_row(&mut connection, "tail", 2, base + 2_000).await?;
+            sqlx::query("SELECT public.refresh_network_metrics_buckets(1, 300)")
+                .execute(&mut connection)
+                .await?;
+
+            // The third row lands in that already-materialized bucket. The old
+            // refresh skipped it because max(bucket_end) was past max(timestamp).
+            insert_metrics_row(&mut connection, "tail", 3, base + 62_000).await?;
+            sqlx::query("SELECT public.refresh_network_metrics_buckets(1, 300)")
+                .execute(&mut connection)
+                .await?;
+
+            let tail: (i64, i64, f64) = sqlx::query_as(
+                "SELECT deployments_count, transfers_count, avg_block_time_sec::double precision \
+                 FROM public.network_metrics_buckets \
+                 WHERE bucket_start <= to_timestamp($1::double precision / 1000.0) \
+                   AND bucket_end > to_timestamp($1::double precision / 1000.0)",
+            )
+            .bind(base + 2_000)
+            .fetch_one(&mut connection)
+            .await?;
+            ensure!(
+                tail.0 == 2 && tail.1 == 2 && (tail.2 - 31.0).abs() < 1e-9,
+                "trailing bucket must be recomputed: {tail:?}"
+            );
+            let sum: (i64, i64) = sqlx::query_as(
+                "SELECT COALESCE(sum(deployments_count), 0)::bigint, \
+                 COALESCE(sum(transfers_count), 0)::bigint FROM public.network_metrics_buckets",
+            )
+            .fetch_one(&mut connection)
+            .await?;
+            ensure!(sum == (3, 3), "all rows must be counted once: {sum:?}");
+            Ok(())
+        }
+        .await;
+        drop_database(&admin, &name).await;
+        run
+    }
+
+    #[tokio::test]
+    #[ignore = "requires INDEXER_STORAGE_TEST_ADMIN_URL for a local PostgreSQL role with CREATEDB"]
+    async fn metrics_refresh_recounts_late_rows_in_older_buckets() -> Result<()> {
+        let (admin, name) = disposable().await?;
+        let run = async {
+            let mut connection = connection(&name).await?;
+            upgrade(&mut connection).await?;
+            let base = chrono::Utc::now().timestamp_millis();
+
+            // Materialize buckets spanning several five-minute windows.
+            insert_metrics_row(&mut connection, "late", 1, base).await?;
+            insert_metrics_row(&mut connection, "late", 2, base + 620_000).await?;
+            sqlx::query("SELECT public.refresh_network_metrics_buckets(1, 300)")
+                .execute(&mut connection)
+                .await?;
+
+            // A later insert carries an older timestamp, as when a DAG sibling
+            // is ingested after newer heights. Its materialized bucket must be
+            // recounted even though the trailing bucket is not affected.
+            insert_metrics_row(&mut connection, "late", 3, base + 500).await?;
+            sqlx::query("SELECT public.refresh_network_metrics_buckets(1, 300)")
+                .execute(&mut connection)
+                .await?;
+
+            let older: (i64, i64) = sqlx::query_as(
+                "SELECT deployments_count, transfers_count \
+                 FROM public.network_metrics_buckets \
+                 WHERE bucket_start <= to_timestamp($1::double precision / 1000.0) \
+                   AND bucket_end > to_timestamp($1::double precision / 1000.0)",
+            )
+            .bind(base + 500)
+            .fetch_one(&mut connection)
+            .await?;
+            ensure!(
+                older == (2, 2),
+                "late row must be counted in its older bucket: {older:?}"
+            );
+            let sum: (i64, i64) = sqlx::query_as(
+                "SELECT COALESCE(sum(deployments_count), 0)::bigint, \
+                 COALESCE(sum(transfers_count), 0)::bigint FROM public.network_metrics_buckets",
+            )
+            .fetch_one(&mut connection)
+            .await?;
+            ensure!(sum == (3, 3), "all rows must be counted once: {sum:?}");
             Ok(())
         }
         .await;

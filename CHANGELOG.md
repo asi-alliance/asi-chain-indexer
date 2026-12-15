@@ -17,6 +17,17 @@ All notable changes to this project are documented here. The format follows
   idempotent, requires the writer lock, and reconciles already materialized
   metrics buckets for the affected timestamps.
 
+### Fixed
+
+- `refresh_network_metrics_buckets()` recomputes every bucket in the configured
+  lookback window on each run, aligned to the existing bucket grid. Late rows
+  whose timestamps belong to an older materialized bucket (non-monotonic
+  ingestion and DAG siblings) are counted, and the trailing empty bucket at
+  `v_range_end` is omitted.
+- Added `scripts/rebuild-network-metrics-buckets.sh` and its SQL script for a
+  transactional, advisory-locked dry-run-by-default rebuild of existing
+  `network_metrics_buckets` rows from raw tables.
+
 ### Performance
 
 - `merge_aliases` finds repeated deploys with one grouped pass over
