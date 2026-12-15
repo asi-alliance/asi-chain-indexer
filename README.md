@@ -243,7 +243,10 @@ The `metrics-cron` service refreshes the statistics rollups at startup and every
 three minutes. `network_metrics_buckets` covers thirty days by default and is
 the fast path for the Explorer's statistics query; an empty table falls back to
 a slower raw aggregation. See [migrations](migrations/README.md#network-metrics-rollup)
-for the refresh model and timeouts.
+for the refresh model and timeouts. After upgrading to the trailing-bucket fix,
+existing buckets can be recomputed safely with
+`scripts/rebuild-network-metrics-buckets.sh` (dry run by default; pass
+`--apply` to commit).
 
 | Metric | Measurement |
 | --- | --- |
