@@ -44,6 +44,83 @@ fn response(success: bool) -> Value {
     json!({"Produce":{"channel":{"channel":"result"},"data":{"pars":[expr("ETupleBody",json!({"ps":[expr("GBool",json!(success)),{}]}))]}}})
 }
 
+fn wallet_call() -> Value {
+    let channel = json!({"unforgeables":[{"unf_instance":{"GPrivateBody":{"id":[69]}}}]});
+    let payer = json!({"unforgeables":[{"unf_instance":{"GDeployerIdBody":{"public_key":hex::decode(PK).unwrap()}}}]});
+    let slot = json!({"unforgeables":[{"unf_instance":{"GPrivateBody":{"id":vec![0xab;32]}}}]});
+    let tuple = expr(
+        "ETupleBody",
+        json!({"ps":[payer,slot,expr("GInt",MAX_UINT.parse().unwrap())]}),
+    );
+    json!({"Comm":{"consume":{"channels":[channel]},"produces":[{"data":{"pars":[expr("GString",json!("transfer")),tuple,{"channel":"result"}]}}]}})
+}
+
+#[test]
+fn wallet_calls_require_canary_user_execution() -> Result<()> {
+    use crate::{
+        node::Profile,
+        trace::{Event, decode},
+    };
+    let wire = report("h", "d", vec![wallet_call()]);
+    for profile in [
+        Profile::Classic,
+        Profile::Uint256,
+        Profile::CostAccountedRho,
+    ] {
+        assert!(decode(profile, &wire, "h", &["d"])?[0].events.is_empty());
+    }
+    let parse = |value: &Value| decode(Profile::CaCanary, &serde_json::to_vec(value)?, "h", &["d"]);
+    let mut trace: Value = serde_json::from_slice(&wire)?;
+    let deploy = "/report/deploys/0";
+    trace.pointer_mut(deploy).unwrap()["deployInfo"]["errored"] = json!(true);
+    assert!(parse(&trace)?[0].events.is_empty());
+    trace.pointer_mut(deploy).unwrap()["deployInfo"]["errored"] = json!(false);
+    let phase = "/report/deploys/0/report/0/phase";
+    *trace.pointer_mut(phase).unwrap() = json!("REPORT_PHASE_PRECHARGE");
+    assert!(matches!(
+        parse(&trace)?[0].events.as_slice(),
+        [Event::Fee { .. }]
+    ));
+    *trace.pointer_mut(phase).unwrap() = json!("REPORT_PHASE_UNSPECIFIED");
+    assert!(parse(&trace).is_err());
+    let mut other = wallet_call();
+    let pars = "/Comm/produces/0/data/pars";
+    other.pointer_mut(pars).unwrap()[0] = expr("GString", json!("balance"));
+    let other = report("h", "d", vec![other]);
+    assert!(
+        decode(Profile::CaCanary, &other, "h", &["d"])?[0]
+            .events
+            .is_empty()
+    );
+    let mut broken = wallet_call();
+    broken
+        .pointer_mut(pars)
+        .unwrap()
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    assert!(
+        decode(
+            Profile::CaCanary,
+            &report("h", "d", vec![broken]),
+            "h",
+            &["d"]
+        )
+        .is_err()
+    );
+    let receipt = json!({"type":"block-traces-report","report":{"blockInfo":{"blockHash":"h"},"deploys":[{"deployInfo":{"sig":"d"},"offered":{"settlement":{"amount":42}}}]}});
+    assert!(
+        decode(
+            Profile::CostAccountedRho,
+            &serde_json::to_vec(&receipt)?,
+            "h",
+            &["d"]
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires INDEXER_STORAGE_TEST_ADMIN_URL for a local PostgreSQL role with CREATEDB"]
 async fn postgres_atomicity_and_dag() -> Result<()> {
@@ -394,6 +471,45 @@ async fn exercise(pool: &PgPool) -> Result<()> {
     ensure!(decimals == 18);
     check_repair_projection(pool, &store, &repair).await?;
     check_unverified_transfers(pool, &store, PK, ADDR).await?;
+    check_wallet_transfers(pool, store.with_profile(crate::node::Profile::CaCanary)).await?;
+    Ok(())
+}
+
+async fn check_wallet_transfers(pool: &PgPool, store: Store) -> Result<()> {
+    let allowed = HashSet::new();
+    let first = block("wallet", 1, &["root"], vec![deploy("wallet-start")]);
+    let second = block("answer", 2, &["wallet"], vec![deploy("wallet-end")]);
+    let calls = report(
+        "wallet",
+        "wallet-start",
+        vec![wallet_call(), response(false), wallet_call()],
+    );
+    let result = report("answer", "wallet-end", vec![response(true)]);
+    ensure!(store.index_block(&first, None, &allowed).await.is_err());
+    ensure!(
+        store
+            .index_block(&first, Some(&calls), &allowed)
+            .await?
+            .transfers
+            == 0
+    );
+    ensure!(
+        store
+            .index_block(&second, Some(&result), &allowed)
+            .await?
+            .transfers
+            == 1
+    );
+    store.repair_block(&first, Some(&calls), &allowed).await?;
+    store.repair_block(&second, Some(&result), &allowed).await?;
+    let rows: Vec<(String,String,String)> = sqlx::query_as(
+        "SELECT from_address,to_address,amount_dust::text FROM transfers WHERE deploy_id IN ('wallet-start','wallet-end') AND status='success'"
+    ).fetch_all(pool).await?;
+    let slot = "wallet:a43312cddfa714a0f1d9288c573ecccf75772d0bc558dffbe65acc77bd44547e";
+    ensure!(
+        rows == [(ADDR.to_owned(), slot.to_owned(), MAX_UINT.to_owned())],
+        "unexpected wallet history: {rows:?}"
+    );
     Ok(())
 }
 

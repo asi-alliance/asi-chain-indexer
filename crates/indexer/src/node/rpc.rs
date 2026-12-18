@@ -78,6 +78,10 @@ impl Rpc {
         if self.profile == Profile::Classic && matches!(name, "getBlock" | "lastFinalizedBlock") {
             query.try_set_field_by_name("exactTransferAmounts", Value::Bool(true))?;
         }
+        // The earlier cost-accounted API predates explicit missing-body replies.
+        if name == "getBlocksByHeights" && self.profile != Profile::CostAccountedRho {
+            query.try_set_field_by_name("include_missing", Value::Bool(true))?;
+        }
         let path = format!("/{}/{name}", service.full_name()).parse()?;
         let mut request = Request::new(query);
         request.set_timeout(timeout);
@@ -219,7 +223,7 @@ mod tests {
             let mut light = new("casper.LightBlockInfo");
             light.set_field_by_name("blockHash", Value::String(hash.into()));
             let mut deploy = new("casper.DeployInfo");
-            let price = if self.0 == Profile::Classic {
+            let price = if !self.0.uses_uint256() {
                 Value::I64(123)
             } else {
                 Value::String("123".into())
@@ -239,7 +243,12 @@ mod tests {
 
     #[tokio::test]
     async fn grpc_loopback_sends_profile_specific_request_and_reads_exact_deploy_price() {
-        for (profile, name) in [(Profile::Classic, "classic"), (Profile::Uint256, "uint256")] {
+        for profile in [
+            Profile::Classic,
+            Profile::Uint256,
+            Profile::CostAccountedRho,
+            Profile::CaCanary,
+        ] {
             let app = Router::new().route(
                 "/casper.v1.DeployService/getBlock",
                 post(move |req| async move {
@@ -260,7 +269,7 @@ mod tests {
                 "127.0.0.1",
                 port,
                 port,
-                name,
+                profile,
                 Duration::from_secs(2),
                 1024 * 1024,
             )
@@ -285,7 +294,7 @@ mod tests {
                 "127.0.0.1",
                 port,
                 port,
-                name,
+                profile,
                 Duration::from_secs(5),
                 6 * 1024 * 1024,
             )
@@ -301,7 +310,7 @@ mod tests {
         }
     }
 
-    struct Range;
+    struct Range(Profile);
     impl ServerStreamingService<DynamicMessage> for Range {
         type Response = DynamicMessage;
         type ResponseStream = stream::BoxStream<'static, Result<DynamicMessage, Status>>;
@@ -310,9 +319,11 @@ mod tests {
         fn call(&mut self, req: Request<DynamicMessage>) -> Self::Future {
             let q = req.into_inner();
             assert_eq!(
-                q.get_field_by_name("include_missing").unwrap().as_bool(),
-                Some(true)
+                q.get_field_by_name("include_missing")
+                    .and_then(|v| v.as_bool()),
+                (self.0 != Profile::CostAccountedRho).then_some(true)
             );
+            let profile = self.0;
             let end = q
                 .get_field_by_name("endBlockNumber")
                 .unwrap()
@@ -324,9 +335,7 @@ mod tests {
                         tokio::time::sleep(Duration::from_millis(20)).await;
                     }
                     let new = |name| {
-                        DynamicMessage::new(
-                            Profile::Classic.pool().get_message_by_name(name).unwrap(),
-                        )
+                        DynamicMessage::new(profile.pool().get_message_by_name(name).unwrap())
                     };
                     let mut reply = new("casper.v1.BlockInfoResponse");
                     if end != 3 || height != 2 {
@@ -343,40 +352,46 @@ mod tests {
 
     #[tokio::test]
     async fn partial_or_overdue_range_never_returns_a_truncated_page() {
-        let app = Router::new().route(
-            "/casper.v1.DeployService/getBlocksByHeights",
-            post(|req| async move {
-                let codec = NodeCodec(
-                    Profile::Classic
-                        .pool()
-                        .get_message_by_name("casper.BlocksQueryByHeight")
-                        .unwrap(),
-                );
-                tonic::server::Grpc::new(codec)
-                    .server_streaming(Range, req)
-                    .await
-            }),
-        );
-        let (port, server) = serve(app).await;
-        let client = crate::node::NodeClient::new(
-            "127.0.0.1",
-            port,
-            port,
-            "classic",
-            Duration::from_millis(300),
-            1024 * 1024,
-        )
-        .unwrap();
-        assert_eq!(client.blocks_by_height(1, 2).await.unwrap().blocks.len(), 2);
-        assert!(client.blocks_by_height(1, 3).await.is_err());
-        // Every item arrives within the configured timeout, but the complete
-        // stream exceeds it. A per-item timeout alone would keep this page alive.
-        let late =
-            tokio::time::timeout(Duration::from_secs(2), client.blocks_by_height(1, 300)).await;
-        assert!(
-            late.expect("expected a deadline for the entire range")
-                .is_err()
-        );
-        server.abort();
+        for profile in [
+            Profile::Classic,
+            Profile::CostAccountedRho,
+            Profile::CaCanary,
+        ] {
+            let app = Router::new().route(
+                "/casper.v1.DeployService/getBlocksByHeights",
+                post(move |req| async move {
+                    let codec = NodeCodec(
+                        profile
+                            .pool()
+                            .get_message_by_name("casper.BlocksQueryByHeight")
+                            .unwrap(),
+                    );
+                    tonic::server::Grpc::new(codec)
+                        .server_streaming(Range(profile), req)
+                        .await
+                }),
+            );
+            let (port, server) = serve(app).await;
+            let client = crate::node::NodeClient::new(
+                "127.0.0.1",
+                port,
+                port,
+                profile,
+                Duration::from_millis(300),
+                1024 * 1024,
+            )
+            .unwrap();
+            assert_eq!(client.blocks_by_height(1, 2).await.unwrap().blocks.len(), 2);
+            assert!(client.blocks_by_height(1, 3).await.is_err());
+            // Every item arrives within the configured timeout, but the complete
+            // stream exceeds it. A per-item timeout alone would keep this page alive.
+            let late =
+                tokio::time::timeout(Duration::from_secs(2), client.blocks_by_height(1, 300)).await;
+            assert!(
+                late.expect("expected a deadline for the entire range")
+                    .is_err()
+            );
+            server.abort();
+        }
     }
 }

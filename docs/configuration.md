@@ -15,15 +15,18 @@ Booleans accept `true`, `false`, `1`, `0`, `yes`, `no`, `on` and `off`
 | `NODE_HOST` | `localhost` | Observer host name or address |
 | `GRPC_PORT` | `40452` | Observer gRPC port used for blocks and deployments |
 | `HTTP_PORT` | `40453` | Observer HTTP port used for validators, replay reports and status |
-| `NODE_PROTOCOL_PROFILE` | `uint256` | Wire profile: `uint256` or `classic`. Must match the observer |
+| `NODE_PROTOCOL_PROFILE` | `uint256` | Match the observer and pending nodes with `uint256`, `classic`, `ca-canary` or `cost-accounted-rho` |
 | `NODE_TIMEOUT` | `30` | Per-request timeout |
 | `GRPC_MAX_RECEIVE_MESSAGE_BYTES` | `67108864` | gRPC message limit (64 MiB) |
 | `NATIVE_TOKEN_DECIMALS` | `18` | Native amount precision. Checked against the observer at startup; use `8` for a legacy chain |
 | `DELAY_BEFORE_NODE` | `0.02` | Pause before each replayed height |
 
-The binary compiles both protobuf closures into the image. The profile is a
-runtime choice, but the configured native precision must agree with the observer
-or startup fails.
+The binary embeds all four [wire profiles](../protos/README.md). Select one at
+runtime for sync, pending deploys and transfer repair. Startup checks the native
+precision separately. Use `ca-canary` for protocol 7 and allow read-only
+`POST /api/explore-deploy` for validator membership. Other profiles use
+`GET /api/validators`. Use `cost-accounted-rho` only with the earlier funded-offer
+API. Neither CA profile requires a database migration.
 
 ## Database
 
