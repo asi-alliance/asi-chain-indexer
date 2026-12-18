@@ -147,7 +147,8 @@ async fn run(command: cli::Command, alerts: alerts::Alerts) -> Result<()> {
     );
     schema::validate(&mut lock).await?;
     let db = storage::Store::new(pool.clone(), cfg.decimals as i32, cfg.start)
-        .with_transfer_extraction(cfg.transfers);
+        .with_transfer_extraction(cfg.transfers)
+        .with_profile(cfg.protocol);
     if command == cli::Command::BackfillIntents {
         let result = tokio::select! {
             result = db.backfill_transfer_intents() => result.map(|transfers| {
@@ -173,7 +174,7 @@ async fn run(command: cli::Command, alerts: alerts::Alerts) -> Result<()> {
         &cfg.host,
         cfg.grpc,
         cfg.http,
-        &cfg.protocol,
+        cfg.protocol,
         cfg.timeout,
         cfg.grpc_limit,
     )?

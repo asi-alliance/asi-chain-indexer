@@ -19,6 +19,7 @@ pub struct Store {
     pub decimals: i32,
     pub start_height: i64,
     extract: bool,
+    profile: crate::node::Profile,
 }
 #[derive(Default, Debug)]
 pub struct IndexOutcome {
@@ -143,7 +144,12 @@ impl Store {
             decimals,
             start_height,
             extract: true,
+            profile: crate::node::Profile::Uint256,
         }
+    }
+    pub fn with_profile(mut self, profile: crate::node::Profile) -> Self {
+        self.profile = profile;
+        self
     }
     pub fn with_transfer_extraction(mut self, enabled: bool) -> Self {
         self.extract = enabled;
@@ -247,6 +253,7 @@ impl Store {
         }
         let events = if self.extract && height != 0 && !deploys.is_empty() {
             Some(crate::trace::decode(
+                self.profile,
                 trace.context("missing native replay report")?,
                 hash,
                 &ids,

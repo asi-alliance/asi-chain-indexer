@@ -311,7 +311,7 @@ impl Tasks {
                     host,
                     *port,
                     self.cfg.http,
-                    &self.cfg.protocol,
+                    self.cfg.protocol,
                     self.cfg.pending_timeout,
                     self.cfg.grpc_limit,
                 )

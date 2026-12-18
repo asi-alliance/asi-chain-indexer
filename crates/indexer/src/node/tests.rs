@@ -42,27 +42,34 @@ fn nested_monetary_fields_with_the_opposite_profile_fail_the_whole_block() {
 
 #[test]
 fn exact_uint256_text_and_bytes_use_json_integer_tokens() {
-    let profile = Profile::Uint256;
-    for (name, field, value) in [
-        ("casper.Status", "minPhloPrice", Wire::String(MAX.into())),
-        ("casper.DeployInfo", "phloPrice", Wire::String(MAX.into())),
-        (
+    for profile in [Profile::Uint256, Profile::CaCanary] {
+        for (name, field, value) in [
+            ("casper.Status", "minPhloPrice", Wire::String(MAX.into())),
+            ("casper.DeployInfo", "phloPrice", Wire::String(MAX.into())),
+            (
+                "casper.DeployDataProto",
+                "phloPrice",
+                Wire::Bytes(vec![255; 32].into()),
+            ),
+            ("casper.BondInfo", "stake", Wire::String(MAX.into())),
+            (
+                "casper.BondProto",
+                "stake",
+                Wire::Bytes(vec![255; 32].into()),
+            ),
+        ] {
+            let decoded = profile
+                .normalize(message(profile, name, &[(field, value)]))
+                .unwrap();
+            assert!(decoded[field].is_number());
+            assert_eq!(decoded[field].to_string(), MAX);
+        }
+        let short = message(
+            profile,
             "casper.DeployDataProto",
-            "phloPrice",
-            Wire::Bytes(vec![255; 32].into()),
-        ),
-        ("casper.BondInfo", "stake", Wire::String(MAX.into())),
-        (
-            "casper.BondProto",
-            "stake",
-            Wire::Bytes(vec![255; 32].into()),
-        ),
-    ] {
-        let decoded = profile
-            .normalize(message(profile, name, &[(field, value)]))
-            .unwrap();
-        assert!(decoded[field].is_number());
-        assert_eq!(decoded[field].to_string(), MAX);
+            &[("phloPrice", Wire::Bytes(vec![0; 31].into()))],
+        );
+        assert!(profile.normalize(short).is_err());
     }
     for bad in [
         "",
@@ -75,12 +82,6 @@ fn exact_uint256_text_and_bytes_use_json_integer_tokens() {
     ] {
         assert!(amount_number(bad).is_err());
     }
-    let short = message(
-        profile,
-        "casper.DeployDataProto",
-        &[("phloPrice", Wire::Bytes(vec![0; 31].into()))],
-    );
-    assert!(profile.normalize(short).is_err());
 }
 
 #[test]
@@ -108,7 +109,12 @@ fn malformed_wire_or_absent_oneof_does_not_create_default_success() {
 #[test]
 fn malformed_monetary_tags_are_rejected_even_alongside_valid_values() {
     use prost::encoding::{WireType, encode_key};
-    for profile in [Profile::Classic, Profile::Uint256] {
+    for profile in [
+        Profile::Classic,
+        Profile::Uint256,
+        Profile::CostAccountedRho,
+        Profile::CaCanary,
+    ] {
         for (name, field, numbers, binary) in [
             ("casper.Status", "minPhloPrice", [7, 18], false),
             ("casper.DeployInfo", "phloPrice", [7, 16], false),
@@ -117,12 +123,20 @@ fn malformed_monetary_tags_are_rejected_even_alongside_valid_values() {
             ("casper.BondProto", "stake", [2, 3], true),
             ("casper.TransferInfo", "amountRaw", [3, 6], false),
         ] {
-            let amount = match (name, profile, binary) {
-                ("casper.TransferInfo", _, _) => Wire::String("1".into()),
-                (_, Profile::Classic, _) => Wire::I64(1),
-                (_, Profile::Uint256, true) => Wire::Bytes(vec![1; 32].into()),
-                (_, Profile::Uint256, false) => Wire::String("1".into()),
-            };
+            let (field, amount) =
+                if name == "casper.TransferInfo" && profile == Profile::CostAccountedRho {
+                    ("amount", Wire::I64(1))
+                } else {
+                    (
+                        field,
+                        match (name, profile, binary) {
+                            ("casper.TransferInfo", _, _) => Wire::String("1".into()),
+                            (_, Profile::Classic | Profile::CostAccountedRho, _) => Wire::I64(1),
+                            (_, _, true) => Wire::Bytes(vec![1; 32].into()),
+                            (_, _, false) => Wire::String("1".into()),
+                        },
+                    )
+                };
             let valid = message(profile, name, &[(field, amount)]).encode_to_vec();
             let desc = profile.pool().get_message_by_name(name).unwrap();
             for tag in numbers {
@@ -155,6 +169,21 @@ fn malformed_monetary_tags_are_rejected_even_alongside_valid_values() {
 fn ambiguous_transfer_amounts_stay_unknown_and_signed_attempts_survive() {
     for (profile, fields, expected) in [
         (Profile::Classic, vec![("amount", Wire::I64(7))], json!("7")),
+        (
+            Profile::CostAccountedRho,
+            vec![("amount", Wire::I64(i64::MAX))],
+            json!(i64::MAX.to_string()),
+        ),
+        (
+            Profile::CostAccountedRho,
+            vec![("amount", Wire::I64(-1))],
+            Value::Null,
+        ),
+        (
+            Profile::CaCanary,
+            vec![("amountRaw", Wire::String(MAX.into()))],
+            json!(MAX),
+        ),
         (
             Profile::Classic,
             vec![("amount", Wire::I64(-1))],
@@ -207,6 +236,126 @@ fn missing_entries_preserve_negative_floor_but_require_height_and_hash() {
     assert!(rpc::missing(sample(vec![1], -1)).is_err());
 }
 
+#[test]
+fn cost_profiles_have_distinct_wire_tags_and_finite_recursive_signatures() {
+    let profile = Profile::CostAccountedRho;
+    for (name, tag) in [
+        ("classic", 14),
+        ("uint256", 14),
+        ("cost-accounted-rho", 22),
+        ("ca-canary", 14),
+    ] {
+        let selected = name.parse::<Profile>().unwrap();
+        assert_eq!(selected.to_string(), name);
+        let desc = selected
+            .pool()
+            .get_message_by_name("casper.DeployDataProto")
+            .unwrap();
+        assert_eq!(desc.get_field_by_name("parameters").unwrap().number(), tag);
+        assert_eq!(
+            desc.get_field_by_name("cosigners").map(|f| f.number()),
+            (selected == profile).then_some(14)
+        );
+    }
+    assert!("ca".parse::<Profile>().is_err());
+    let leaf = message(profile, "casper.SigCompound", &[]);
+    let nested = message(
+        profile,
+        "casper.SigCompound",
+        &[("whynot", Wire::Message(leaf))],
+    );
+    let result = profile.normalize(nested).unwrap();
+    assert!(result["tensor"].is_null());
+    assert!(
+        result["whynot"]
+            .as_object()
+            .unwrap()
+            .values()
+            .all(Value::is_null)
+    );
+}
+
+#[test]
+fn pending_identity_depends_on_offer_and_policy() {
+    for profile in [Profile::CostAccountedRho, Profile::CaCanary] {
+        let nested = |name, fields: &[(&str, Wire)]| Wire::Message(message(profile, name, fields));
+        let pending = |deploy: DynamicMessage| {
+            let row = nested(
+                "casper.PendingDeployInfo",
+                &[
+                    ("deploy", Wire::Message(deploy)),
+                    ("isRejected", Wire::Bool(true)),
+                ],
+            );
+            let data = message(
+                profile,
+                "casper.PendingDeploysResponsePayload",
+                &[
+                    ("deploys", Wire::List(vec![row])),
+                    ("totalAvailable", Wire::U32(3)),
+                ],
+            );
+            let wire = data.encode_to_vec();
+            let decoded = DynamicMessage::decode(
+                profile
+                    .pool()
+                    .get_message_by_name("casper.PendingDeploysResponsePayload")
+                    .unwrap(),
+                wire.as_slice(),
+            )
+            .unwrap();
+            let mut payload = profile.normalize(decoded).unwrap();
+            normalize_pending(profile, &mut payload).unwrap();
+            assert_eq!(payload["totalAvailable"], 3);
+            assert_eq!(payload["deploys"][0]["isRejected"], true);
+            payload["deploys"][0].take()
+        };
+        let price = if profile == Profile::CaCanary {
+            Wire::Bytes(vec![255; 32].into())
+        } else {
+            Wire::I64(1)
+        };
+        let mut deploy = message(
+            profile,
+            "casper.DeployDataProto",
+            &[
+                ("sig", Wire::Bytes(vec![0xab].into())),
+                ("deployer", Wire::Bytes(vec![0xcd].into())),
+                ("phloPrice", price),
+            ],
+        );
+        let ordinary = pending(deploy.clone());
+        assert_eq!(ordinary["sig"], "ab");
+        assert_eq!(ordinary["deployer"], "cd");
+        if profile == Profile::CaCanary {
+            assert_eq!(ordinary["phloPrice"].to_string(), MAX);
+            continue;
+        }
+        deploy.set_field_by_name("deployId", Wire::Bytes(vec![0x01, 0xef].into()));
+        assert_eq!(pending(deploy.clone())["deployer"], "");
+        for (policy, name, expected) in [
+            ("allOf", "casper.AllOfPolicyV61", "05"),
+            ("threshold", "casper.ThresholdPolicyV61", ""),
+        ] {
+            let member = |key| {
+                nested(
+                    "casper.PrincipalV61",
+                    &[("publicKey", Wire::Bytes(vec![key].into()))],
+                )
+            };
+            let group = nested(name, &[("members", Wire::List(vec![member(5), member(6)]))]);
+            let policy = nested("casper.AuthorizationPolicyV61", &[(policy, group)]);
+            deploy.set_field_by_name(
+                "authorizationV61",
+                nested("casper.DeployAuthorizationV61", &[("policy", policy)]),
+            );
+            let offered = pending(deploy.clone());
+            assert_eq!(offered["sig"], "01ef");
+            assert_eq!(offered["deployer"], expected);
+        }
+    }
+}
+
 async fn http_mock(router: Router) -> (NodeClient, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -216,13 +365,57 @@ async fn http_mock(router: Router) -> (NodeClient, tokio::task::JoinHandle<()>) 
             "127.0.0.1",
             port,
             port,
-            "classic",
+            Profile::Classic,
             Duration::from_secs(2),
             1024 * 1024,
         )
         .unwrap(),
         task,
     )
+}
+
+#[tokio::test]
+async fn canary_reads_exact_active_stakes_in_one_exploration() {
+    let snapshot = |keys: &[&str], stake: Value| {
+        let active = keys
+            .iter()
+            .map(|k| json!({"ExprBytes":{"data":k}}))
+            .collect::<Vec<_>>();
+        json!({"expr":[{"ExprTuple":{"data":[
+            {"ExprMap":{"data":{"aa":{"ExprBigInt":{"data":stake}},"bb":{"ExprBigInt":{"data":"1"}}}}},
+            {"ExprSet":{"data":active}}
+        ]}}]})
+    };
+    let reply = snapshot(&["aa"], json!(MAX));
+    let router = Router::new().route(
+        "/api/explore-deploy",
+        axum::routing::post(move |Json(body): Json<Value>| async move {
+            let term = body["term"].as_str().unwrap();
+            assert!(term.contains("getBonds") && term.contains("getActiveValidators"));
+            Json(reply)
+        }),
+    );
+    let (mut client, server) = http_mock(router).await;
+    client.rpc.profile = Profile::CaCanary;
+    let rows = client.active_validators().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["validator"], "aa");
+    assert_eq!(rows[0]["stake"].to_string(), MAX);
+    server.abort();
+    assert!(
+        canary_validators(&snapshot(&[], json!(1)))
+            .unwrap()
+            .is_empty()
+    );
+    for invalid in [
+        json!({"expr":[]}),
+        snapshot(&["aa", "aa"], json!(2)),
+        snapshot(&["cc"], json!(2)),
+        snapshot(&["aa"], json!("01")),
+        snapshot(&["aa"], json!(format!("{MAX}0"))),
+    ] {
+        assert!(canary_validators(&invalid).is_err());
+    }
 }
 
 #[tokio::test]

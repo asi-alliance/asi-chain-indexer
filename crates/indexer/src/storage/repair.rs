@@ -147,6 +147,7 @@ impl Store {
             );
             if !ids.is_empty() {
                 let reports = crate::trace::decode(
+                    self.profile,
                     trace.context("missing native replay report for repair")?,
                     hash,
                     &ids,
