@@ -46,7 +46,7 @@ method, all samples and caveats.
 └───────────────────────────┬──────────────────────────────────┘
                             │ tracked tables and functions
 ┌───────────────────────────▼──────────────────────────────────┐
-│ Hasura GraphQL — metadata maintained in asi-chain-indexer    │
+│ Optional Hasura GraphQL for Explorer                         │
 └──────────────────────────────────────────────────────────────┘
 ```
 
@@ -83,6 +83,35 @@ docker compose logs metrics-cron          # initial rollup and three-minute refr
 curl http://localhost:9090/metrics
 curl 'http://localhost:9090/api/blocks?page=1&limit=5'
 ```
+
+### Optional GraphQL API for Explorer
+
+The [Hasura overlay](docker-compose.hasura.yml) runs Hasura v2.51.4 against
+the same database as the Rust migrator. It waits for migrations to complete.
+The default stack still runs without Hasura.
+
+Use Bash 4+, curl and jq. Export a unique `HASURA_ADMIN_SECRET` in your shell
+before running both commands. The [initialization script](scripts/full-init-hasura.sh)
+reads the process environment. Keep the secret out of the Explorer configuration.
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.hasura.yml up -d --build hasura
+bash scripts/full-init-hasura.sh
+```
+
+This starts PostgreSQL, the migration job and Hasura. Start the indexer as
+described above to populate the database. Explorer can now query
+`http://127.0.0.1:8080/v1/graphql` and subscribe at
+`ws://127.0.0.1:8080/v1/graphql`. The published port is local to the host.
+
+For an existing Hasura instance, set `HASURA_BASE` to its base URL and run
+only the script. It expects a migrated `default` source,
+`HASURA_GRAPHQL_UNAUTHORIZED_ROLE=public` and
+`HASURA_GRAPHQL_STRINGIFY_NUMERIC_TYPES=true`. Review the tracked objects
+before applying metadata. The script replaces their public select permissions,
+allows all columns on those objects with a 5,000-row limit, enables aggregates
+on six relations and verifies unauthenticated queries. Rerun it after schema
+changes to refresh metadata.
 
 ## Build from source
 
@@ -278,9 +307,10 @@ funds, transfers or mutates node state.
 crates/indexer/        Rust service, Dockerfile and service guide
 protos/                Vendored node protocol definitions and source revisions
 migrations/            Baseline and forward-only revisions, embedded by the runner
-scripts/               Network metrics and peak-TPS refresh
+scripts/               Network metrics, peak-TPS refresh and Hasura metadata
 docs/                  Configuration and performance references
 docker-compose.yml     PostgreSQL, indexer and metrics cron
+docker-compose.hasura.yml  Optional GraphQL service
 ```
 
 ## Development

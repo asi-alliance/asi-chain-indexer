@@ -1,9 +1,8 @@
 # Docker Compose stack for the standalone ASI Chain Indexer.
 #
 # The one-shot migrate service applies the embedded schema baseline to a fresh
-# database and any pending forward migrations to an existing one. Hasura metadata
-# is maintained in asi-chain-indexer; this stack exposes the Indexer REST API and
-# Prometheus metrics.
+# database and any pending forward migrations to an existing one.
+# Include docker-compose.hasura.yml to add GraphQL for Explorer.
 name: asi-chain-indexer-rust
 
 x-indexer-image: &indexer-image
