@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Optional Hasura Compose service and `scripts/full-init-hasura.sh` for
+  Explorer's public GraphQL schema on the migrated Rust database.
 - When `ENABLE_ASI_TRANSFER_EXTRACTION=false`, standard Rust client and Wallet
   SDK single-transfer terms are stored in the existing `transfers` table with
   `status='unverified'`, exact amounts and block timestamps, without replay
