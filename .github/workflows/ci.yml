@@ -99,3 +99,13 @@ jobs:
             echo "The service rejected the migrated schema" >&2
             exit 1
           fi
+      - name: Verify public GraphQL on a fresh Rust schema and after reapplying metadata
+        timeout-minutes: 5
+        env:
+          POSTGRES_PORT: "15432"
+        run: |
+          export HASURA_ADMIN_SECRET="$(openssl rand -hex 32)"
+          docker tag "$INDEXER_IMAGE" asi-chain-indexer-rust:local
+          docker compose -f docker-compose.yml -f docker-compose.hasura.yml up -d --no-build hasura
+          bash scripts/full-init-hasura.sh
+          bash scripts/full-init-hasura.sh
