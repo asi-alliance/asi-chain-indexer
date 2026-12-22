@@ -108,5 +108,5 @@ at `38e6c716dbe240061a214a4497c4bb9ca9f306a2`.
 - Hasura v2.51.4 with numeric stringification enabled; metadata remains in
   `asi-chain-indexer`.
 
-[Unreleased]: https://github.com/asi-alliance/asi-chain-indexer-rust/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/asi-alliance/asi-chain-indexer-rust/releases/tag/v0.1.0
+[Unreleased]: https://github.com/asi-alliance/asi-chain-indexer/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/asi-alliance/asi-chain-indexer/releases/tag/v0.1.0
