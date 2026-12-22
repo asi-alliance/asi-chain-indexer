@@ -46,7 +46,7 @@ All notable changes to this project are documented here. The format follows
 ## [0.1.0] - 2026-12-11
 
 First standalone release, extracted from
-[asi-chain-indexer#75](https://github.com/asi-alliance/asi-chain-indexer/pull/75)
+[asi-chain-indexer-python#75](https://github.com/asi-alliance/asi-chain-indexer-python/pull/75)
 at `38e6c716dbe240061a214a4497c4bb9ca9f306a2`.
 
 ### Added
