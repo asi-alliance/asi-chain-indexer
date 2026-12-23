@@ -115,7 +115,7 @@ changes to refresh metadata.
 
 ## Build from source
 
-The pinned toolchain is Rust 1.97.0. Building needs `protoc` because both wire
+The pinned toolchain is Rust 1.97.0. Building needs `protoc` because all four wire
 profiles are compiled into the binary.
 
 ```sh
@@ -164,11 +164,17 @@ and constraint. The settings operators change first:
 | --- | --- | --- |
 | `DATABASE_URL` | local `asichain` database | PostgreSQL connection string |
 | `NODE_HOST` / `GRPC_PORT` / `HTTP_PORT` | `localhost` / `40452` / `40453` | Observer endpoints |
-| `NODE_PROTOCOL_PROFILE` | `uint256` | `uint256` or `classic` wire profile |
+| `NODE_PROTOCOL_PROFILE` | `uint256` | [Observer wire profile](protos/README.md) (`uint256`, `classic`, `ca-canary` or `cost-accounted-rho`) |
 | `NATIVE_TOKEN_DECIMALS` | `18` | Checked against the observer at startup |
 | `START_FROM_BLOCK` | `0` | First height on a fresh database |
 | `ENABLE_ASI_TRANSFER_EXTRACTION` | `true` | Derive confirmed native transfers from replay reports; when `false`, store source-derived `unverified` transfers instead |
 | `MONITORING_PORT` | `9090` | Read API and metrics listener |
+
+For protocol 7 cost accounting, set `NODE_PROTOCOL_PROFILE=ca-canary`.
+The earlier `cost-accounted-rho` profile targets funded offers with a separate
+deploy ID. Both use the existing database schema. Confirmed transfers require
+phase-marked replay reports from the observer. See the [CA protocol notes](protos/README.md#ca-canary)
+before enabling replay on a canary observer.
 
 Migration commands also read `MIGRATION_STATEMENT_TIMEOUT_SECONDS` (default
 `300`, range 1–86400) and require an explicit `DATABASE_URL`.
@@ -287,7 +293,7 @@ disabled.
 | --- | --- |
 | Rust | 1.97.0 |
 | PostgreSQL | 18.6, schema baseline `20261212000000` plus forward migrations |
-| Wire profiles | `uint256` and `classic`, selected at runtime |
+| Wire profiles | `uint256`, `classic`, `ca-canary` and `cost-accounted-rho`, selected at runtime |
 | Hasura | v2.51.4, with `HASURA_GRAPHQL_STRINGIFY_NUMERIC_TYPES=true` |
 | Node API | Read-only gRPC and HTTP |
 
@@ -299,7 +305,7 @@ funds, transfers or mutates node state.
 
 ```text
 crates/indexer/        Rust service, Dockerfile and service guide
-protos/                Vendored node protocol definitions (both profiles)
+protos/                Vendored node protocol definitions and source revisions
 migrations/            Baseline and forward-only revisions, embedded by the runner
 scripts/               Network metrics, peak-TPS refresh and Hasura metadata
 docs/                  Configuration and performance references

@@ -1,4 +1,6 @@
 //! Decode observer replay reports into the compact observations used by durable reconciliation.
+mod wallet;
+use crate::node::Profile;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use num_bigint::BigInt;
 use serde::Deserialize;
@@ -63,7 +65,12 @@ struct BlockInfo {
     hash: String,
 }
 
-pub fn decode(body: &[u8], hash: &str, ids: &[&str]) -> Result<Vec<DeployEvents>> {
+pub fn decode(
+    profile: Profile,
+    body: &[u8],
+    hash: &str,
+    ids: &[&str],
+) -> Result<Vec<DeployEvents>> {
     // Keep the worker available to HTTP and finality tasks while decoding large reports.
     // block_in_place borrows the wire buffer, avoiding a second copy of the HTTP body.
     if body.len() >= 256 * 1024
@@ -74,12 +81,17 @@ pub fn decode(body: &[u8], hash: &str, ids: &[&str]) -> Result<Vec<DeployEvents>
             )
         })
     {
-        return tokio::task::block_in_place(|| decode_report(body, hash, ids));
+        return tokio::task::block_in_place(|| decode_report(profile, body, hash, ids));
     }
-    decode_report(body, hash, ids)
+    decode_report(profile, body, hash, ids)
 }
 
-fn decode_report(body: &[u8], hash: &str, ids: &[&str]) -> Result<Vec<DeployEvents>> {
+fn decode_report(
+    profile: Profile,
+    body: &[u8],
+    hash: &str,
+    ids: &[&str],
+) -> Result<Vec<DeployEvents>> {
     let wire: Envelope = serde_json::from_slice(body).context("invalid replay envelope")?;
     ensure!(
         wire.kind == "block-traces-report",
@@ -104,7 +116,7 @@ fn decode_report(body: &[u8], hash: &str, ids: &[&str]) -> Result<Vec<DeployEven
             );
             Ok(DeployEvents {
                 id: id.to_owned(),
-                events: deploy_events(&d)?,
+                events: deploy_events(profile, &d)?,
             })
         })
         .collect()
@@ -226,20 +238,29 @@ fn bytes(v: &Value) -> Result<Vec<u8>> {
         })
         .collect()
 }
-fn vault(par: &Value) -> Result<bool> {
+#[derive(Clone, Copy)]
+enum NativeChannel {
+    Vault,
+    Wallet,
+}
+
+fn native_channel(profile: Profile, par: &Value) -> Result<Option<NativeChannel>> {
     if !par.is_object() || truth(par.get("exprs")) || truth(par.get("bundles")) {
-        return Ok(false);
+        return Ok(None);
     }
     let [name] = array(par, "unforgeables")? else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(id) = name.pointer("/unf_instance/GPrivateBody/id") else {
-        return Ok(false);
+        return Ok(None);
     };
-    if id.as_array().is_none_or(|a| a.len() != 32) {
-        return Ok(false);
+    match id.as_array().map(Vec::len) {
+        Some(1) if profile == Profile::CaCanary && bytes(id)? == [69] => {
+            Ok(Some(NativeChannel::Wallet))
+        }
+        Some(32) if hex::encode(bytes(id)?) == TRANSFER => Ok(Some(NativeChannel::Vault)),
+        _ => Ok(None),
     }
-    Ok(hex::encode(bytes(id)?) == TRANSFER)
 }
 fn signed_amount(par: &Value) -> Result<String> {
     let x = expr(par).context("unsupported native amount")?;
@@ -259,7 +280,54 @@ fn signed_amount(par: &Value) -> Result<String> {
     .to_string())
 }
 
-fn deploy_events(d: &Value) -> Result<Vec<Event>> {
+fn native_event(
+    kind: NativeChannel,
+    pars: &[Value],
+    phase: &str,
+    index: i32,
+) -> Result<Option<Event>> {
+    let (from, to, raw, ret) = match (kind, pars) {
+        (NativeChannel::Vault, [from, _, to, raw, _, ret]) => (from, to, raw, ret),
+        (NativeChannel::Wallet, [method, args, ret]) => {
+            ensure!(ret.is_object(), "invalid wallet return channel");
+            let method = expr(method)
+                .and_then(|v| v["GString"].as_str())
+                .context("invalid wallet method")?;
+            if method != "transfer" {
+                return Ok(None);
+            }
+            let [from, to, raw] = wallet::tuple(args).context("invalid wallet transfer tuple")?
+            else {
+                bail!("unsupported wallet transfer arguments")
+            };
+            (from, to, raw, ret)
+        }
+        _ => bail!("unsupported native transfer arguments"),
+    };
+    let channel = channel_key(ret)?;
+    if phase != USER {
+        return Ok(Some(Event::Fee { channel }));
+    }
+    let address = |par: &Value| -> Result<Option<String>> {
+        if matches!(kind, NativeChannel::Wallet) {
+            return wallet::owner(par);
+        }
+        match expr(par).and_then(|x| x.get("GString")) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s.clone())),
+            _ => bail!("invalid native transfer address type"),
+        }
+    };
+    Ok(Some(Event::Call {
+        channel,
+        from: address(from)?,
+        to: address(to)?,
+        amount: signed_amount(raw)?,
+        index,
+    }))
+}
+
+fn deploy_events(profile: Profile, d: &Value) -> Result<Vec<Event>> {
     let info = d.get("deployInfo").context("missing deployInfo")?;
     let failed = truth(info.get("errored")) || truth(info.get("systemDeployError"));
     let mut out = Vec::new();
@@ -288,14 +356,11 @@ fn deploy_events(d: &Value) -> Result<Vec<Event>> {
                     Some(c) => array(c, "channels")?,
                     None => &[],
                 };
-                let mut native = false;
-                for ch in channels {
-                    if vault(ch)? {
-                        native = true;
-                        break;
-                    }
-                }
-                if native {
+                let native = channels
+                    .iter()
+                    .find_map(|ch| native_channel(profile, ch).transpose())
+                    .transpose()?;
+                if let Some(kind) = native {
                     ensure!(
                         phase != UNSPECIFIED && channels.len() == 1,
                         "unmarked or malformed native transfer COMM"
@@ -303,28 +368,11 @@ fn deploy_events(d: &Value) -> Result<Vec<Event>> {
                     let [send] = array(comm, "produces")? else {
                         bail!("malformed native transfer COMM")
                     };
-                    let [from, _, to, raw, _, ret] = array(&send["data"], "pars")? else {
-                        bail!("unsupported native transfer arguments")
-                    };
-                    let channel = channel_key(ret)?;
-                    if phase == USER {
-                        let address = |par: &Value| -> Result<Option<String>> {
-                            match expr(par).and_then(|x| x.get("GString")) {
-                                None | Some(Value::Null) => Ok(None),
-                                Some(Value::String(s)) => Ok(Some(s.clone())),
-                                _ => bail!("invalid native transfer address type"),
-                            }
-                        };
-                        out.push(Event::Call {
-                            channel,
-                            from: address(from)?,
-                            to: address(to)?,
-                            amount: signed_amount(raw)?,
-                            index: calls,
-                        });
-                        calls += 1;
-                    } else {
-                        out.push(Event::Fee { channel });
+                    if let Some(event) =
+                        native_event(kind, array(&send["data"], "pars")?, phase, calls)?
+                    {
+                        calls += i32::from(matches!(event, Event::Call { .. }));
+                        out.push(event);
                     }
                 }
             }
@@ -384,7 +432,7 @@ mod tests {
         let (start_tx, start_rx) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
             let _ = start_tx.send(());
-            decode(&wire, "large", &["d"])
+            decode(Profile::Uint256, &wire, "large", &["d"])
         });
         start_rx.await?;
         let mut ticks = 0;
@@ -431,10 +479,13 @@ mod tests {
     }
     #[test]
     fn missing_or_unmarked_report_rejected() {
-        assert!(decode(br#"{"type":"block-traces-report","report":{"blockInfo":{"blockHash":"h"},"deploys":[]}}"#,"h",&["d"]).is_err());
+        assert!(decode(Profile::Uint256, br#"{"type":"block-traces-report","report":{"blockInfo":{"blockHash":"h"},"deploys":[]}}"#,"h",&["d"]).is_err());
         assert!(
-            deploy_events(&json!({"deployInfo":{},"report":[{"phase":UNSPECIFIED,"events":[]}]}))
-                .is_err()
+            deploy_events(
+                Profile::Uint256,
+                &json!({"deployInfo":{},"report":[{"phase":UNSPECIFIED,"events":[]}]})
+            )
+            .is_err()
         );
     }
     #[test]

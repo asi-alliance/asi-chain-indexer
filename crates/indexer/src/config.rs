@@ -11,7 +11,7 @@ pub struct Config {
     pub host: String,
     pub grpc: u16,
     pub http: u16,
-    pub protocol: String,
+    pub protocol: crate::node::Profile,
     pub timeout: Duration,
     pub grpc_limit: usize,
     pub decimals: u32,
@@ -105,7 +105,7 @@ impl Config {
             host: setting("NODE_HOST", "localhost".into())?,
             grpc: setting("GRPC_PORT", 40452)?,
             http: setting("HTTP_PORT", 40453)?,
-            protocol: setting("NODE_PROTOCOL_PROFILE", "uint256".to_owned())?,
+            protocol: setting("NODE_PROTOCOL_PROFILE", crate::node::Profile::Uint256)?,
             timeout: duration("NODE_TIMEOUT", 30., 0.001)?,
             grpc_limit: setting("GRPC_MAX_RECEIVE_MESSAGE_BYTES", 64 * 1024 * 1024)?,
             decimals: setting("NATIVE_TOKEN_DECIMALS", 18)?,
@@ -122,10 +122,6 @@ impl Config {
             pending_interval: duration("PENDING_DEPLOYS_INTERVAL", 1., 0.2)?,
             pending_timeout: duration("PENDING_DEPLOYS_TIMEOUT", 0.5, 0.001)?,
         };
-        ensure!(
-            matches!(config.protocol.as_str(), "classic" | "uint256"),
-            "unknown NODE_PROTOCOL_PROFILE"
-        );
         ensure!(
             config.start >= 0
                 && config.batch > 0

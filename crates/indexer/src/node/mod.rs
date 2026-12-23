@@ -9,7 +9,8 @@ use bytes::Bytes;
 use prost_reflect::Value as Wire;
 use reqwest::{Client, Url};
 use rpc::{Rpc, payload, take_value};
-use schema::{Profile, amount_number};
+pub use schema::Profile;
+use schema::amount_number;
 use serde_json::{Value, json};
 use std::{
     fmt,
@@ -80,7 +81,7 @@ impl NodeClient {
         host: &str,
         grpc_port: u16,
         http_port: u16,
-        profile: &str,
+        profile: Profile,
         timeout: Duration,
         max_grpc_bytes: usize,
     ) -> Result<Self> {
@@ -109,7 +110,7 @@ impl NodeClient {
             .build()?;
         Ok(Self {
             rpc: Rpc {
-                profile: Profile::parse(profile)?,
+                profile,
                 channel,
                 timeout,
                 max_bytes: max_grpc_bytes,
@@ -233,7 +234,6 @@ impl NodeClient {
                     &[
                         ("startBlockNumber", Wire::I64(start)),
                         ("endBlockNumber", Wire::I64(end)),
-                        ("include_missing", Wire::Bool(true)),
                     ],
                 )
                 .await?;
@@ -413,19 +413,24 @@ impl NodeClient {
                 "payload",
             )
             .await?;
-        let entries = payload["deploys"]
-            .as_array_mut()
-            .context("pending deploy list missing")?;
-        for entry in entries {
-            let mut deploy = entry["deploy"].take();
-            deploy["isRejected"] = entry["isRejected"].take();
-            *entry = deploy;
-        }
+        normalize_pending(self.rpc.profile, &mut payload)?;
         Ok(payload)
     }
 
     pub async fn active_validators(&self) -> Result<Vec<Value>> {
         let _timer = self.timer("active_validators");
+        if self.rpc.profile == Profile::CaCanary {
+            let data = self
+                .http
+                .post(self.url(&["api", "explore-deploy"]))
+                .json(&json!({"term":CANARY_VALIDATORS_QUERY}))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            return canary_validators(&data);
+        }
         let data = self.get_json(self.url(&["api", "validators"])).await?;
         let validators = data["validators"]
             .as_array()
@@ -434,12 +439,7 @@ impl NodeClient {
             .iter()
             .map(|v| {
                 let key = v["publicKey"].as_str().context("invalid validator key")?;
-                let stake = match &v["stake"] {
-                    Value::Number(n) => amount_number(&n.to_string())?,
-                    Value::String(s) => amount_number(s)?,
-                    _ => bail!("invalid validator stake"),
-                };
-                Ok(json!({"validator":key,"stake":stake}))
+                validator(key, &v["stake"])
             })
             .collect()
     }
@@ -458,6 +458,92 @@ impl NodeClient {
             "last_finalized_block_number":data["lastFinalizedBlockNumber"],"block_hash":data["blockHash"]}),
         )
     }
+}
+
+fn normalize_pending(profile: Profile, payload: &mut Value) -> Result<()> {
+    let entries = payload["deploys"]
+        .as_array_mut()
+        .context("pending deploy list missing")?;
+    for entry in entries {
+        let mut deploy = entry["deploy"].take();
+        ensure!(deploy.is_object(), "missing pending deploy");
+        if profile == Profile::CostAccountedRho
+            && deploy["deployId"].as_str().is_some_and(|id| !id.is_empty())
+        {
+            deploy["sig"] = deploy["deployId"].clone();
+            // A threshold policy has no distinguished first signer.
+            deploy["deployer"] = deploy
+                .pointer("/authorizationV61/policy/allOf/members/0/publicKey")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .into();
+        }
+        deploy["isRejected"] = entry["isRejected"].take();
+        *entry = deploy;
+    }
+    Ok(())
+}
+
+fn validator(key: &str, stake: &Value) -> Result<Value> {
+    let stake = match stake {
+        Value::Number(n) => amount_number(&n.to_string())?,
+        Value::String(s) => amount_number(s)?,
+        _ => bail!("invalid validator stake"),
+    };
+    Ok(json!({"validator":key,"stake":stake}))
+}
+
+// The canary PoS contract lacks the delegation getter used by /api/validators.
+// Read bonds and membership together against the same finalized state.
+const CANARY_VALIDATORS_QUERY: &str = r#"new ret, rl(`rho:registry:lookup`), posCh in {
+  rl!(`rho:system:pos`, *posCh) |
+  for (@(_, pos) <- posCh) {
+    new bondsCh, activeCh in {
+      @pos!("getBonds", *bondsCh) |
+      @pos!("getActiveValidators", *activeCh) |
+      for (@bonds <- bondsCh & @active <- activeCh) {
+        ret!((bonds, active))
+      }
+    }
+  }
+}"#;
+
+fn canary_validators(data: &Value) -> Result<Vec<Value>> {
+    let [snapshot] = data["expr"]
+        .as_array()
+        .context("missing PoS snapshot")?
+        .as_slice()
+    else {
+        bail!("expected a single PoS snapshot")
+    };
+    let [bonds, active] = snapshot["ExprTuple"]["data"]
+        .as_array()
+        .context("missing PoS tuple")?
+        .as_slice()
+    else {
+        bail!("expected bonds and active validators")
+    };
+    let bonds = bonds["ExprMap"]["data"]
+        .as_object()
+        .context("invalid PoS bonds")?;
+    let active = active["ExprSet"]["data"]
+        .as_array()
+        .context("invalid PoS membership")?;
+    let mut seen = std::collections::HashSet::new();
+    active
+        .iter()
+        .map(|member| {
+            let key = member["ExprBytes"]["data"]
+                .as_str()
+                .context("invalid active validator")?;
+            ensure!(
+                !key.is_empty() && seen.insert(key),
+                "empty or duplicate active validator"
+            );
+            let bond = bonds.get(key).context("active validator without a bond")?;
+            validator(key, &bond["ExprBigInt"]["data"])
+        })
+        .collect()
 }
 
 fn valid_hash(s: &str) -> bool {
