@@ -10,7 +10,7 @@ migrate` command.
 | --- | --- |
 | `20261212000000_baseline.sql` | Final schema produced by the historical revisions 000–009. Applied to every fresh database. |
 | `20261212120000_optimize_network_metrics_refresh.sql` | Single-pass, index-friendly refresh for `network_metrics_buckets`, with an advisory lock. |
-| `20261215010000_fix_network_metrics_tail.sql` | Recomputes the trailing bucket and older buckets from the first surviving row in the lookback. |
+| `20261215010000_fix_network_metrics_tail.sql` | Recomputes the rollup from the first surviving bucket in the lookback through the trailing bucket. |
 | `20261226222400_restore_network_metrics_lookback.sql` | Restores missing buckets throughout the lookback while preserving the existing grid. |
 | `<timestamp>_<description>.sql` | Future forward-only revisions, applied in version order. |
 

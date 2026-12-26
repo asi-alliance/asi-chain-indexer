@@ -803,38 +803,51 @@ mod tests {
             upgrade(&mut connection).await?;
             sqlx::query(refresh).execute(&mut connection).await?;
 
+            type Bucket = (i64, i64, i64, i64);
             let grid = "SELECT (extract(epoch FROM bucket_start) * 1000)::bigint,
+                               (extract(epoch FROM bucket_end) * 1000)::bigint,
                                deployments_count, transfers_count
                         FROM public.network_metrics_buckets ORDER BY bucket_start";
-            let restored: Vec<(i64, i64, i64)> =
-                sqlx::query_as(grid).fetch_all(&mut connection).await?;
+            let public_grid = "SELECT (extract(epoch FROM bucket_start) * 1000)::bigint,
+                                      (extract(epoch FROM bucket_end) * 1000)::bigint,
+                                      deployments_count, transfers_count
+                               FROM public.get_network_metrics($1, $1 * 12) ORDER BY bucket_start";
             let start = base + 601_000 - 3_600_000;
-            let mut expected = (0..12)
-                .map(|i| (start + i * 300_000, 0, 0))
-                .collect::<Vec<_>>();
-            expected[9] = (base - 299_000, 2, 2);
-            expected[11] = (base + 301_000, 1, 1);
+            let bucket = |i: i64, count| {
+                let begin = start + i * 300_000;
+                (begin, begin + 300_000, count, count)
+            };
+            let mut expected = (0..12).map(|i| bucket(i, 0)).collect::<Vec<Bucket>>();
+            expected[9] = bucket(9, 2);
+            expected[11] = bucket(11, 1);
+            let restored: Vec<Bucket> = sqlx::query_as(grid).fetch_all(&mut connection).await?;
             ensure!(restored == expected, "restored grid: {restored:?}");
-            let totals: (i64, i64) = sqlx::query_as(
-                "SELECT sum(deployments_count)::bigint, sum(transfers_count)::bigint
-                 FROM public.get_network_metrics(1, 12)",
-            )
-            .fetch_one(&mut connection)
-            .await?;
-            ensure!(totals == (3, 3), "public metrics: {totals:?}");
+            let public: Vec<Bucket> = sqlx::query_as(public_grid)
+                .bind(1)
+                .fetch_all(&mut connection)
+                .await?;
+            ensure!(public == expected, "public metrics: {public:?}");
 
             // Lose an interior bucket and move the window two seconds off the grid.
             sqlx::query("DELETE FROM public.network_metrics_buckets WHERE deployments_count = 2")
                 .execute(&mut connection)
                 .await?;
             insert_metrics_row(&mut connection, "gap", 4, base + 602_000).await?;
-            insert_metrics_row(&mut connection, "gap", 5, start + 3_000).await?;
+            // This row precedes the shifted boundary by one second but lies in bucket 0.
+            insert_metrics_row(&mut connection, "gap", 5, start + 1_000).await?;
             sqlx::query(refresh).execute(&mut connection).await?;
-            expected[0] = (start, 1, 1);
-            expected.push((base + 601_000, 1, 1));
-            let shifted: Vec<(i64, i64, i64)> =
-                sqlx::query_as(grid).fetch_all(&mut connection).await?;
+            expected[0] = bucket(0, 1);
+            expected.push(bucket(12, 1));
+            let shifted: Vec<Bucket> = sqlx::query_as(grid).fetch_all(&mut connection).await?;
             ensure!(shifted == expected, "shifted grid: {shifted:?}");
+
+            // The public window ends at the newest bucket end. Two hours include
+            // all 13 buckets, including the first one that overlaps the lookback.
+            let public: Vec<Bucket> = sqlx::query_as(public_grid)
+                .bind(2)
+                .fetch_all(&mut connection)
+                .await?;
+            ensure!(public.ends_with(&expected), "shifted public metrics: {public:?}");
             Ok(())
         }
         .await;
