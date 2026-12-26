@@ -1,6 +1,7 @@
 # Contributing
 
-Use a feature branch and open a pull request against `main`. Keep each change
+Create a feature branch from the latest `origin/dev` and open your pull request
+against `dev`. Reserve `main` for release promotions from `dev`. Keep each change
 focused, describe the behavior it changes, and include the commands you ran.
 
 ## Before opening a pull request
