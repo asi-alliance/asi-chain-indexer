@@ -6,7 +6,6 @@ use crate::{
     storage::Store,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use bytes::Bytes;
 use futures::{StreamExt, stream};
 use serde_json::Value;
 use std::{
@@ -143,7 +142,7 @@ fn hash(info: &Value) -> Result<&str> {
 }
 struct Body {
     block: Value,
-    trace: Option<Bytes>,
+    trace: Option<Vec<u8>>,
 }
 #[derive(Clone)]
 struct Reader {
@@ -151,6 +150,7 @@ struct Reader {
     store: Store,
     metrics: Arc<Metrics>,
     transfers: bool,
+    trace_limit: usize,
     delay: std::time::Duration,
 }
 impl Reader {
@@ -183,11 +183,8 @@ impl Reader {
             && block["deploys"].as_array().is_some_and(|v| !v.is_empty())
             && (force || !self.store.has_block(id).await?)
         {
-            let start = Instant::now();
-            let bytes = self.node.trace_bytes(id).await?;
-            self.metrics
-                .stage("trace_fetch", start.elapsed().as_secs_f64());
-            Some(bytes)
+            let _fetch = self.metrics.time_stage("trace_fetch");
+            Some(self.node.trace_bytes(id, self.trace_limit).await?)
         } else {
             None
         };
@@ -236,7 +233,8 @@ impl Sync {
             node: self.node.clone(),
             store: self.store.clone(),
             metrics: self.metrics.clone(),
-            transfers: self.cfg.transfers,
+            transfers: self.cfg.transfers && self.store.replay_wake.is_none(),
+            trace_limit: self.cfg.trace_limit,
             delay: self.cfg.delay,
         }
     }
@@ -252,19 +250,17 @@ impl Sync {
             .filter(|p| self.coverage.known().contains(*p))
             .map(str::to_owned)
             .collect();
-        let start = Instant::now();
         let out = self
             .store
             .index_block(
                 &body.block,
-                body.trace.as_deref(),
+                body.trace,
                 allowed.unwrap_or_else(|| self.coverage.known()),
             )
             .await?;
         if self.coverage.degraded(id, h, missing) {
             self.metrics.pruned(0, 1);
         }
-        self.metrics.stage("write", start.elapsed().as_secs_f64());
         if out.inserted {
             self.metrics.committed(1, out.deploys, out.transfers);
             self.metrics.invalidate();
@@ -307,6 +303,9 @@ impl Sync {
                         self.node.block_availability(&id).await?,
                         Availability::Pruned
                     ) {
+                        // Persist the gap before saving the classification.
+                        // Recovery can stop and restart before writing a child.
+                        crate::replay::mark_gap(&self.store.pool, "transfer_gap_from", 0).await?;
                         self.coverage.classify(&id);
                         self.coverage.save(&self.store).await?;
                         allowed.insert(id);
@@ -394,19 +393,23 @@ impl Sync {
                         self.node.block_availability(&parent).await? == Availability::Pruned,
                         "repair requires missing ancestor {parent}"
                     );
+                    crate::replay::mark_gap(&self.store.pool, "transfer_gap_from", 0).await?;
                     self.coverage.classify(&parent);
                     allowed.insert(parent);
                 }
                 let body = reader.with_trace(data, true).await?;
                 self.store
-                    .repair_block(&body.block, body.trace.as_deref(), &allowed)
+                    .repair_block(&body.block, body.trace, &allowed)
                     .await?;
                 self.coverage.save(&self.store).await?;
                 cursor = (h, id);
             }
         }
-        sqlx::query("UPDATE indexer_state SET value='0',updated_at=now() WHERE key='native_transfer_backfill_required'").execute(&self.store.pool).await?;
-        Ok(())
+        crate::replay::finish_repair(
+            &self.store.pool,
+            self.store.start_height > 0 || self.coverage.has_gaps(),
+        )
+        .await
     }
     pub async fn cycle(&mut self) -> Result<()> {
         let mut cursor = self.store.cursor().await?.unwrap_or(-1);
@@ -473,10 +476,16 @@ impl Sync {
                 // fresh database. Keep an operator's next startup choice open.
                 bail!("observer reports retryable bodies at height {start}");
             }
+            if start > 0 {
+                crate::replay::mark_gap(&self.store.pool, "transfer_gap_from", 0).await?;
+            }
             self.store
                 .set_state(INITIAL_HEIGHT, &start.to_string())
                 .await?;
             self.boundary_saved = true;
+        }
+        if let Some(first) = pruned.iter().min() {
+            crate::replay::mark_gap(&self.store.pool, "transfer_gap_from", *first).await?;
         }
         self.metrics.pruned(self.coverage.page(&page.pruned), 0);
         self.coverage.save(&self.store).await?;

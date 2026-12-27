@@ -7,11 +7,11 @@ from the two profiles must never share a descriptor pool or a process.
 ## `classic`
 
 Root definitions synchronized with node development schemas by
-[asi-chain-indexer#23](https://github.com/asi-alliance/asi-chain-indexer/pull/23).
+[asi-chain-indexer-python#23](https://github.com/asi-alliance/asi-chain-indexer-python/pull/23).
 Exact-transfer fields come from
 [node #896](https://github.com/F1R3FLY-io/f1r3node-rust/pull/896) at
 `92903a1d81c49fa0a035fb7ee729002e38428280`, as used by
-[asi-chain-indexer#22](https://github.com/asi-alliance/asi-chain-indexer/pull/22).
+[asi-chain-indexer-python#22](https://github.com/asi-alliance/asi-chain-indexer-python/pull/22).
 The block-API missing-body split (`include_missing`, `BlockPrunedInfo`,
 `BlockUnavailableInfo`) comes from
 [node #1097](https://github.com/F1R3FLY-io/f1r3node-rust/pull/1097) merge

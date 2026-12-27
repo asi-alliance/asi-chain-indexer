@@ -5,10 +5,11 @@ use crate::{
     config::{self, Config},
     metrics::Metrics,
     node::NodeClient,
+    pending::Diagnostics,
     storage::valid_vault_address,
 };
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{MatchedPath, Path, Request, State},
     http::{HeaderValue, StatusCode, header},
     middleware::{self, Next},
@@ -130,6 +131,7 @@ pub fn router(
     node: NodeClient,
     metrics: Arc<Metrics>,
     config: &Config,
+    diagnostics: Option<Diagnostics>,
 ) -> anyhow::Result<Router> {
     let enabled = config::enabled("READ_CACHE_ENABLED", true)?;
     let capacity: usize = config::setting("READ_CACHE_MAX_ENTRIES", 256)?;
@@ -156,7 +158,14 @@ pub fn router(
         cache_capacity: if enabled { capacity } else { 0 },
         balances: Mutex::default(),
     });
-    Ok(Router::new()
+    let mut router = Router::new();
+    if let Some(diagnostics) = diagnostics {
+        router = router.route(
+            "/api/pending-deploys/{sig}/height",
+            get(reads::pending_height).layer(Extension(diagnostics)),
+        );
+    }
+    Ok(router
         .route("/health", get(status::health))
         .route("/ready", get(status::ready))
         .route("/readiness", get(status::ready))
@@ -176,6 +185,29 @@ pub fn router(
             "/api/address/{address}/transfers",
             get(reads::address_transfers),
         )
+        .layer(middleware::from_fn_with_state(app.clone(), observe))
+        .with_state(app))
+}
+
+/// Exercise the real read handlers without the cache, sampler or observer traffic.
+#[cfg(test)]
+pub(crate) fn uncached_reads(
+    db: PgPool,
+    metrics: Arc<Metrics>,
+    config: Config,
+) -> anyhow::Result<Router> {
+    let app = Arc::new(App {
+        db,
+        node: NodeClient::new("127.0.0.1", 1, 1, "classic", Duration::from_secs(2), 1024)?,
+        metrics,
+        config,
+        cache: Mutex::default(),
+        cache_capacity: 0,
+        balances: Mutex::default(),
+    });
+    Ok(Router::new()
+        .route("/status", get(status::status))
+        .route("/api/blocks", get(reads::blocks))
         .layer(middleware::from_fn_with_state(app.clone(), observe))
         .with_state(app))
 }

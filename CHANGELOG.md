@@ -8,6 +8,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Optional durable native transfer replay with bounded workers and retained
+  response bytes, per-block recovery, separate coverage in `/status` and
+  Prometheus metrics, and `requeue-transfer BLOCK_HASH` for stopped jobs.
+  Run `migrate upgrade` before startup. Synchronous replay remains the default.
+
+- Optional pending deploy height diagnostics separate the signed lower bound
+  from evidence of a height deferral at each validator holding the deploy.
 - Optional Hasura Compose service and `scripts/full-init-hasura.sh` for
   Explorer's public GraphQL schema on the migrated Rust database.
 - When `ENABLE_ASI_TRANSFER_EXTRACTION=false`, standard Rust client and Wallet
@@ -18,11 +25,17 @@ All notable changes to this project are documented here. The format follows
   deployments from stored terms without contacting an observer. It is
   idempotent, requires the writer lock, and reconciles already materialized
   metrics buckets for the affected timestamps.
+- `TRACE_MAX_RESPONSE_BYTES` limits replay HTTP bodies to 64 MiB by default.
+  Prometheus and `/status` expose report size, decode time, pool wait and
+  transaction duration.
 
 ### Fixed
 
+- Indexing and transfer repair decode replay reports before taking the block
+  write connection or advisory lock. The `write` stage now excludes decoding.
 - `refresh_network_metrics_buckets()` recomputes every bucket in the configured
-  lookback window on each run, aligned to the existing bucket grid. Late rows
+  lookback window on each run, aligned to the existing bucket grid. It restores
+  missing buckets even before the earliest surviving row. Late rows
   whose timestamps belong to an older materialized bucket (non-monotonic
   ingestion and DAG siblings) are counted, and the trailing empty bucket at
   `v_range_end` is omitted.
@@ -46,7 +59,7 @@ All notable changes to this project are documented here. The format follows
 ## [0.1.0] - 2026-12-11
 
 First standalone release, extracted from
-[asi-chain-indexer#75](https://github.com/asi-alliance/asi-chain-indexer/pull/75)
+[asi-chain-indexer-python#75](https://github.com/asi-alliance/asi-chain-indexer-python/pull/75)
 at `38e6c716dbe240061a214a4497c4bb9ca9f306a2`.
 
 ### Added

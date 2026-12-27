@@ -226,6 +226,40 @@ async fn http_mock(router: Router) -> (NodeClient, tokio::task::JoinHandle<()>) 
 }
 
 #[tokio::test]
+async fn trace_limit_covers_declared_and_streamed_bodies_and_allows_exact_retries() {
+    use axum::body::Body;
+    for chunked in [false, true] {
+        let router = Router::new().route(
+            "/reporting/trace",
+            get(move || async move {
+                if chunked {
+                    Body::from_stream(futures::stream::iter([
+                        Ok::<_, std::io::Error>("abc"),
+                        Ok("def"),
+                    ]))
+                } else {
+                    Body::from("abcdef")
+                }
+            }),
+        );
+        let (client, server) = http_mock(router).await;
+        let metrics = Arc::new(Metrics::default());
+        let client = client.with_metrics(metrics.clone());
+        let error = client.trace_bytes("hash", 5).await.unwrap_err();
+        assert!(error.is::<ReplayTooLarge>());
+        assert!(error.to_string().contains("TRACE_MAX_RESPONSE_BYTES=5"));
+        assert_eq!(metrics.replay().oversized, Some(true));
+        assert_eq!(metrics.replay().trace_bytes, Some(6));
+        assert_eq!(client.trace_bytes("hash", 6).await.unwrap(), b"abcdef");
+        assert_eq!(metrics.replay().oversized, Some(false));
+        let scrape = metrics.encode().unwrap();
+        assert!(scrape.contains("indexer_trace_oversized_total 1\n"));
+        assert!(scrape.contains("indexer_trace_bytes_count 2\n"));
+        server.abort();
+    }
+}
+
+#[tokio::test]
 async fn observer_error_code_is_part_of_availability_and_gone_is_typed() {
     for (status, code, expected) in [
         (200, "", Some(Availability::Available)),
@@ -253,7 +287,7 @@ async fn observer_error_code_is_part_of_availability_and_gone_is_typed() {
         );
         assert!(
             client
-                .trace_bytes("hash")
+                .trace_bytes("hash", 1024)
                 .await
                 .unwrap_err()
                 .is::<ReplayHistoryGone>()

@@ -16,6 +16,8 @@ const METRICS_SQL: &str =
     include_str!("../../../migrations/20261212120000_optimize_network_metrics_refresh.sql");
 const METRICS_TAIL_SQL: &str =
     include_str!("../../../migrations/20261215010000_fix_network_metrics_tail.sql");
+const METRICS_LOOKBACK_SQL: &str =
+    include_str!("../../../migrations/20261226222400_restore_network_metrics_lookback.sql");
 
 /// The schema level every released database starts from.
 pub const BASELINE_VERSION: i64 = 20_261_212_000_000;
@@ -23,6 +25,10 @@ pub const BASELINE_VERSION: i64 = 20_261_212_000_000;
 pub const METRICS_VERSION: i64 = 20_261_212_120_000;
 /// Recompute the trailing network metrics bucket on each refresh.
 pub const METRICS_TAIL_VERSION: i64 = 20_261_215_010_000;
+/// Restore missing buckets across the entire network metrics lookback.
+pub const METRICS_LOOKBACK_VERSION: i64 = 20_261_226_222_400;
+/// Persist the handoff from the ordered writer to transfer workers.
+pub const TRANSFER_REPLAY_VERSION: i64 = 20_261_227_010_000;
 
 /// One baseline plus forward revisions. The list is explicit so the binary
 /// embeds exactly what it ships without pulling the sqlx macro stack.
@@ -52,33 +58,20 @@ pub(crate) fn migrator() -> Migrator {
                 Cow::Borrowed(METRICS_TAIL_SQL),
                 false,
             ),
-        ]),
-        ignore_missing: false,
-        locking: true,
-        no_tx: false,
-    }
-}
-
-#[cfg(test)]
-fn baseline_migrator() -> Migrator {
-    Migrator {
-        migrations: Cow::Owned(vec![baseline_migration().expect("embedded baseline")]),
-        ignore_missing: false,
-        locking: true,
-        no_tx: false,
-    }
-}
-
-#[cfg(test)]
-fn previous_migrator() -> Migrator {
-    Migrator {
-        migrations: Cow::Owned(vec![
-            baseline_migration().expect("embedded baseline"),
             Migration::new(
-                METRICS_VERSION,
-                Cow::Borrowed("optimize network metrics refresh"),
+                METRICS_LOOKBACK_VERSION,
+                Cow::Borrowed("restore network metrics lookback"),
                 MigrationType::Simple,
-                Cow::Borrowed(METRICS_SQL),
+                Cow::Borrowed(METRICS_LOOKBACK_SQL),
+                false,
+            ),
+            Migration::new(
+                TRANSFER_REPLAY_VERSION,
+                Cow::Borrowed("transfer replay jobs"),
+                MigrationType::Simple,
+                Cow::Borrowed(include_str!(
+                    "../../../migrations/20261227010000_transfer_replay_jobs.sql"
+                )),
                 false,
             ),
         ]),
@@ -86,6 +79,13 @@ fn previous_migrator() -> Migrator {
         locking: true,
         no_tx: false,
     }
+}
+
+#[cfg(test)]
+fn migrator_through(version: i64) -> Migrator {
+    let mut runner = migrator();
+    runner.migrations.to_mut().retain(|m| m.version <= version);
+    runner
 }
 
 /// Separate from the writer lock at `(14852, 703)`.
@@ -485,10 +485,10 @@ mod tests {
             let mut connection = connection(&name).await?;
             upgrade(&mut connection).await?;
             let status = status(&mut connection).await?;
-            ensure!(status.current == Some(METRICS_TAIL_VERSION), "{status:?}");
+            ensure!(status.current == Some(TRANSFER_REPLAY_VERSION), "{status:?}");
             ensure!(status.pending.is_empty() && status.modified.is_empty());
             upgrade(&mut connection).await?;
-            ensure!(applied_count(&mut connection).await? == 3);
+            ensure!(applied_count(&mut connection).await? == 5);
             let function: Option<String> = sqlx::query_scalar(
                 "SELECT to_regprocedure('public.refresh_network_metrics_buckets(integer,integer)')::text",
             )
@@ -508,7 +508,9 @@ mod tests {
         let (admin, name) = disposable().await?;
         let run = async {
             let mut connection = connection(&name).await?;
-            baseline_migrator().run(&mut connection).await?;
+            migrator_through(BASELINE_VERSION)
+                .run(&mut connection)
+                .await?;
             ensure!(
                 schema::catalog(&mut connection).await?
                     == serde_json::from_str::<BTreeMap<String, String>>(PROFILE)?
@@ -556,12 +558,18 @@ mod tests {
             let before = status(&mut connection).await?;
             ensure!(before.current == Some(BASELINE_VERSION), "{before:?}");
             ensure!(
-                before.pending == vec![METRICS_VERSION, METRICS_TAIL_VERSION],
+                before.pending
+                    == vec![
+                        METRICS_VERSION,
+                        METRICS_TAIL_VERSION,
+                        METRICS_LOOKBACK_VERSION,
+                        TRANSFER_REPLAY_VERSION
+                    ],
                 "{before:?}"
             );
             upgrade(&mut connection).await?;
-            ensure!(applied_count(&mut connection).await? == 3);
-            ensure!(status(&mut connection).await?.current == Some(METRICS_TAIL_VERSION));
+            ensure!(applied_count(&mut connection).await? == 5);
+            ensure!(status(&mut connection).await?.current == Some(TRANSFER_REPLAY_VERSION));
             baseline(&mut connection).await.unwrap_err();
             Ok(())
         }
@@ -632,7 +640,14 @@ mod tests {
                 .await?;
             let status = status(&mut connection).await?;
             ensure!(
-                status.modified == vec![BASELINE_VERSION, METRICS_VERSION, METRICS_TAIL_VERSION],
+                status.modified
+                    == vec![
+                        BASELINE_VERSION,
+                        METRICS_VERSION,
+                        METRICS_TAIL_VERSION,
+                        METRICS_LOOKBACK_VERSION,
+                        TRANSFER_REPLAY_VERSION
+                    ],
                 "{status:?}"
             );
             let error = upgrade(&mut connection).await.unwrap_err().to_string();
@@ -721,7 +736,9 @@ mod tests {
         let (admin, name) = disposable().await?;
         let run = async {
             let mut connection = connection(&name).await?;
-            previous_migrator().run(&mut connection).await?;
+            migrator_through(METRICS_VERSION)
+                .run(&mut connection)
+                .await?;
             ensure!(applied_count(&mut connection).await? == 2);
             let base = chrono::Utc::now().timestamp_millis();
             insert_metrics_row(&mut connection, "upgrade", 1, base).await?;
@@ -745,11 +762,25 @@ mod tests {
 
             let pending = status(&mut connection).await?;
             ensure!(pending.current == Some(METRICS_VERSION), "{pending:?}");
-            ensure!(pending.pending == vec![METRICS_TAIL_VERSION], "{pending:?}");
+            ensure!(
+                pending.pending
+                    == vec![
+                        METRICS_TAIL_VERSION,
+                        METRICS_LOOKBACK_VERSION,
+                        TRANSFER_REPLAY_VERSION
+                    ],
+                "{pending:?}"
+            );
             upgrade(&mut connection).await?;
             let after = status(&mut connection).await?;
-            ensure!(after.current == Some(METRICS_TAIL_VERSION), "{after:?}");
-            ensure!(applied_count(&mut connection).await? == 3);
+            ensure!(after.current == Some(TRANSFER_REPLAY_VERSION), "{after:?}");
+            let unverified: String = sqlx::query_scalar(
+                "SELECT value FROM indexer_state WHERE key='transfer_unverified_from'",
+            )
+            .fetch_one(&mut connection)
+            .await?;
+            ensure!(unverified == "0", "previous history must remain unverified");
+            ensure!(applied_count(&mut connection).await? == 5);
 
             sqlx::query("SELECT public.refresh_network_metrics_buckets(1, 300)")
                 .execute(&mut connection)
@@ -764,6 +795,83 @@ mod tests {
                 new_sum == (2, 2),
                 "fixed refresh must count late row: {new_sum:?}"
             );
+            Ok(())
+        }
+        .await;
+        drop_database(&admin, &name).await;
+        run
+    }
+
+    #[tokio::test]
+    #[ignore = "requires INDEXER_STORAGE_TEST_ADMIN_URL for a local PostgreSQL role with CREATEDB"]
+    async fn upgrade_restores_missing_metrics_buckets_on_the_original_grid() -> Result<()> {
+        let (admin, name) = disposable().await?;
+        let run = async {
+            let mut connection = connection(&name).await?;
+            migrator_through(METRICS_TAIL_VERSION).run(&mut connection).await?;
+            let base = 1_735_689_600_000;
+            let refresh = "SELECT public.refresh_network_metrics_buckets(1, 300)";
+            insert_metrics_row(&mut connection, "gap", 1, base).await?;
+            insert_metrics_row(&mut connection, "gap", 2, base + 600_000).await?;
+            sqlx::query(refresh).execute(&mut connection).await?;
+
+            // Only the newest bucket survives. A late row belongs to a lost bucket.
+            let deleted = sqlx::query(
+                "DELETE FROM public.network_metrics_buckets
+                 WHERE bucket_start < (SELECT max(bucket_start) FROM public.network_metrics_buckets)",
+            )
+            .execute(&mut connection)
+            .await?;
+            ensure!(deleted.rows_affected() == 11);
+            insert_metrics_row(&mut connection, "gap", 3, base + 500).await?;
+            upgrade(&mut connection).await?;
+            sqlx::query(refresh).execute(&mut connection).await?;
+
+            type Bucket = (i64, i64, i64, i64);
+            let grid = "SELECT (extract(epoch FROM bucket_start) * 1000)::bigint,
+                               (extract(epoch FROM bucket_end) * 1000)::bigint,
+                               deployments_count, transfers_count
+                        FROM public.network_metrics_buckets ORDER BY bucket_start";
+            let public_grid = "SELECT (extract(epoch FROM bucket_start) * 1000)::bigint,
+                                      (extract(epoch FROM bucket_end) * 1000)::bigint,
+                                      deployments_count, transfers_count
+                               FROM public.get_network_metrics($1, $1 * 12) ORDER BY bucket_start";
+            let start = base + 601_000 - 3_600_000;
+            let bucket = |i: i64, count| {
+                let begin = start + i * 300_000;
+                (begin, begin + 300_000, count, count)
+            };
+            let mut expected = (0..12).map(|i| bucket(i, 0)).collect::<Vec<Bucket>>();
+            expected[9] = bucket(9, 2);
+            expected[11] = bucket(11, 1);
+            let restored: Vec<Bucket> = sqlx::query_as(grid).fetch_all(&mut connection).await?;
+            ensure!(restored == expected, "restored grid: {restored:?}");
+            let public: Vec<Bucket> = sqlx::query_as(public_grid)
+                .bind(1)
+                .fetch_all(&mut connection)
+                .await?;
+            ensure!(public == expected, "public metrics: {public:?}");
+
+            // Lose an interior bucket and move the window two seconds off the grid.
+            sqlx::query("DELETE FROM public.network_metrics_buckets WHERE deployments_count = 2")
+                .execute(&mut connection)
+                .await?;
+            insert_metrics_row(&mut connection, "gap", 4, base + 602_000).await?;
+            // This row precedes the shifted boundary by one second but lies in bucket 0.
+            insert_metrics_row(&mut connection, "gap", 5, start + 1_000).await?;
+            sqlx::query(refresh).execute(&mut connection).await?;
+            expected[0] = bucket(0, 1);
+            expected.push(bucket(12, 1));
+            let shifted: Vec<Bucket> = sqlx::query_as(grid).fetch_all(&mut connection).await?;
+            ensure!(shifted == expected, "shifted grid: {shifted:?}");
+
+            // The public window ends at the newest bucket end. Two hours include
+            // all 13 buckets, including the first one that overlaps the lookback.
+            let public: Vec<Bucket> = sqlx::query_as(public_grid)
+                .bind(2)
+                .fetch_all(&mut connection)
+                .await?;
+            ensure!(public.ends_with(&expected), "shifted public metrics: {public:?}");
             Ok(())
         }
         .await;

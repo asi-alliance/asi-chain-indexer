@@ -2,10 +2,11 @@ mod rpc;
 mod schema;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use rpc::tests::sync_mock;
 
 use crate::metrics::Metrics;
 use anyhow::{Context, Result, bail, ensure};
-use bytes::Bytes;
 use prost_reflect::Value as Wire;
 use reqwest::{Client, Url};
 use rpc::{Rpc, payload, take_value};
@@ -52,6 +53,25 @@ impl fmt::Display for ReplayHistoryGone {
     }
 }
 impl std::error::Error for ReplayHistoryGone {}
+
+#[derive(Debug)]
+pub struct ReplayTooLarge {
+    hash: String,
+    limit: usize,
+    bytes: u64,
+}
+
+impl fmt::Display for ReplayTooLarge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "replay trace for {} exceeds effective TRACE_MAX_RESPONSE_BYTES={} (at least {} bytes)",
+            self.hash, self.limit, self.bytes
+        )
+    }
+}
+
+impl std::error::Error for ReplayTooLarge {}
 
 #[derive(Clone)]
 pub struct NodeClient {
@@ -161,7 +181,6 @@ impl NodeClient {
     async fn read(&self, name: &'static str, fields: &[(&str, Wire)], key: &str) -> Result<Value> {
         let _timer = self.timer(match name {
             "getBlock" => "block",
-            "getPendingDeploys" => "pending_deploys",
             other => other,
         });
         let response = self.rpc.unary(name, fields, self.rpc.timeout).await?;
@@ -342,9 +361,9 @@ impl NodeClient {
             .filter(|n| *n >= 0))
     }
 
-    pub async fn trace_bytes(&self, hash: &str) -> Result<Bytes> {
+    pub async fn trace_bytes(&self, hash: &str, limit: usize) -> Result<Vec<u8>> {
         let _timer = self.timer("trace");
-        let response = self
+        let mut response = self
             .http
             .get(self.url(&["reporting", "trace"]))
             .query(&[("blockHash", hash)])
@@ -358,7 +377,44 @@ impl NodeClient {
             "observer trace failed (HTTP {})",
             response.status()
         );
-        Ok(response.bytes().await?)
+        let check_size = |bytes: u64| -> Result<()> {
+            if bytes > limit as u64 {
+                if let Some(metrics) = &self.metrics {
+                    metrics.trace_size(bytes, true);
+                }
+                return Err(ReplayTooLarge {
+                    hash: hash.to_owned(),
+                    limit,
+                    bytes,
+                }
+                .into());
+            }
+            Ok(())
+        };
+        // A declared size can reject a response early. Chunked bodies still
+        // need a check before each append, independently of the gRPC limit.
+        let declared = response.content_length().unwrap_or(0);
+        check_size(declared)?;
+        let mut body = Vec::new();
+        body.try_reserve_exact(declared as usize)
+            .context("cannot reserve replay response buffer")?;
+        while let Some(chunk) = response.chunk().await? {
+            check_size(body.len() as u64 + chunk.len() as u64)?;
+            if body.len() + chunk.len() > body.capacity() {
+                let target = body
+                    .capacity()
+                    .saturating_mul(2)
+                    .max(body.len() + chunk.len())
+                    .min(limit);
+                body.try_reserve_exact(target - body.len())
+                    .context("cannot grow replay response buffer")?;
+            }
+            body.extend_from_slice(&chunk);
+        }
+        if let Some(metrics) = &self.metrics {
+            metrics.trace_size(body.len() as u64, false);
+        }
+        Ok(body)
     }
 
     pub async fn address_balance(&self, address: &str) -> Result<Value> {
@@ -398,7 +454,11 @@ impl NodeClient {
         )
     }
 
-    pub async fn pending_deploys(&self, filter: Option<&str>) -> Result<Value> {
+    pub async fn pending_deploys(
+        &self,
+        filter: Option<&str>,
+        diagnostics: bool,
+    ) -> Result<crate::pending::Snapshot> {
         let filter = filter.unwrap_or_default();
         let key = hex::decode(
             filter
@@ -406,22 +466,18 @@ impl NodeClient {
                 .or_else(|| filter.strip_prefix("0X"))
                 .unwrap_or(filter),
         )?;
-        let mut payload = self
-            .read(
+        let _timer = self.timer("pending_deploys");
+        let response = self
+            .rpc
+            .unary_response(
                 "getPendingDeploys",
                 &[("deployerPubkey", Wire::Bytes(key.into()))],
-                "payload",
+                self.rpc.timeout,
             )
             .await?;
-        let entries = payload["deploys"]
-            .as_array_mut()
-            .context("pending deploy list missing")?;
-        for entry in entries {
-            let mut deploy = entry["deploy"].take();
-            deploy["isRejected"] = entry["isRejected"].take();
-            *entry = deploy;
-        }
-        Ok(payload)
+        let (metadata, message, _) = response.into_parts();
+        let data = self.rpc.profile.normalize(payload(message, "payload")?)?;
+        crate::pending::Snapshot::new(data, diagnostics.then_some(&metadata))
     }
 
     pub async fn active_validators(&self) -> Result<Vec<Value>> {
