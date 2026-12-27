@@ -155,9 +155,15 @@ async fn run(command: cli::Command, alerts: alerts::Alerts) -> Result<()> {
     if !queued && !matches!(command, cli::Command::Finality { .. }) {
         replay::ensure_drained(&pool).await?;
     }
-    let db = storage::Store::new(pool.clone(), cfg.decimals as i32, cfg.start)
-        .with_transfer_extraction(cfg.transfers)
-        .with_replay_queue(queued);
+    let metrics = Arc::new(metrics::Metrics::default());
+    let db = storage::Store::new(
+        pool.clone(),
+        cfg.decimals as i32,
+        cfg.start,
+        metrics.clone(),
+    )
+    .with_transfer_extraction(cfg.transfers)
+    .with_replay_queue(queued);
     if command == cli::Command::BackfillIntents {
         let result = tokio::select! {
             result = db.backfill_transfer_intents() => result.map(|transfers| {
@@ -178,7 +184,6 @@ async fn run(command: cli::Command, alerts: alerts::Alerts) -> Result<()> {
                 != Some("1"),
         "native transfer backfill is required before startup"
     );
-    let metrics = Arc::new(metrics::Metrics::default());
     let node = node::NodeClient::new(
         &cfg.host,
         cfg.grpc,

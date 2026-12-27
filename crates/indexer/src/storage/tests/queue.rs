@@ -18,6 +18,15 @@ type Corpus = Vec<(Value, Vec<u8>)>;
 
 mod benchmark;
 
+#[test]
+fn worker_limit_respects_both_budgets() -> Result<()> {
+    assert_eq!(Settings::new(0, 100, 1, 200)?.response_limit, 200);
+    assert_eq!(Settings::new(3, 100, 1, 200)?.response_limit, 33);
+    assert_eq!(Settings::new(2, 100, 1, 32)?.response_limit, 32);
+    assert!(Settings::new(2, 1, 1, 32).is_err());
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database"]
 async fn replay_rollback_owner_changes_and_history_gaps() -> Result<()> {
@@ -26,7 +35,7 @@ async fn replay_rollback_owner_changes_and_history_gaps() -> Result<()> {
 
 async fn check_replay_recovery(pool: &PgPool) -> Result<()> {
     crate::migrate::migrator().run(pool).await?;
-    let db = Store::new(pool.clone(), 18, 0).with_replay_queue(true);
+    let db = Store::new(pool.clone(), 18, 0, Arc::new(Metrics::default())).with_replay_queue(true);
     let allowed = HashSet::new();
     let first = block("first", 1, &[], vec![deploy("d")]);
     let second = block("second", 1, &[], vec![deploy("d")]);
@@ -105,7 +114,7 @@ async fn check_replay_recovery(pool: &PgPool) -> Result<()> {
     replay::mark_gap(pool, "transfer_gap_from", 5).await?;
     let status = replay::status(pool).await?;
     ensure!(status["lag_blocks"] == 0 && status["complete_through"] == 3);
-    Store::new(pool.clone(), 18, 0)
+    Store::new(pool.clone(), 18, 0, Arc::new(Metrics::default()))
         .with_transfer_extraction(false)
         .index_block(
             &block("fallback", 2, &[], vec![deploy("plain")]),
@@ -117,7 +126,7 @@ async fn check_replay_recovery(pool: &PgPool) -> Result<()> {
     ensure!(status["complete_through"] == 1 && status["unverified_from"] == 2);
     replay::finish_repair(pool, false).await?;
     ensure!(replay::status(pool).await?["complete_through"] == 3);
-    Store::new(pool.clone(), 18, 0)
+    Store::new(pool.clone(), 18, 0, Arc::new(Metrics::default()))
         .with_transfer_extraction(false)
         .index_block(
             &block("empty-merge", 2, &["first", "second"], vec![]),
@@ -287,9 +296,10 @@ async fn replay_survives_faults_and_matches_the_synchronous_ledger() -> Result<(
     let mut expected = vec![];
     with_database(async |pool| {
         crate::migrate::migrator().run(pool).await?;
-        let sync = Store::new(pool.clone(), 18, 0);
+        let sync = Store::new(pool.clone(), 18, 0, Arc::new(Metrics::default()));
         for (body, wire) in &rows {
-            sync.index_block(body, Some(wire), &HashSet::new()).await?;
+            sync.index_block(body, Some(wire.clone()), &HashSet::new())
+                .await?;
         }
         expected = ledger(pool).await?;
         Ok(())
@@ -297,16 +307,13 @@ async fn replay_survives_faults_and_matches_the_synchronous_ledger() -> Result<(
     .await?;
     with_database(async |pool| {
         crate::migrate::migrator().run(pool).await?;
-        let make = || Store::new(pool.clone(), 18, 0).with_replay_queue(true);
+        let metrics = Arc::new(Metrics::default());
+        let make = || Store::new(pool.clone(), 18, 0, metrics.clone()).with_replay_queue(true);
         let db = make();
         let data = source(&rows, Duration::from_millis(2));
         let (node, server) = observer(data.clone()).await?;
-        let metrics = Arc::new(Metrics::default());
-        let settings = Settings {
-            workers: 2,
-            budget: 131072,
-            attempts: 2,
-        };
+        let node = node.with_metrics(metrics.clone());
+        let settings = Settings::new(2, 131072, 2, 1 << 20)?;
         let orphan = block("orphan", 2, &["absent"], vec![]);
         ensure!(
             db.index_block(&orphan, None, &HashSet::new())
@@ -364,6 +371,7 @@ async fn replay_survives_faults_and_matches_the_synchronous_ledger() -> Result<(
             .json()
             .await?;
         let progress = &public["transfer_replay"];
+        ensure!(progress["worker_response_limit_bytes"] == 65536);
         ensure!(public["indexer"]["last_indexed_block"] == 4 && progress["height"] == 4);
         ensure!(progress["complete_through"] == 0 && progress["stopped"] == 1);
         ensure!(progress["sample"][0]["block_hash"] == "a");
@@ -417,6 +425,7 @@ async fn replay_survives_faults_and_matches_the_synchronous_ledger() -> Result<(
             .await?;
         ensure!(public["transfer_replay"]["complete_through"] == 4);
         ensure!(public["transfer_replay"]["pending"] == 0);
+        ensure!(public["replay"]["decode_failed"] == false);
         api.abort();
         let actual = ledger(pool).await?;
         ensure!(actual.len() == expected.len(), "ledger row count changed");

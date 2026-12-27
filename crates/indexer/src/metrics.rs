@@ -28,6 +28,31 @@ pub struct SyncObservation {
     pub reachable: bool,
 }
 
+/// Last completed sample of each stage. Prefetch can run ahead of the writer.
+#[derive(Clone, Copy, Default, serde::Serialize)]
+pub(crate) struct ReplayStats {
+    pub trace_bytes: Option<u64>,
+    pub oversized: Option<bool>,
+    pub trace_fetch_seconds: Option<f64>,
+    pub trace_decode_seconds: Option<f64>,
+    pub decode_failed: Option<bool>,
+    pub pool_wait_seconds: Option<f64>,
+    pub transaction_seconds: Option<f64>,
+}
+
+pub(crate) struct StageTimer<'a> {
+    metrics: &'a Metrics,
+    stage: &'static str,
+    start: Instant,
+}
+
+impl Drop for StageTimer<'_> {
+    fn drop(&mut self) {
+        self.metrics
+            .stage(self.stage, self.start.elapsed().as_secs_f64());
+    }
+}
+
 /// One-second buckets bounded by the fixed 60-second wall-clock window.
 #[derive(Default)]
 struct Commits(VecDeque<(u64, u64)>);
@@ -84,6 +109,10 @@ pub struct Metrics {
     sync_duration: Histogram,
     node_duration: HistogramVec,
     stage_duration: HistogramVec,
+    trace_bytes: Histogram,
+    trace_oversized: IntCounter,
+    decode_failures: IntCounter,
+    replay: Mutex<ReplayStats>,
     http_duration: HistogramVec,
     loop_lag: Histogram,
     pending_count: Gauge,
@@ -190,7 +219,7 @@ impl Default for Metrics {
             ),
             replay_bytes: counter(
                 "transfer_replay_bytes_total",
-                "Replay bytes read by transfer workers.",
+                "Bytes in complete reports downloaded by transfer workers.",
             ),
             replay_jobs: register(
                 &r,
@@ -245,6 +274,19 @@ impl Default for Metrics {
                 STAGE_BUCKETS,
                 &["stage"],
             ),
+            trace_bytes: histogram(
+                "trace_bytes",
+                "Replay body bytes received or reported at rejection.",
+                &[
+                    1024., 16384., 262144., 1048576., 4194304., 16777216., 67108864., 268435456.,
+                ],
+            ),
+            trace_oversized: counter(
+                "trace_oversized_total",
+                "Replay bodies exceeding the configured limit.",
+            ),
+            decode_failures: counter("trace_decode_failures_total", "Invalid replay reports."),
+            replay: Mutex::default(),
             http_duration: histograms(
                 "http_request_duration_seconds",
                 "Monitoring and API request latency by route template.",
@@ -389,6 +431,40 @@ impl Metrics {
         self.stage_duration
             .with_label_values(&[name])
             .observe(seconds);
+        match name {
+            "trace_fetch" => self.replay.lock().unwrap().trace_fetch_seconds = Some(seconds),
+            "pool_wait" => self.replay.lock().unwrap().pool_wait_seconds = Some(seconds),
+            "transaction" => self.replay.lock().unwrap().transaction_seconds = Some(seconds),
+            _ => {}
+        }
+    }
+    pub fn time_stage(&self, stage: &'static str) -> StageTimer<'_> {
+        StageTimer {
+            metrics: self,
+            stage,
+            start: Instant::now(),
+        }
+    }
+    pub fn trace_size(&self, bytes: u64, oversized: bool) {
+        self.trace_bytes.observe(bytes as f64);
+        if oversized {
+            self.trace_oversized.inc();
+        }
+        let mut replay = self.replay.lock().unwrap();
+        replay.trace_bytes = Some(bytes);
+        replay.oversized = Some(oversized);
+    }
+    pub fn trace_decode(&self, seconds: f64, failed: bool) {
+        self.stage("trace_decode", seconds);
+        if failed {
+            self.decode_failures.inc();
+        }
+        let mut replay = self.replay.lock().unwrap();
+        replay.trace_decode_seconds = Some(seconds);
+        replay.decode_failed = Some(failed);
+    }
+    pub fn replay(&self) -> ReplayStats {
+        *self.replay.lock().unwrap()
     }
     pub fn node_request(&self, name: &'static str, seconds: f64) {
         self.node_duration

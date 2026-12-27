@@ -77,12 +77,13 @@ async fn bench(pool: &PgPool) -> Result<()> {
     let rows = load();
     let data = source(&rows, Duration::from_millis(8));
     let (node, observer) = observer(data.clone()).await?;
-    let store = Store::new(pool.clone(), 18, 0).with_replay_queue(n > 0);
+    let metrics = Arc::new(Metrics::default());
+    let node = node.with_metrics(metrics.clone());
+    let store = Store::new(pool.clone(), 18, 0, metrics.clone()).with_replay_queue(n > 0);
     store
         .index_block(&block("root", 0, &[], vec![]), None, &HashSet::new())
         .await?;
     store.advance_cursor(0).await?;
-    let metrics = Arc::new(Metrics::default());
     let app = api::router(pool.clone(), node.clone(), metrics.clone(), &cfg, None)?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = format!("http://{}/api/blocks?limit=5", listener.local_addr()?);
@@ -155,13 +156,11 @@ async fn bench(pool: &PgPool) -> Result<()> {
         for (i, (body, _)) in items.iter().enumerate() {
             let hash = required(&body["blockInfo"], "blockHash")?;
             let trace = if n == 0 && i <= WIDTH {
-                Some(node.trace_bytes(hash).await?)
+                Some(node.trace_bytes(hash, cfg.trace_limit).await?)
             } else {
                 None
             };
-            let outcome = store
-                .index_block(body, trace.as_deref(), &HashSet::new())
-                .await?;
+            let outcome = store.index_block(body, trace, &HashSet::new()).await?;
             metrics.committed(1, outcome.deploys, outcome.transfers);
             if i >= WIDTH - 1 {
                 cursor += 1;

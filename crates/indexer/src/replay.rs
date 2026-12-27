@@ -3,9 +3,8 @@
 use crate::{
     config::setting,
     metrics::Metrics,
-    node::{NodeClient, ReplayHistoryGone},
+    node::{NodeClient, ReplayHistoryGone, ReplayTooLarge},
     storage::Store,
-    trace,
 };
 use anyhow::{Result, ensure};
 use serde_json::Value;
@@ -19,26 +18,42 @@ use tokio::{task::JoinSet, time::sleep};
 #[derive(Clone, Copy)]
 pub struct Settings {
     pub workers: usize,
-    pub budget: usize,
+    pub response_limit: usize,
     pub attempts: i32,
 }
 impl Settings {
-    pub fn from_env() -> Result<Self> {
-        let config = Self {
-            workers: setting("TRANSFER_REPLAY_WORKERS", 0)?,
-            budget: setting("TRANSFER_REPLAY_BUDGET_BYTES", 128 * 1024 * 1024)?,
-            attempts: setting("TRANSFER_REPLAY_ATTEMPTS", 5)?,
-        };
-        ensure!(config.workers <= 8, "TRANSFER_REPLAY_WORKERS must be 0..8");
+    pub fn from_env(trace_limit: usize) -> Result<Self> {
+        Self::new(
+            setting("TRANSFER_REPLAY_WORKERS", 0)?,
+            setting("TRANSFER_REPLAY_BUDGET_BYTES", 128 * 1024 * 1024)?,
+            setting("TRANSFER_REPLAY_ATTEMPTS", 5)?,
+            trace_limit,
+        )
+    }
+
+    pub(crate) fn new(
+        workers: usize,
+        budget: usize,
+        attempts: i32,
+        trace_limit: usize,
+    ) -> Result<Self> {
+        ensure!(workers <= 8, "TRANSFER_REPLAY_WORKERS must be 0..8");
         ensure!(
-            (config.workers.max(1)..=i32::MAX as usize).contains(&config.budget),
+            (workers.max(1)..=i32::MAX as usize).contains(&budget),
             "invalid TRANSFER_REPLAY_BUDGET_BYTES"
         );
         ensure!(
-            (1..=100).contains(&config.attempts),
+            (1..=100).contains(&attempts),
             "TRANSFER_REPLAY_ATTEMPTS must be 1..100"
         );
-        Ok(config)
+        let response_limit = budget
+            .checked_div(workers)
+            .map_or(trace_limit, |share| share.min(trace_limit));
+        Ok(Self {
+            workers,
+            response_limit,
+            attempts,
+        })
     }
 }
 
@@ -96,7 +111,7 @@ pub async fn requeue(pool: &PgPool, hash: &str) -> Result<()> {
     Ok(())
 }
 
-// The per-worker share is reserved in full. There is no channel of fetched
+// Each worker has a fixed share of the budget. There is no channel of fetched
 // reports behind the decoder and no connection is held across an observer call.
 async fn process(
     store: &Store,
@@ -109,49 +124,26 @@ async fn process(
     let reports = if deploys.is_empty() {
         vec![]
     } else {
-        let started = Instant::now();
-        let fetched = async {
-            let mut response = node.trace_response(hash).await.map_err(|err| {
+        let wire = {
+            let _fetch = metrics.time_stage("trace_fetch");
+            node.trace_bytes(hash, limit).await.map_err(|err| {
                 if err.is::<ReplayHistoryGone>() {
                     "gone"
+                } else if err.is::<ReplayTooLarge>() {
+                    "oversized"
                 } else {
                     "observer"
                 }
-            })?;
-            if response
-                .content_length()
-                .is_some_and(|len| len > limit as u64)
-            {
-                return Err("oversized");
-            }
-            let mut wire = Vec::new();
-            while let Some(chunk) = response.chunk().await.map_err(|_| "observer")? {
-                metrics.replay_bytes.inc_by(chunk.len() as u64);
-                if chunk.len() > limit - wire.len() {
-                    return Err("oversized");
-                }
-                if wire.len() + chunk.len() > wire.capacity() {
-                    let target = (wire.capacity() * 2)
-                        .max(wire.len() + chunk.len())
-                        .min(limit);
-                    wire.try_reserve_exact(target - wire.len())
-                        .map_err(|_| "memory")?;
-                }
-                wire.extend_from_slice(&chunk);
-            }
-            Ok::<_, &'static str>(wire)
-        }
-        .await;
-        metrics.node_request("trace", started.elapsed().as_secs_f64());
-        let wire = fetched?;
+            })?
+        };
+        metrics.replay_bytes.inc_by(wire.len() as u64);
         let ids = deploys
             .iter()
             .map(|d| d["sig"].as_str().ok_or("identity"))
             .collect::<Result<Vec<_>, _>>()?;
-        let started = Instant::now();
-        let decoded = trace::decode(&wire, hash, &ids);
-        metrics.stage("trace_decode", started.elapsed().as_secs_f64());
-        decoded.map_err(|_| "invalid")?
+        store
+            .decode_trace(wire, hash, &ids)
+            .map_err(|_| "invalid")?
     };
     let started = Instant::now();
     let result = store.publish_replay(hash, &deploys, reports).await;
@@ -169,15 +161,7 @@ pub(crate) async fn attempt(
     hash: &str,
     settings: Settings,
 ) -> Result<()> {
-    match process(
-        store,
-        node,
-        hash,
-        settings.budget / settings.workers,
-        metrics,
-    )
-    .await
-    {
+    match process(store, node, hash, settings.response_limit, metrics).await {
         Ok(count) => metrics.replayed(count),
         Err(reason) => {
             if reason == "gone" {

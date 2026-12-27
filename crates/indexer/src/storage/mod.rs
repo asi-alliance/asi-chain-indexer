@@ -9,10 +9,15 @@ mod repair;
 mod tests;
 pub use classify::{asi_address, valid_vault_address};
 
+use crate::{metrics::Metrics, trace::DeployEvents};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use sqlx::{PgConnection, PgPool};
-use std::collections::{HashMap, HashSet};
+use sqlx::{Connection, PgConnection, PgPool, Postgres, pool::PoolConnection};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Instant,
+};
 
 #[derive(Clone)]
 pub struct Store {
@@ -21,6 +26,7 @@ pub struct Store {
     pub start_height: i64,
     extract: bool,
     pub(crate) replay_wake: Option<std::sync::Arc<tokio::sync::Notify>>,
+    metrics: Arc<Metrics>,
 }
 #[derive(Default, Debug)]
 pub struct IndexOutcome {
@@ -103,6 +109,18 @@ fn integer_json(v: &mut Value) {
     }
 }
 
+fn deploy_ids(deploys: &[Value]) -> Result<Vec<&str>> {
+    let ids = deploys
+        .iter()
+        .map(|v| required(v, "sig"))
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(
+        ids.iter().copied().collect::<HashSet<_>>().len() == ids.len(),
+        "duplicate block deploy ID"
+    );
+    Ok(ids)
+}
+
 fn parent_list(info: &Value) -> Result<Vec<String>> {
     items(info, "parentsHashList")?
         .iter()
@@ -139,14 +157,32 @@ async fn write_state(db: &mut PgConnection, key: &str, value: &str) -> Result<()
     Ok(())
 }
 impl Store {
-    pub fn new(pool: PgPool, decimals: i32, start_height: i64) -> Self {
+    pub fn new(pool: PgPool, decimals: i32, start_height: i64, metrics: Arc<Metrics>) -> Self {
         Self {
             pool,
             decimals,
             start_height,
             extract: true,
             replay_wake: None,
+            metrics,
         }
+    }
+    // Consume the response so only compact observations survive into the pool wait.
+    pub(crate) fn decode_trace(
+        &self,
+        trace: Vec<u8>,
+        hash: &str,
+        ids: &[&str],
+    ) -> Result<Vec<DeployEvents>> {
+        let start = Instant::now();
+        let events = crate::trace::decode(&trace, hash, ids);
+        self.metrics
+            .trace_decode(start.elapsed().as_secs_f64(), events.is_err());
+        events
+    }
+    async fn block_connection(&self) -> Result<PoolConnection<Postgres>> {
+        let _wait = self.metrics.time_stage("pool_wait");
+        Ok(self.pool.acquire().await?)
     }
     pub fn with_transfer_extraction(mut self, enabled: bool) -> Self {
         self.extract = enabled;
@@ -209,7 +245,7 @@ impl Store {
     pub async fn index_block(
         &self,
         block: &Value,
-        trace: Option<&[u8]>,
+        trace: Option<Vec<u8>>,
         allowed: &HashSet<String>,
     ) -> Result<IndexOutcome> {
         let info = &block["blockInfo"];
@@ -222,7 +258,24 @@ impl Store {
         let timestamp = number(&info["timestamp"]).unwrap_or(0);
         let finalized = info["isFinalized"].as_bool() == Some(true);
         let size = number(&info["blockSize"]);
-        let mut tx = self.pool.begin().await?;
+        let deploys = items(block, "deploys")?;
+        let ids = deploy_ids(deploys)?;
+        let needs_replay =
+            self.extract && self.replay_wake.is_none() && height > 0 && !deploys.is_empty();
+        // The reader omits reports for known hashes. Only the locked check below
+        // can authorize a metadata-only update without a required report.
+        let events = if needs_replay {
+            trace
+                .map(|body| self.decode_trace(body, hash, &ids))
+                .transpose()?
+        } else {
+            None
+        };
+
+        let _write = self.metrics.time_stage("write");
+        let mut connection = self.block_connection().await?;
+        let _transaction = self.metrics.time_stage("transaction");
+        let mut tx = connection.begin().await?;
         // Serialize competing writers of the same block before reading or writing its projections.
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 14852))")
             .bind(hash)
@@ -238,30 +291,15 @@ impl Store {
             tx.commit().await?;
             return Ok(IndexOutcome::default());
         }
-        let deploys = items(block, "deploys")?;
-        let ids = deploys
-            .iter()
-            .map(|v| required(v, "sig"))
-            .collect::<Result<Vec<_>>>()?;
         ensure!(
-            ids.iter().copied().collect::<HashSet<_>>().len() == ids.len(),
-            "duplicate block deploy ID"
+            !needs_replay || events.is_some(),
+            "missing native replay report"
         );
         let parents = parent_list(info)?;
         let missing = find_missing(&mut tx, &parents, height, self.start_height, allowed).await?;
         if !missing.is_empty() {
             return Err(MissingParents(missing).into());
         }
-        let events =
-            if self.extract && self.replay_wake.is_none() && height != 0 && !deploys.is_empty() {
-                Some(crate::trace::decode(
-                    trace.context("missing native replay report")?,
-                    hash,
-                    &ids,
-                )?)
-            } else {
-                None
-            };
         let mut bonds = json!(items(info, "bonds")?);
         integer_json(&mut bonds);
         let justifications = items(info, "justifications")?;

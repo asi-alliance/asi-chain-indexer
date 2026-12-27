@@ -75,44 +75,80 @@ pub(super) async fn apply_movements(
         .bind(block.hash).bind(block.height).bind(block.time).execute(&mut *db).await?;
     Ok(())
 }
+
+// The preflight read releases its connection before parsing. Only the repeated
+// check after the advisory lock can authorize a write.
+async fn repair_identity<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    hash: &str,
+    info: &Value,
+    lock: bool,
+) -> Result<(i64, i64, i32, Vec<String>)> {
+    let mut query = String::from(
+        "SELECT block_number, timestamp, token_decimals,
+            ARRAY(SELECT parent_hash FROM block_parents WHERE block_hash=$1 ORDER BY parent_index)
+         FROM blocks WHERE block_hash=$1",
+    );
+    if lock {
+        query.push_str(" FOR UPDATE");
+    }
+    let row: (i64, i64, i32, Vec<String>) = sqlx::query_as(&query)
+        .bind(hash)
+        .fetch_optional(db)
+        .await?
+        .context("repair requires an indexed block")?;
+    ensure!(
+        Some(row.0) == number(&info["blockNumber"]) && Some(row.1) == number(&info["timestamp"]),
+        "replay block identity differs from stored block"
+    );
+    if row.0 != 0 {
+        ensure!(
+            row.3 == parent_list(info)?,
+            "replay DAG parent edges differ from stored block"
+        );
+    }
+    Ok(row)
+}
+
 impl Store {
     /// Replay one already indexed block without changing the owner of a deploy
     /// that was included on multiple branches, or advancing the sync cursor.
     pub async fn repair_block(
         &self,
         block: &Value,
-        trace: Option<&[u8]>,
+        trace: Option<Vec<u8>>,
         allowed: &HashSet<String>,
     ) -> Result<()> {
         let info = &block["blockInfo"];
         let hash = required(info, "blockHash")?;
-        let mut tx = self.pool.begin().await?;
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 14852))")
-            .bind(hash)
-            .execute(&mut *tx)
-            .await?;
-        let (height,time,decimals):(i64,i64,i32)=sqlx::query_as("SELECT block_number,timestamp,token_decimals FROM blocks WHERE block_hash=$1 FOR UPDATE")
-            .bind(hash).fetch_optional(&mut *tx).await?.context("repair requires an indexed block")?;
-        ensure!(
-            Some(height) == number(&info["blockNumber"])
-                && Some(time) == number(&info["timestamp"]),
-            "replay block identity differs from stored block"
-        );
+        let reported_height = number(&info["blockNumber"]).context("missing block height")?;
         let deploys = items(block, "deploys")?;
-        let ids = deploys
-            .iter()
-            .map(|d| required(d, "sig"))
-            .collect::<Result<Vec<_>>>()?;
-        ensure!(
-            ids.iter().copied().collect::<HashSet<_>>().len() == ids.len(),
-            "duplicate repair deployment"
-        );
+        let ids = deploy_ids(deploys)?;
         if let Some(count) = info.get("deployCount") {
             ensure!(
                 count.as_u64() == Some(ids.len() as u64),
                 "incomplete deployment list for repair"
             )
         }
+        let reports = if reported_height != 0 && !ids.is_empty() {
+            repair_identity(&self.pool, hash, info, false).await?;
+            Some(self.decode_trace(
+                trace.context("missing native replay report for repair")?,
+                hash,
+                &ids,
+            )?)
+        } else {
+            None
+        };
+
+        let mut connection = self.block_connection().await?;
+        let _transaction = self.metrics.time_stage("transaction");
+        let mut tx = connection.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 14852))")
+            .bind(hash)
+            .execute(&mut *tx)
+            .await?;
+        let (height, time, decimals, parents) = repair_identity(&mut *tx, hash, info, true).await?;
         let omitted:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM deployments WHERE block_hash=$1 AND deploy_id<>ALL($2) AND coalesce(deployment_type,'') NOT IN ('genesis_bond','genesis_mint'))")
             .bind(hash).bind(&ids).fetch_one(&mut *tx).await?;
         ensure!(!omitted, "stored deployment missing from repair block");
@@ -128,29 +164,13 @@ impl Store {
             )
             .await?;
         } else {
-            let parents = parent_list(info)?;
-            let recorded: Vec<String> = sqlx::query_scalar(
-                "SELECT parent_hash FROM block_parents WHERE block_hash=$1 ORDER BY parent_index",
-            )
-            .bind(hash)
-            .fetch_all(&mut *tx)
-            .await?;
-            ensure!(
-                parents == recorded,
-                "replay DAG parent edges differ from stored block"
-            );
             ensure!(
                 find_missing(&mut tx, &parents, height, self.start_height, allowed)
                     .await?
                     .is_empty(),
                 "missing repair ancestor"
             );
-            if !ids.is_empty() {
-                let reports = crate::trace::decode(
-                    trace.context("missing native replay report for repair")?,
-                    hash,
-                    &ids,
-                )?;
+            if let Some(reports) = reports {
                 let existing: Vec<(String, String)> = sqlx::query_as(
                     "SELECT deploy_id,block_hash FROM deployments WHERE deploy_id=ANY($1) ORDER BY deploy_id FOR UPDATE",
                 )

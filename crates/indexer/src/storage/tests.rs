@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod queue;
+mod replay;
 
 const PK: &str = "0479be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8";
 const ADDR: &str = "1111PXDQTDEd4XNuX4YWoB6XeL7ssWvhePGD2XmkENkG5sHfAMW9Q";
@@ -163,7 +164,7 @@ async fn exercise(pool: &PgPool) -> Result<()> {
     if let Some(path) = std::env::var_os("INDEXER_STORAGE_REFERENCE_FIXTURE") {
         return compare_python(pool, &serde_json::from_slice(&std::fs::read(path)?)?).await;
     }
-    let store = Store::new(pool.clone(), 18, 0);
+    let store = Store::new(pool.clone(), 18, 0, Arc::default());
     let allowed = HashSet::new();
     let mut genesis = block(
         "root",
@@ -184,14 +185,14 @@ async fn exercise(pool: &PgPool) -> Result<()> {
     let b = block("b", 1, &["root"], vec![deploy("same")]);
     ensure!(
         store
-            .index_block(&a, Some(&report("a", "same", vec![call()])), &allowed)
+            .index_block(&a, Some(report("a", "same", vec![call()])), &allowed)
             .await?
             .transfers
             == 0
     );
     ensure!(
         store
-            .index_block(&b, Some(&report("b", "same", vec![call()])), &allowed)
+            .index_block(&b, Some(report("b", "same", vec![call()])), &allowed)
             .await?
             .transfers
             == 0
@@ -201,7 +202,7 @@ async fn exercise(pool: &PgPool) -> Result<()> {
         store
             .index_block(
                 &sibling,
-                Some(&report("s", "unrelated", vec![response(true)])),
+                Some(report("s", "unrelated", vec![response(true)])),
                 &allowed
             )
             .await?
@@ -213,7 +214,7 @@ async fn exercise(pool: &PgPool) -> Result<()> {
         store
             .index_block(
                 &complete,
-                Some(&report("c", "later", vec![response(true)])),
+                Some(report("c", "later", vec![response(true)])),
                 &allowed
             )
             .await?
@@ -275,7 +276,7 @@ async fn exercise(pool: &PgPool) -> Result<()> {
     events.push(response(true));
     ensure!(
         store
-            .index_block(&invalid, Some(&report("bad", "rollback", events)), &allowed)
+            .index_block(&invalid, Some(report("bad", "rollback", events)), &allowed)
             .await
             .is_err()
     );
@@ -351,7 +352,7 @@ async fn exercise(pool: &PgPool) -> Result<()> {
     store.clear_pending().await?;
     ensure!(store.state("pending_deploys_status").await?.is_none());
     // Historical replay uses the stored precision and leaves the cursor and branch owner intact.
-    let repair = Store::new(pool.clone(), 8, 0);
+    let repair = Store::new(pool.clone(), 8, 0, Arc::default());
     for (id, parent) in [("i1", "a"), ("i2", "b")] {
         let body = block(id, 2, &[parent], vec![deploy("immediate")]);
         let wire = report(id, "immediate", vec![call(), response(true)]);
@@ -359,7 +360,7 @@ async fn exercise(pool: &PgPool) -> Result<()> {
         let wire =
             String::from_utf8(wire)?.replace("\"channel\":\"result\"", "\"channel\":\"immediate\"");
         store
-            .index_block(&body, Some(wire.as_bytes()), &allowed)
+            .index_block(&body, Some(wire.into_bytes()), &allowed)
             .await?;
     }
     let unchanged = "SELECT jsonb_build_array(
@@ -379,7 +380,7 @@ async fn exercise(pool: &PgPool) -> Result<()> {
             repair
                 .repair_block(
                     body,
-                    Some(&report(
+                    Some(report(
                         required(&body["blockInfo"], "blockHash")?,
                         deployment,
                         events,
@@ -394,7 +395,7 @@ async fn exercise(pool: &PgPool) -> Result<()> {
             let wire = String::from_utf8(report(id, "immediate", vec![call(), response(true)]))?
                 .replace("\"channel\":\"result\"", "\"channel\":\"immediate\"");
             repair
-                .repair_block(&body, Some(wire.as_bytes()), &allowed)
+                .repair_block(&body, Some(wire.into_bytes()), &allowed)
                 .await?;
         }
         let owner: (String, i32) = sqlx::query_as(
@@ -418,7 +419,7 @@ async fn exercise(pool: &PgPool) -> Result<()> {
     let bad = report("c", "later", vec![response(false)]);
     ensure!(
         repair
-            .repair_block(&complete, Some(&bad), &allowed)
+            .repair_block(&complete, Some(bad), &allowed)
             .await
             .is_err()
     );
@@ -436,7 +437,7 @@ async fn exercise(pool: &PgPool) -> Result<()> {
     repair
         .repair_block(
             &legacy,
-            Some(&report("legacy", "old", vec![call(), response(true)])),
+            Some(report("legacy", "old", vec![call(), response(true)])),
             &allowed,
         )
         .await?;
@@ -521,7 +522,7 @@ async fn check_unverified_transfers(
     );
     let wire = report("confirmed", "uit-confirmed", vec![call(), response(true)]);
     let outcome = store
-        .index_block(&confirmed, Some(&wire), &HashSet::new())
+        .index_block(&confirmed, Some(wire), &HashSet::new())
         .await?;
     ensure!(outcome.transfers == 1);
     let confirmed: Vec<String> =
@@ -587,7 +588,7 @@ async fn check_unverified_transfers(
         "backfill must be idempotent"
     );
 
-    let repair = Store::new(pool.clone(), 8, 0);
+    let repair = Store::new(pool.clone(), 8, 0, Arc::default());
     let replay_term = super::intents::template(super::intents::SDK, from, &to, "42");
     let replay = block(
         "replayed",
@@ -602,7 +603,7 @@ async fn check_unverified_transfers(
         .await?;
     let replay_wire = report("replayed", "uit-replayed", vec![call(), response(true)]);
     repair
-        .repair_block(&replay, Some(&replay_wire), &HashSet::new())
+        .repair_block(&replay, Some(replay_wire), &HashSet::new())
         .await?;
     let replayed_status: Vec<String> =
         sqlx::query_scalar("SELECT status FROM transfers WHERE deploy_id='uit-replayed'")
@@ -627,7 +628,7 @@ async fn check_unverified_transfers(
         .await?;
     let rejected_wire = report("rejected", "uit-rejected", vec![call(), response(false)]);
     repair
-        .repair_block(&rejected, Some(&rejected_wire), &HashSet::new())
+        .repair_block(&rejected, Some(rejected_wire), &HashSet::new())
         .await?;
     let remaining: i64 =
         sqlx::query_scalar("SELECT count(*) FROM transfers WHERE deploy_id='uit-rejected'")
@@ -650,7 +651,9 @@ async fn check_repair_projection(pool: &PgPool, store: &Store, repair: &Store) -
     let body = block("partial", 1, &["root"], vec![deploy("partial-payment")]);
     let events = (0..3).flat_map(|_| [call(), response(true)]).collect();
     let wire = report("partial", "partial-payment", events);
-    store.index_block(&body, Some(&wire), &allowed).await?;
+    store
+        .index_block(&body, Some(wire.clone()), &allowed)
+        .await?;
     let projection="SELECT l.call_index,l.transfer_id,t.created_at::text FROM native_transfer_lifecycle l
         LEFT JOIN transfers t ON t.id=l.transfer_id WHERE l.completion_deploy_id='partial-payment' ORDER BY l.call_index";
     let before: Vec<(i32, i64, String)> = sqlx::query_as(projection).fetch_all(pool).await?;
@@ -673,7 +676,9 @@ async fn check_repair_projection(pool: &PgPool, store: &Store, repair: &Store) -
     .fetch_one(pool)
     .await?;
     ensure!(missing.is_none());
-    repair.repair_block(&body, Some(&wire), &allowed).await?;
+    repair
+        .repair_block(&body, Some(wire.clone()), &allowed)
+        .await?;
     let after: Vec<(i32, i64, String)> = sqlx::query_as(projection).fetch_all(pool).await?;
     ensure!(
         after.len() == 3 && after[..2] == before[..2] && after[2].1 != before[2].1,
@@ -689,7 +694,7 @@ async fn check_repair_projection(pool: &PgPool, store: &Store, repair: &Store) -
     ensure!(corrected == 3);
     let obsolete:i64=sqlx::query_scalar("SELECT count(*) FROM transfers WHERE deploy_id='partial-payment' AND native_result_id IS NULL").fetch_one(pool).await?;
     ensure!(obsolete == 0);
-    repair.repair_block(&body, Some(&wire), &allowed).await?;
+    repair.repair_block(&body, Some(wire), &allowed).await?;
     let repeated: Vec<(i32, i64, String)> = sqlx::query_as(projection).fetch_all(pool).await?;
     ensure!(
         repeated == after,
@@ -699,13 +704,13 @@ async fn check_repair_projection(pool: &PgPool, store: &Store, repair: &Store) -
 }
 
 async fn compare_python(pool: &PgPool, fixture: &Value) -> Result<()> {
-    let store = Store::new(pool.clone(), 18, 0);
+    let store = Store::new(pool.clone(), 18, 0, Arc::default());
     let allowed = HashSet::new();
     let steps = items(fixture, "steps")?;
     for step in steps {
         let body = required(step, "wire")?.as_bytes();
         let result = store
-            .index_block(&step["block"], Some(body), &allowed)
+            .index_block(&step["block"], Some(body.to_vec()), &allowed)
             .await;
         ensure!(
             result.is_ok()

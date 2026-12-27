@@ -182,6 +182,9 @@ async fn status_data(s: &Shared) -> Result<Value, ApiError> {
         initial_height.unwrap_or(cfg.start) == 0
     };
     replay["workers"] = json!(cfg.replay.workers);
+    if cfg.replay.workers > 0 {
+        replay["worker_response_limit_bytes"] = json!(cfg.replay.response_limit);
+    }
     if !cfg.transfers {
         replay["complete_through"] = Value::Null;
     }
@@ -195,11 +198,13 @@ async fn status_data(s: &Shared) -> Result<Value, ApiError> {
             "sync_percentage": percentage, "syncing_from_genesis": from_genesis
         },
         "coverage": coverage(&decode("block_coverage")),
+        "replay": s.metrics.replay(),
         "block_finality": {
             "recent": decode("block_finality_status"), "history": decode("block_finality_history_status")
         },
         "observer_identity": decode("observer_identity"), "database": database,
         "config": {"sync_interval": cfg.interval.as_secs_f64(), "batch_size": cfg.batch,
+            "trace_max_response_bytes": cfg.trace_limit,
             "start_from_block": cfg.start, "initial_history_height": initial_height},
         "client": {"node_host": cfg.host, "grpc_port": cfg.grpc, "http_port": cfg.http},
         "node": {

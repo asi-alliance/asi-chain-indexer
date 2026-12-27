@@ -14,6 +14,7 @@ pub struct Config {
     pub protocol: String,
     pub timeout: Duration,
     pub grpc_limit: usize,
+    pub trace_limit: usize,
     pub decimals: u32,
     pub listen: u16,
     pub start: i64,
@@ -96,6 +97,7 @@ fn endpoints(s: &str) -> Result<Vec<(String, u16)>> {
 
 impl Config {
     pub fn from_env() -> Result<Self> {
+        let trace_limit = setting("TRACE_MAX_RESPONSE_BYTES", 64 * 1024 * 1024)?;
         let config = Self {
             database: setting(
                 "DATABASE_URL",
@@ -110,6 +112,7 @@ impl Config {
             protocol: setting("NODE_PROTOCOL_PROFILE", "uint256".to_owned())?,
             timeout: duration("NODE_TIMEOUT", 30., 0.001)?,
             grpc_limit: setting("GRPC_MAX_RECEIVE_MESSAGE_BYTES", 64 * 1024 * 1024)?,
+            trace_limit,
             decimals: setting("NATIVE_TOKEN_DECIMALS", 18)?,
             listen: setting("MONITORING_PORT", 9090)?,
             start: setting("START_FROM_BLOCK", 0)?,
@@ -120,7 +123,7 @@ impl Config {
             recovery_steps: setting("ANCESTOR_RECOVERY_STEPS", 64)?,
             finality_window: setting("FINALITY_RECENT_HEIGHTS", 64)?,
             transfers: enabled("ENABLE_ASI_TRANSFER_EXTRACTION", true)?,
-            replay: crate::replay::Settings::from_env()?,
+            replay: crate::replay::Settings::from_env(trace_limit)?,
             pending_nodes: endpoints(&env::var("PENDING_DEPLOYS_NODES").unwrap_or_default())?,
             pending_diagnostics: enabled("PENDING_DEPLOYS_DIAGNOSTICS", false)?,
             pending_interval: duration("PENDING_DEPLOYS_INTERVAL", 1., 0.2)?,
@@ -137,6 +140,10 @@ impl Config {
                 && config.recovery_steps > 0
                 && config.finality_window > 0,
             "invalid sync bounds"
+        );
+        ensure!(
+            (1..=i32::MAX as usize).contains(&config.trace_limit),
+            "TRACE_MAX_RESPONSE_BYTES must be between 1 and 2147483647"
         );
         ensure!(
             config.decimals <= 77

@@ -182,7 +182,7 @@ Migration commands also read `MIGRATION_STATEMENT_TIMEOUT_SECONDS` (default
 | --- | --- |
 | `GET /health` | Process liveness |
 | `GET /ready`, `GET /readiness` | Database and observer readiness (`503` when unavailable) |
-| `GET /status` | Cursor, tip, lag, coverage, finality and configuration |
+| `GET /status` | Cursor, tip, lag, coverage, finality, replay timings and configuration |
 | `GET /metrics` | Prometheus exposition |
 | `GET /api/stats/network` | Network summary, deployment mix and trailing rates |
 | `GET /api/blocks` | Paginated blocks |
@@ -243,6 +243,12 @@ Read `transfer_replay` in `GET /status` for the earliest unfinished height, stop
 and known history gaps. See the [recovery procedure](docs/configuration.md#durable-transfer-replay)
 and [mixed load measurements](docs/performance.md#durable-transfer-replay).
 
+**Replay limits.** The synchronous writer and transfer repair validate each replay before
+acquiring the block transaction's connection. The default HTTP body limit is
+64 MiB per report. Queued workers also respect their share of the response
+budget. See [replay limits and timings](docs/configuration.md#replay-limits-and-timings)
+for sizing and diagnostics.
+
 **Idle cost.** Maintenance reuses the finalized header from the sync cycle. A
 caught-up writer asks the observer for one header per cycle and reads the validator
 feed only when maintenance runs, by default every 60 seconds.
@@ -284,6 +290,9 @@ existing buckets can be recomputed safely with
 | --- | --- |
 | `indexer_chain_deployments_per_second` | Stored deploy inclusions in the minute ending at the latest indexed non-genesis block timestamp |
 | `indexer_indexing_deployments_per_second` | Newly committed deploys in the last minute of wall time |
+| `indexer_trace_bytes` | Histogram of replay body sizes, including rejected sizes |
+| `indexer_trace_oversized_total` / `indexer_trace_decode_failures_total` | Size limit rejections and invalid replay reports |
+| `indexer_block_stage_duration_seconds` | Per-stage latency including replay fetch, decode, pool wait and block transaction |
 | `process_cpu_seconds_total` | CPU seconds used by the Linux service process |
 | `process_resident_memory_bytes` | Current resident memory of the Linux service process |
 
