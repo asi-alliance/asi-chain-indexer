@@ -1,6 +1,7 @@
 # ASI Chain Indexer — Rust
 
 [![CI (dev)](https://github.com/asi-alliance/asi-chain-indexer/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/asi-alliance/asi-chain-indexer/actions/workflows/ci.yml)
+[![CI (main)](https://github.com/asi-alliance/asi-chain-indexer/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/asi-alliance/asi-chain-indexer/actions/workflows/ci.yml)
 [![Rust 1.97.0](https://img.shields.io/badge/rust-1.97.0-orange)](rust-toolchain.toml)
 [![PostgreSQL 18.6](https://img.shields.io/badge/postgresql-18.6-blue)](docker-compose.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
@@ -188,6 +189,7 @@ Migration commands also read `MIGRATION_STATEMENT_TIMEOUT_SECONDS` (default
 | `GET /api/deployments` | Paginated deployments, filterable by deployer and error flag |
 | `GET /api/deployments/search?q=` | Deployment search |
 | `GET /api/deployments/{id}` | Deployment by identifier |
+| `GET /api/pending-deploys/{sig}/height` | Optional [pending height diagnostics](docs/configuration.md#pending-height-diagnostics) for one signature |
 | `GET /api/transfers` | Paginated transfers, including unverified source-derived requests |
 | `GET /api/validators` | Current validator set |
 | `GET /api/address/{address}` | Balance for a vault address |

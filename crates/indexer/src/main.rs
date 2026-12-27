@@ -6,6 +6,7 @@ mod coverage;
 mod metrics;
 mod migrate;
 mod node;
+mod pending;
 mod schema;
 mod storage;
 mod sync;
@@ -206,8 +207,16 @@ async fn run(command: cli::Command, alerts: alerts::Alerts) -> Result<()> {
         return tokio::select! {result=writer.repair_history()=>result, lost=watch_writer(lock)=>lost};
     }
     let mut jobs: JoinSet<Result<()>> = JoinSet::new();
+    let diagnostics = (cfg.pending_diagnostics && !cfg.pending_nodes.is_empty())
+        .then(pending::Diagnostics::default);
     if enabled("ENABLE_HEALTH_CHECK", true)? || enabled("ENABLE_METRICS", true)? {
-        let app = api::router(pool.clone(), node, metrics.clone(), &cfg)?;
+        let app = api::router(
+            pool.clone(),
+            node,
+            metrics.clone(),
+            &cfg,
+            diagnostics.clone(),
+        )?;
         let listener = tokio::net::TcpListener::bind(("0.0.0.0", cfg.listen)).await?;
         jobs.spawn(async move {
             axum::serve(listener, app).await?;
@@ -221,7 +230,7 @@ async fn run(command: cli::Command, alerts: alerts::Alerts) -> Result<()> {
     let task = services.clone();
     jobs.spawn(async move { task.observe().await });
     let task = services.clone();
-    jobs.spawn(async move { task.pending().await });
+    jobs.spawn(async move { task.pending(diagnostics).await });
     jobs.spawn(watch_writer(lock));
     let stall = setting("SYNC_STALL_THRESHOLD", 3usize)?;
     let stuck = setting("CURSOR_STUCK_CYCLES", 3usize)?;
