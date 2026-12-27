@@ -57,6 +57,28 @@ async fn check_retry(pool: &PgPool) -> Result<()> {
     let ok = metrics.replay();
     ensure!(ok.decode_failed == Some(false));
     ensure!(ok.pool_wait_seconds.is_some() && ok.transaction_seconds.is_some());
+    for (candidate, expected) in [
+        (
+            block("absent", 1, &[], vec![deploy("d")]),
+            "repair requires an indexed block",
+        ),
+        (
+            block("retry", 2, &[], vec![deploy("d")]),
+            "replay block identity differs",
+        ),
+        (
+            block("retry", 1, &["wrong"], vec![deploy("d")]),
+            "replay DAG parent edges differ",
+        ),
+    ] {
+        for invalid in [None, Some(b"{".to_vec())] {
+            let err = store
+                .repair_block(&candidate, invalid, &allowed)
+                .await
+                .unwrap_err();
+            ensure!(err.to_string().contains(expected), "{err}");
+        }
+    }
     let mut lock = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('retry', 14852))")
         .execute(&mut *lock)
@@ -87,6 +109,89 @@ async fn check_retry(pool: &PgPool) -> Result<()> {
             .fetch_all(pool)
             .await?;
     ensure!(raw == [MAX_UINT]);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a local PostgreSQL role with CREATEDB"]
+async fn oversized_trace_holds_the_cursor_until_sync_retries() -> Result<()> {
+    with_database(check_oversized_sync).await
+}
+
+async fn check_oversized_sync(pool: &PgPool) -> Result<()> {
+    use crate::{node, sync::Sync};
+    use axum::routing::get;
+
+    crate::migrate::migrator().run(pool).await?;
+    let metrics = Arc::new(Metrics::default());
+    let wire = report("h1", "d1", vec![call(), response(true)]);
+    let limit = wire.len();
+    let cfg = Config {
+        start: 1,
+        transfers: true,
+        trace_limit: limit,
+        delay: Duration::ZERO,
+        ..Config::from_env()?
+    };
+    let store = Store::new(pool.clone(), 18, cfg.start, metrics.clone());
+    let (grpc, observer) = node::sync_mock().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let requests = Arc::new(AtomicU64::new(0));
+    let attempts = requests.clone();
+    let app = api::uncached_reads(pool.clone(), metrics.clone(), cfg.clone())?.route(
+        "/reporting/trace",
+        get(move || {
+            let mut response = wire.clone();
+            if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                response.push(b' ');
+            }
+            async move { response }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let client = reqwest::Client::builder().no_proxy().build()?;
+    let status = async || -> Result<Value> {
+        Ok(client
+            .get(format!("http://{addr}/status"))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
+    };
+    let node = node::NodeClient::new(
+        "127.0.0.1",
+        grpc,
+        addr.port(),
+        "classic",
+        Duration::from_secs(5),
+        1024 * 1024,
+    )?
+    .with_metrics(metrics.clone());
+    let mut sync = Sync::new(store, node, metrics, cfg).await?;
+    let error = sync.cycle().await.unwrap_err();
+    ensure!(
+        error.to_string().contains("TRACE_MAX_RESPONSE_BYTES"),
+        "{error}"
+    );
+    ensure!(sync.store.cursor().await?.is_none() && !sync.store.has_block("h1").await?);
+    let rejected = status().await?;
+    ensure!(rejected["indexer"]["last_indexed_block"] == -1);
+    ensure!(rejected["replay"]["oversized"] == true);
+    ensure!(rejected["replay"]["trace_bytes"] == limit + 1);
+    ensure!(rejected["replay"]["trace_decode_seconds"].is_null());
+
+    sync.cycle().await?;
+    ensure!(requests.load(Ordering::Relaxed) == 2);
+    ensure!(sync.store.cursor().await? == Some(1) && sync.store.has_block("h1").await?);
+    let retried = status().await?;
+    ensure!(retried["indexer"]["last_indexed_block"] == 1);
+    ensure!(retried["replay"]["oversized"] == false);
+    ensure!(retried["replay"]["trace_bytes"] == limit);
+    ensure!(retried["database"]["total_transfers"] == 1);
+    server.abort();
+    observer.abort();
     Ok(())
 }
 

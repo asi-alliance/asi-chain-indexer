@@ -31,12 +31,19 @@ or startup fails.
 The writer and `reindex-transfers` reject a `/reporting/trace` response if its
 declared length exceeds `TRACE_MAX_RESPONSE_BYTES`. They also check the cumulative
 bytes before appending each chunk. A body exactly at the limit is allowed.
-The gRPC message limit is independent. Allow memory for several prefetched
+The client reserves the validated declared length when available and caps
+buffer growth requests at the limit for streamed responses. This bounds
+retained response bytes. The HTTP client delivers each chunk before the size
+check, so allow additional memory for that chunk, reallocations, prefetched
 responses, JSON parsing and decoded events when sizing `BLOCK_PREFETCH`.
+The gRPC message limit is independent.
 
 The ordered writer validates the replay and releases the response buffer
 before waiting for the block write connection. The block lock still protects the
-existing-block check and all ledger updates. A missing, invalid or oversized
+existing-block check and all ledger updates. Transfer repair also checks the
+stored block identity and ordered parents with a short read before decoding.
+It releases that connection before parsing and repeats the checks under the
+write lock. A missing, invalid or oversized
 required replay prevents the write and keeps the sync cursor behind that
 height. Check the observer response and memory budget before raising the
 limit and restarting. HTTP 410 still signals permanently unavailable history.

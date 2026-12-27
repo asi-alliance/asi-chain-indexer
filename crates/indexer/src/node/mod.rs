@@ -2,6 +2,8 @@ mod rpc;
 mod schema;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use rpc::tests::sync_mock;
 
 use crate::metrics::Metrics;
 use anyhow::{Context, Result, bail, ensure};
@@ -370,12 +372,22 @@ impl NodeClient {
         };
         // A declared size can reject a response early. Chunked bodies still
         // need a check before each append, independently of the gRPC limit.
-        if let Some(len) = response.content_length() {
-            check_size(len)?;
-        }
+        let declared = response.content_length().unwrap_or(0);
+        check_size(declared)?;
         let mut body = Vec::new();
+        body.try_reserve_exact(declared as usize)
+            .context("cannot reserve replay response buffer")?;
         while let Some(chunk) = response.chunk().await? {
             check_size(body.len() as u64 + chunk.len() as u64)?;
+            if body.len() + chunk.len() > body.capacity() {
+                let target = body
+                    .capacity()
+                    .saturating_mul(2)
+                    .max(body.len() + chunk.len())
+                    .min(limit);
+                body.try_reserve_exact(target - body.len())
+                    .context("cannot grow replay response buffer")?;
+            }
             body.extend_from_slice(&chunk);
         }
         if let Some(metrics) = &self.metrics {
