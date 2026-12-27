@@ -22,7 +22,8 @@ All notable changes to this project are documented here. The format follows
 ### Fixed
 
 - `refresh_network_metrics_buckets()` recomputes every bucket in the configured
-  lookback window on each run, aligned to the existing bucket grid. Late rows
+  lookback window on each run, aligned to the existing bucket grid. It restores
+  missing buckets even before the earliest surviving row. Late rows
   whose timestamps belong to an older materialized bucket (non-monotonic
   ingestion and DAG siblings) are counted, and the trailing empty bucket at
   `v_range_end` is omitted.
