@@ -180,7 +180,7 @@ Migration commands also read `MIGRATION_STATEMENT_TIMEOUT_SECONDS` (default
 | --- | --- |
 | `GET /health` | Process liveness |
 | `GET /ready`, `GET /readiness` | Database and observer readiness (`503` when unavailable) |
-| `GET /status` | Cursor, tip, lag, coverage, finality and configuration |
+| `GET /status` | Cursor, tip, lag, coverage, finality, replay timings and configuration |
 | `GET /metrics` | Prometheus exposition |
 | `GET /api/stats/network` | Network summary, deployment mix and trailing rates |
 | `GET /api/blocks` | Paginated blocks |
@@ -234,6 +234,12 @@ partial; otherwise the writer reports both heights and stops. Pruned bodies are
 recorded in the coverage ledger. HTTP 410 for a required replay stops the writer
 so an operator can select an observer that still serves the history.
 
+**Replay limits.** The writer and transfer repair validate each replay before
+acquiring the block transaction's connection. The default HTTP body limit is
+64 MiB per report. An oversized or invalid report leaves the block available
+for retry. See [replay limits and timings](docs/configuration.md#replay-limits-and-timings)
+for sizing and diagnostics.
+
 **Idle cost.** Maintenance reuses the finalized header from the sync cycle. A
 caught-up writer asks the observer for one header per cycle and reads the validator
 feed only when maintenance runs, by default every 60 seconds.
@@ -275,6 +281,9 @@ existing buckets can be recomputed safely with
 | --- | --- |
 | `indexer_chain_deployments_per_second` | Stored deploy inclusions in the minute ending at the latest indexed non-genesis block timestamp |
 | `indexer_indexing_deployments_per_second` | Newly committed deploys in the last minute of wall time |
+| `indexer_trace_bytes` | Histogram of replay body sizes, including rejected sizes |
+| `indexer_trace_oversized_total` / `indexer_trace_decode_failures_total` | Size limit rejections and invalid replay reports |
+| `indexer_block_stage_duration_seconds` | Per-stage latency including replay fetch, decode, pool wait and block transaction |
 | `process_cpu_seconds_total` | CPU seconds used by the Linux service process |
 | `process_resident_memory_bytes` | Current resident memory of the Linux service process |
 

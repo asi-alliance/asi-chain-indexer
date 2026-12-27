@@ -20,9 +20,14 @@ All notable changes to this project are documented here. The format follows
   deployments from stored terms without contacting an observer. It is
   idempotent, requires the writer lock, and reconciles already materialized
   metrics buckets for the affected timestamps.
+- `TRACE_MAX_RESPONSE_BYTES` limits replay HTTP bodies to 64 MiB by default.
+  Prometheus and `/status` expose report size, decode time, pool wait and
+  transaction duration.
 
 ### Fixed
 
+- Indexing and transfer repair decode replay reports before taking the block
+  write connection or advisory lock. The `write` stage now excludes decoding.
 - `refresh_network_metrics_buckets()` recomputes every bucket in the configured
   lookback window on each run, aligned to the existing bucket grid. It restores
   missing buckets even before the earliest surviving row. Late rows

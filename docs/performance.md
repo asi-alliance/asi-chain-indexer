@@ -85,3 +85,45 @@ The legacy Python service and its benchmark harness remain available for
 historical comparison. See
 [the benchmark harness](https://github.com/asi-alliance/asi-chain-indexer-python/tree/38e6c716dbe240061a214a4497c4bb9ca9f306a2/tests/rust_runtime)
 and [the original report](https://github.com/asi-alliance/asi-chain-indexer-python/blob/7a5c80bbb7b40a27bfdbe8defa998f52dbb2d466/docs/benchmarks/standalone-rust.md).
+
+## Replay decoding under pool pressure
+
+The [storage benchmark](../crates/indexer/src/storage/tests/replay.rs) measures
+how long concurrent block reads wait while the writer processes a large
+replay. Run it in a separate process with a local PostgreSQL role that can
+create disposable databases.
+
+```sh
+INDEXER_STORAGE_TEST_ADMIN_URL=postgres://postgres@127.0.0.1:5432/postgres \
+  cargo test --locked --release --workspace -- --ignored --nocapture \
+  --exact storage::tests::replay::replay_under_pool_pressure
+```
+
+Each run builds a 5,084,279-byte report with 256 deployments, 49,152 ordinary
+events and one successful native transfer. The test occupies all three pool
+connections, starts the writer and launches 20 concurrent requests to
+`GET /api/blocks?limit=1` after a 1 ms delay. It releases one connection
+10 ms after launching the requests. Both versions use the same fixture,
+connection timing and HTTP handler. The report is already in memory when the
+writer starts, so the timings exclude observer latency.
+
+Medians of five paired release runs with alternating order on Linux x86-64,
+Rust 1.97.0, four Tokio workers and PostgreSQL 18.6 over a local Unix socket
+with JIT disabled. The control build moves the deployment checks and replay
+decode back inside the transaction, after the parent check as in `bbc8f03`.
+The parser and stage timers are identical. Peak RSS is the test process
+high-water mark on Linux, including the fixture and HTTP server.
+
+| Measurement | Decode inside transaction | Decode before pool acquisition |
+| --- | ---: | ---: |
+| API latency p95 per burst | 233.6 ms | 23.4 ms |
+| Writer pool wait | 14.06 ms | 0.22 ms |
+| Transaction duration | 211.9 ms | 45.0 ms |
+| Decode duration | 161.7 ms | 142.7 ms |
+| Peak RSS | 16.14 MiB | 16.24 MiB |
+
+Moving the parse before acquisition let the API use the available connection
+during decoding. Decode time varied between runs and peak RSS was similar.
+The burst deliberately creates contention and does not predict production
+throughput. The benchmark checks the stored outcome without imposing
+machine-specific latency thresholds.
