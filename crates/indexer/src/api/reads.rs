@@ -232,16 +232,14 @@ pub(super) async fn pending_height(
     axum::Extension(diagnostics): axum::Extension<crate::pending::Diagnostics>,
     Path(sig): Path<String>,
 ) -> HttpResult {
-    let mut value = diagnostics
-        .lookup(&s.db, &sig)
-        .await?
-        .ok_or(ApiError(StatusCode::NOT_FOUND, "Pending deploy not found"))?;
-    safe_integers(&mut value);
-    Ok((
-        [(axum::http::header::CACHE_CONTROL, "no-store")],
-        Json(value),
-    )
-        .into_response())
+    let response = match diagnostics.lookup(&s.db, &sig).await? {
+        Some(mut value) => {
+            safe_integers(&mut value);
+            Json(value).into_response()
+        }
+        None => ApiError(StatusCode::NOT_FOUND, "Pending deploy not found").into_response(),
+    };
+    Ok(([(axum::http::header::CACHE_CONTROL, "no-store")], response).into_response())
 }
 pub(super) async fn transfers(State(s): State<Shared>, Query(q): Query<Params>) -> HttpResult {
     let page = q.page()?;

@@ -111,10 +111,15 @@ async fn check_pending_height(store: &Store) -> Result<()> {
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
     let http = reqwest::Client::builder().no_proxy().build()?;
     let included = http.get(format!("{base}/same/height")).send().await?;
+    let absent = http.get(format!("{base}/cd/height")).send().await?;
     let response = http.get(format!("{base}/ab/height")).send().await?;
-    let value: Value = response.error_for_status()?.json().await?;
     server.abort();
+    for reply in [&included, &absent, &response] {
+        ensure!(reply.headers()[reqwest::header::CACHE_CONTROL] == "no-store");
+    }
     ensure!(included.status() == reqwest::StatusCode::NOT_FOUND);
+    ensure!(absent.status() == reqwest::StatusCode::NOT_FOUND);
+    let value: Value = response.error_for_status()?.json().await?;
     ensure!(value["earliest_possible_height"] == "9007199254740992");
     ensure!(value["defer_reason"] == "unknown");
     ensure!(!value.to_string().contains("127.0.0.1"));

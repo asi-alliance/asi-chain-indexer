@@ -117,7 +117,8 @@ Set `PENDING_DEPLOYS_DIAGNOSTICS=true` and configure `PENDING_DEPLOYS_NODES`.
 Use `GET /api/pending-deploys/{sig}/height` with the lowercase hex signature
 from `pending_deploys.sig`. The endpoint returns 404 when disabled, when the
 signature is absent, or as soon as the indexer has recorded its inclusion.
-An included deploy can still appear in a validator's buffer.
+An included deploy can still appear in a validator's buffer. When enabled,
+the endpoint sends `Cache-Control: no-store` on both 200 and 404 responses.
 
 For example, a deploy signed with `validAfterBlockNumber = 120` must wait for
 a proposal strictly above 120. The current `getPendingDeploys` RPC exposes
@@ -140,9 +141,11 @@ response even if another validator has reached height 140.
 `earliest_possible_height` describes only the signed height check. It is
 `null` for a missing or negative bound or if adding one exceeds a signed
 64-bit height. The usual API rule for large integers applies. Each entry in
-`holders` describes one validator that returned the signature. Entries are
-anonymous and their positions can change across polls. The merged rejection
-flag stays false if any holder reports a fresh-buffer copy.
+`holders` describes one validator that returned the signature. Entries omit
+validator addresses and follow the configured node order, skipping nodes
+without a copy. Stable positions can link holders across signatures and
+polls, so this endpoint provides no anonymity guarantee. The merged
+rejection flag stays false if any holder reports a fresh-buffer copy.
 
 `coverage_complete` describes buffer coverage. Every configured validator
 must return a complete snapshot in the same poll and the holders must agree
@@ -157,7 +160,7 @@ To report a reason, a validator or a trusted adapter with access to its
 proposer must supply the Indexer's optional `x-asi-pending-observations-v1`
 gRPC response metadata on that validator's `getPendingDeploys` call.
 Current nodes do not emit this extension. Send one ASCII JSON array of at
-most 32 KiB with unique signatures, for example
+most 8 KiB (8,192 bytes) with unique signatures, for example
 
 ```json
 [{"sig":"ab","observation":{"observed_at_ms":1735689600000,"proposal_height":120,"decision":"height_deferred"}}]
@@ -166,8 +169,11 @@ most 32 KiB with unique signatures, for example
 Use the validator's actual observation time in Unix milliseconds and the
 proposal height for that deploy, an explicit selection decision
 (`height_deferred`, `selected` or `other`), or both. The Indexer matches
-each signature only within the responding validator's buffer. Malformed or
-duplicate metadata leaves the buffer usable without diagnostic evidence.
+each signature only within the responding validator's buffer. The 8 KiB
+limit leaves room for other headers within the client's 16 KiB HTTP/2
+header list. The Indexer ignores malformed, duplicate or oversized evidence
+when the response reaches it. Exceeding the transport limit for all headers
+combined can fail the entire poll for that validator.
 
 `defer_reason` is `height` only with complete coverage and fresh, consistent
 evidence from every holder. Each must report a non-rejected copy and either

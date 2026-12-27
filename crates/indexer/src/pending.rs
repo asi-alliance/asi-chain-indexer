@@ -14,6 +14,8 @@ use tonic::metadata::MetadataMap;
 
 const MAX_AGE: Duration = Duration::from_secs(30);
 const HEADER: &str = "x-asi-pending-observations-v1";
+// Leave space for the other headers in the client's 16 KiB HTTP/2 header list.
+const MAX_OBSERVATION_BYTES: usize = 8 * 1024;
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -51,7 +53,7 @@ fn observations(metadata: &MetadataMap) -> Option<HashMap<String, Observation>> 
     }
     let mut headers = metadata.get_all(HEADER).iter();
     let bytes = headers.next()?.as_bytes();
-    if headers.next().is_some() || bytes.len() > 32 * 1024 {
+    if headers.next().is_some() || bytes.len() > MAX_OBSERVATION_BYTES {
         return None;
     }
     let entries: Vec<Entry> = serde_json::from_slice(bytes).ok()?;

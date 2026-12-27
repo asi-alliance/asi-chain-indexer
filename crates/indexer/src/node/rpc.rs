@@ -312,7 +312,7 @@ mod tests {
         }
     }
 
-    struct Pending(Profile, bool);
+    struct Pending(Profile, Option<usize>);
 
     impl UnaryService<DynamicMessage> for Pending {
         type Response = DynamicMessage;
@@ -334,14 +334,16 @@ mod tests {
             let mut message = new("casper.v1.PendingDeploysResponse");
             message.set_field_by_name("payload", Value::Message(payload));
             let mut response = Response::new(message);
-            if self.1 {
-                let evidence = serde_json::json!([{"sig":"ab", "observation":{
+            if let Some(size) = self.1 {
+                let entry = serde_json::json!({"sig":"ab", "observation":{
                     "proposal_height":120, "observed_at_ms":chrono::Utc::now().timestamp_millis()
-                }}]);
-                response.metadata_mut().insert(
-                    "x-asi-pending-observations-v1",
-                    evidence.to_string().parse().unwrap(),
-                );
+                }});
+                // Pad inside the array so both test sizes carry valid JSON.
+                let evidence = format!("[{:>width$}]", entry.to_string(), width = size - 2);
+                assert_eq!(evidence.len(), size);
+                response
+                    .metadata_mut()
+                    .insert("x-asi-pending-observations-v1", evidence.parse().unwrap());
             }
             future::ready(Ok(response))
         }
@@ -350,7 +352,11 @@ mod tests {
     #[tokio::test]
     async fn pending_rpc_keeps_the_signed_bound_separate_from_optional_evidence() {
         for (profile, name) in [(Profile::Classic, "classic"), (Profile::Uint256, "uint256")] {
-            for extended in [false, true] {
+            for (size, reason) in [
+                (None, "unknown"),
+                (Some(8192), "height"),
+                (Some(8193), "unknown"),
+            ] {
                 let app = Router::new().route(
                     "/casper.v1.DeployService/getPendingDeploys",
                     post(move |req| async move {
@@ -361,7 +367,7 @@ mod tests {
                                 .unwrap(),
                         );
                         tonic::server::Grpc::new(codec)
-                            .unary(Pending(profile, extended), req)
+                            .unary(Pending(profile, size), req)
                             .await
                     }),
                 );
@@ -377,6 +383,8 @@ mod tests {
                 .unwrap();
                 let result = client.pending_deploys(None, true).await;
                 let poll = crate::pending::merge(&mut [None], vec![result], true);
+                assert_eq!(poll.reachable, 1, "{name} metadata size {size:?}");
+                assert_eq!(poll.total_available, 1);
                 assert_eq!(poll.rows[0]["sig"], "ab");
                 assert_eq!(poll.rows[0]["isRejected"], false);
                 let bound = poll.rows[0]["validAfterBlockNumber"].as_i64();
@@ -384,10 +392,8 @@ mod tests {
                     poll.view
                         .describe("ab", bound, false, chrono::Utc::now().timestamp_millis());
                 assert_eq!(value["earliest_possible_height"], 121);
-                assert_eq!(
-                    value["defer_reason"],
-                    if extended { "height" } else { "unknown" }
-                );
+                assert_eq!(value["coverage_complete"], true);
+                assert_eq!(value["defer_reason"], reason);
                 server.abort();
             }
         }

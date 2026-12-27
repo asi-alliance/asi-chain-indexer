@@ -132,7 +132,7 @@ fn metadata_is_scoped_to_the_reporting_holder_and_signature() {
     let mut headers = MetadataMap::new();
     headers.insert(HEADER, json!([entry, entry]).to_string().parse().unwrap());
     assert!(observations(&headers).is_none());
-    let oversized = format!("[{}]", " ".repeat(32 * 1024));
+    let oversized = format!("[{}]", " ".repeat(MAX_OBSERVATION_BYTES - 1));
     headers.insert(HEADER, oversized.parse().unwrap());
     assert!(observations(&headers).is_none());
 }
