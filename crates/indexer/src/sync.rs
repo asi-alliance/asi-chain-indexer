@@ -6,7 +6,6 @@ use crate::{
     storage::Store,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use bytes::Bytes;
 use futures::{StreamExt, stream};
 use serde_json::Value;
 use std::{
@@ -143,7 +142,7 @@ fn hash(info: &Value) -> Result<&str> {
 }
 struct Body {
     block: Value,
-    trace: Option<Bytes>,
+    trace: Option<Vec<u8>>,
 }
 #[derive(Clone)]
 struct Reader {
@@ -151,6 +150,7 @@ struct Reader {
     store: Store,
     metrics: Arc<Metrics>,
     transfers: bool,
+    trace_limit: usize,
     delay: std::time::Duration,
 }
 impl Reader {
@@ -183,11 +183,8 @@ impl Reader {
             && block["deploys"].as_array().is_some_and(|v| !v.is_empty())
             && (force || !self.store.has_block(id).await?)
         {
-            let start = Instant::now();
-            let bytes = self.node.trace_bytes(id).await?;
-            self.metrics
-                .stage("trace_fetch", start.elapsed().as_secs_f64());
-            Some(bytes)
+            let _fetch = self.metrics.time_stage("trace_fetch");
+            Some(self.node.trace_bytes(id, self.trace_limit).await?)
         } else {
             None
         };
@@ -237,6 +234,7 @@ impl Sync {
             store: self.store.clone(),
             metrics: self.metrics.clone(),
             transfers: self.cfg.transfers,
+            trace_limit: self.cfg.trace_limit,
             delay: self.cfg.delay,
         }
     }
@@ -252,19 +250,17 @@ impl Sync {
             .filter(|p| self.coverage.known().contains(*p))
             .map(str::to_owned)
             .collect();
-        let start = Instant::now();
         let out = self
             .store
             .index_block(
                 &body.block,
-                body.trace.as_deref(),
+                body.trace,
                 allowed.unwrap_or_else(|| self.coverage.known()),
             )
             .await?;
         if self.coverage.degraded(id, h, missing) {
             self.metrics.pruned(0, 1);
         }
-        self.metrics.stage("write", start.elapsed().as_secs_f64());
         if out.inserted {
             self.metrics.committed(1, out.deploys, out.transfers);
             self.metrics.invalidate();
@@ -399,7 +395,7 @@ impl Sync {
                 }
                 let body = reader.with_trace(data, true).await?;
                 self.store
-                    .repair_block(&body.block, body.trace.as_deref(), &allowed)
+                    .repair_block(&body.block, body.trace, &allowed)
                     .await?;
                 self.coverage.save(&self.store).await?;
                 cursor = (h, id);

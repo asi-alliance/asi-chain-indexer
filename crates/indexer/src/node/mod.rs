@@ -5,7 +5,6 @@ mod tests;
 
 use crate::metrics::Metrics;
 use anyhow::{Context, Result, bail, ensure};
-use bytes::Bytes;
 use prost_reflect::Value as Wire;
 use reqwest::{Client, Url};
 use rpc::{Rpc, payload, take_value};
@@ -342,9 +341,9 @@ impl NodeClient {
             .filter(|n| *n >= 0))
     }
 
-    pub async fn trace_bytes(&self, hash: &str) -> Result<Bytes> {
+    pub async fn trace_bytes(&self, hash: &str, limit: usize) -> Result<Vec<u8>> {
         let _timer = self.timer("trace");
-        let response = self
+        let mut response = self
             .http
             .get(self.url(&["reporting", "trace"]))
             .query(&[("blockHash", hash)])
@@ -358,7 +357,31 @@ impl NodeClient {
             "observer trace failed (HTTP {})",
             response.status()
         );
-        Ok(response.bytes().await?)
+        let check_size = |bytes: u64| -> Result<()> {
+            if bytes > limit as u64 {
+                if let Some(metrics) = &self.metrics {
+                    metrics.trace_size(bytes, true);
+                }
+                bail!(
+                    "replay trace for {hash} exceeds TRACE_MAX_RESPONSE_BYTES={limit} (at least {bytes} bytes)"
+                );
+            }
+            Ok(())
+        };
+        // A declared size can reject a response early. Chunked bodies still
+        // need a check before each append, independently of the gRPC limit.
+        if let Some(len) = response.content_length() {
+            check_size(len)?;
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            check_size(body.len() as u64 + chunk.len() as u64)?;
+            body.extend_from_slice(&chunk);
+        }
+        if let Some(metrics) = &self.metrics {
+            metrics.trace_size(body.len() as u64, false);
+        }
+        Ok(body)
     }
 
     pub async fn address_balance(&self, address: &str) -> Result<Value> {

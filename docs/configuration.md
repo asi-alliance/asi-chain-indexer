@@ -18,12 +18,47 @@ Booleans accept `true`, `false`, `1`, `0`, `yes`, `no`, `on` and `off`
 | `NODE_PROTOCOL_PROFILE` | `uint256` | Wire profile: `uint256` or `classic`. Must match the observer |
 | `NODE_TIMEOUT` | `30` | Per-request timeout |
 | `GRPC_MAX_RECEIVE_MESSAGE_BYTES` | `67108864` | gRPC message limit (64 MiB) |
+| `TRACE_MAX_RESPONSE_BYTES` | `67108864` | HTTP replay body limit per report (64 MiB). Range 1–2147483647 bytes |
 | `NATIVE_TOKEN_DECIMALS` | `18` | Native amount precision. Checked against the observer at startup; use `8` for a legacy chain |
 | `DELAY_BEFORE_NODE` | `0.02` | Pause before each replayed height |
 
 The binary compiles both protobuf closures into the image. The profile is a
 runtime choice, but the configured native precision must agree with the observer
 or startup fails.
+
+### Replay limits and timings
+
+The writer and `reindex-transfers` reject a `/reporting/trace` response if its
+declared length exceeds `TRACE_MAX_RESPONSE_BYTES`. They also check the cumulative
+bytes before appending each chunk. A body exactly at the limit is allowed.
+The gRPC message limit is independent. Allow memory for several prefetched
+responses, JSON parsing and decoded events when sizing `BLOCK_PREFETCH`.
+
+The ordered writer validates the replay and releases the response buffer
+before waiting for a database connection. The block lock still protects the
+existing-block check and all ledger updates. A missing, invalid or oversized
+required replay prevents the write and keeps the sync cursor behind that
+height. Check the observer response and memory budget before raising the
+limit and restarting. HTTP 410 still signals permanently unavailable history.
+
+`GET /status` exposes the configured limit in `config.trace_max_response_bytes`.
+The `replay` object shows the latest sample for each stage. Fields are `null`
+until sampled. Prefetch and retries can produce samples from different blocks.
+
+| Field | Meaning |
+| --- | --- |
+| `trace_bytes`, `oversized` | Last complete body size or size at rejection. A rejected size is the declared length or the number of bytes seen through the first oversized chunk |
+| `trace_fetch_seconds` | HTTP fetch time, including failed attempts |
+| `trace_decode_seconds`, `decode_failed` | Time and failure flag for the last attempted decode |
+| `pool_wait_seconds` | Time spent acquiring a connection for the block write |
+| `transaction_seconds` | Time from starting the transaction through commit or error, including lock wait |
+
+The corresponding `stage` labels on `indexer_block_stage_duration_seconds` are
+`trace_fetch`, `trace_decode`, `pool_wait` and `transaction`. The existing `write`
+stage now covers connection acquisition and the transaction together, excluding
+decode. Use `indexer_trace_bytes`, `indexer_trace_oversized_total` and
+`indexer_trace_decode_failures_total` to distinguish large responses from
+invalid reports.
 
 ## Database
 

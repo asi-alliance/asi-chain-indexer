@@ -180,6 +180,29 @@ pub fn router(
         .with_state(app))
 }
 
+/// Exercise the real read handlers without the cache, sampler or observer traffic.
+#[cfg(test)]
+pub(crate) fn uncached_reads(
+    db: PgPool,
+    metrics: Arc<Metrics>,
+    config: Config,
+) -> anyhow::Result<Router> {
+    let app = Arc::new(App {
+        db,
+        node: NodeClient::new("127.0.0.1", 1, 1, "classic", Duration::from_secs(2), 1024)?,
+        metrics,
+        config,
+        cache: Mutex::default(),
+        cache_capacity: 0,
+        balances: Mutex::default(),
+    });
+    Ok(Router::new()
+        .route("/status", get(status::status))
+        .route("/api/blocks", get(reads::blocks))
+        .layer(middleware::from_fn_with_state(app.clone(), observe))
+        .with_state(app))
+}
+
 async fn observe(State(s): State<Shared>, req: Request, next: Next) -> Response {
     let start = Instant::now();
     let route = req.extensions().get::<MatchedPath>().cloned();

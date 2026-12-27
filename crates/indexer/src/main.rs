@@ -146,8 +146,14 @@ async fn run(command: cli::Command, alerts: alerts::Alerts) -> Result<()> {
         "another standalone indexer owns this database"
     );
     schema::validate(&mut lock).await?;
-    let db = storage::Store::new(pool.clone(), cfg.decimals as i32, cfg.start)
-        .with_transfer_extraction(cfg.transfers);
+    let metrics = Arc::new(metrics::Metrics::default());
+    let db = storage::Store::new(
+        pool.clone(),
+        cfg.decimals as i32,
+        cfg.start,
+        metrics.clone(),
+    )
+    .with_transfer_extraction(cfg.transfers);
     if command == cli::Command::BackfillIntents {
         let result = tokio::select! {
             result = db.backfill_transfer_intents() => result.map(|transfers| {
@@ -168,7 +174,6 @@ async fn run(command: cli::Command, alerts: alerts::Alerts) -> Result<()> {
                 != Some("1"),
         "native transfer backfill is required before startup"
     );
-    let metrics = Arc::new(metrics::Metrics::default());
     let node = node::NodeClient::new(
         &cfg.host,
         cfg.grpc,
