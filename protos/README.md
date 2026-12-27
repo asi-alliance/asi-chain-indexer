@@ -49,7 +49,11 @@ snapshot leaves active membership unknown.
 
 The replay decoder recognizes `rho:rev:wallet` on private channel byte
 `0x45`. A user call supplies `"transfer"`, a tuple of payer, recipient and
-amount, and a return channel. Only a successful result confirms a movement.
+amount, and a return channel. A successful wallet transfer produces one
+empty `Par` on that channel. A failed deploy contributes no user movements.
+The legacy vault still requires its boolean result tuple. To match replies
+across blocks, the Indexer prefixes the stored wallet return channel with
+`wallet:` and keeps the existing vault channel encoding.
 Deployer IDs resolve to ASI addresses. Private slots and compound owners
 use `wallet:<hex>`, the canonical wallet channel hash. These identifiers
 can appear in transfer history but cannot be passed to the vault balance API.
@@ -58,6 +62,10 @@ The pinned observer lacks non-genesis protocol 7 replay reports. With transfer
 extraction enabled, a missing required report prevents cursor advancement.
 Use an observer that supplies phase-marked events for confirmed history.
 Receipts, fees and compact summaries alone cannot establish a transfer.
+With `ENABLE_ASI_TRANSFER_EXTRACTION=false`, block indexing can proceed
+without reports. The source fallback and `backfill-transfer-intents` only
+recognize legacy ASIVault templates. Protocol 7 `w!("transfer", ...)` calls
+produce no transfer rows in this mode.
 
 ## cost-accounted-rho
 

@@ -291,6 +291,7 @@ impl Store {
                 deploys,
                 events,
                 None,
+                self.profile,
             )
             .await?;
         }

@@ -23,6 +23,7 @@ pub enum Event {
     },
     Call {
         channel: String,
+        kind: NativeChannel,
         from: Option<String>,
         to: Option<String>,
         amount: String,
@@ -30,7 +31,7 @@ pub enum Event {
     },
     Response {
         channel: String,
-        success: Option<bool>,
+        reply: Option<Reply>,
         phase: &'static str,
         index: i32,
     },
@@ -238,10 +239,29 @@ fn bytes(v: &Value) -> Result<Vec<u8>> {
         })
         .collect()
 }
-#[derive(Clone, Copy)]
-enum NativeChannel {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeChannel {
     Vault,
     Wallet,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Reply {
+    Vault(bool),
+    Wallet,
+}
+
+fn native_reply(profile: Profile, send: &Value) -> Option<Reply> {
+    let [one] = send.pointer("/data/pars")?.as_array()?.as_slice() else {
+        return None;
+    };
+    if profile == Profile::CaCanary && wallet::is_empty_par(one) {
+        return Some(Reply::Wallet);
+    }
+    let [flag, _] = expr(one)?.pointer("/ETupleBody/ps")?.as_array()?.as_slice() else {
+        return None;
+    };
+    Some(Reply::Vault(expr(flag)?.get("GBool")?.as_bool()?))
 }
 
 fn native_channel(profile: Profile, par: &Value) -> Result<Option<NativeChannel>> {
@@ -320,6 +340,7 @@ fn native_event(
     };
     Ok(Some(Event::Call {
         channel,
+        kind,
         from: address(from)?,
         to: address(to)?,
         amount: signed_amount(raw)?,
@@ -382,21 +403,9 @@ fn deploy_events(profile: Profile, d: &Value) -> Result<Vec<Event>> {
             if let Some(send) = e.get("Produce").filter(|v| truth(Some(v))) {
                 ensure!(send.is_object(), "malformed produce");
                 if let Some(channel) = send.get("channel").filter(|v| v.is_object()) {
-                    let success = send
-                        .pointer("/data/pars")
-                        .and_then(Value::as_array)
-                        .and_then(|a| {
-                            let [one] = a.as_slice() else { return None };
-                            let [b, _] =
-                                expr(one)?.pointer("/ETupleBody/ps")?.as_array()?.as_slice()
-                            else {
-                                return None;
-                            };
-                            expr(b)?.get("GBool")?.as_bool()
-                        });
                     out.push(Event::Response {
                         channel: channel_key(channel)?,
-                        success,
+                        reply: native_reply(profile, send),
                         phase,
                         index: responses,
                     });
@@ -417,6 +426,36 @@ fn deploy_events(profile: Profile, d: &Value) -> Result<Vec<Event>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn wallet_acknowledgement_requires_one_empty_par() {
+        let reply = |pars: Value| native_reply(Profile::CaCanary, &json!({"data":{"pars":pars}}));
+        assert_eq!(reply(json!([{}])), Some(Reply::Wallet));
+        assert_eq!(
+            reply(json!([{
+                "sends": [], "receives": [], "news": [], "exprs": [], "matches": [],
+                "unforgeables": [], "bundles": [], "connectives": [], "conditionals": [],
+                "locally_free": [], "connective_used": false, "cost_signed_terms": [],
+                "cost_stacks": []
+            }])),
+            Some(Reply::Wallet)
+        );
+        for pars in [
+            json!([]),
+            json!([{}, {}]),
+            json!([null]),
+            json!([{"exprs":[{}]}]),
+            json!([{"connective_used":true}]),
+            json!([{"unexpected":[]}]),
+        ] {
+            assert_eq!(reply(pars), None);
+        }
+        assert_eq!(
+            native_reply(Profile::Uint256, &json!({"data":{"pars":[{}]}})),
+            None
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     #[ignore = "large signed-wire and scheduler stress test, run in release mode"]
     async fn two_million_digit_rejection_keeps_scheduler_responsive() -> Result<()> {

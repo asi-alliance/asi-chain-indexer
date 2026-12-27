@@ -210,7 +210,9 @@ the Rust client and Wallet SDK (Rust profile, up to 8 KiB) using the block's
 recorded precision (18 decimals on Rust nodes) and stores matching requests in
 the existing `transfers` table with `status='unverified'` and exact amounts. The
 sender must match the deployer; errored deploys and malformed or unsupported
-terms are skipped. This needs no extra node requests.
+terms are skipped. This needs no extra node requests. The fallback covers
+legacy ASIVault templates only. [Protocol 7 wallet calls](protos/README.md#ca-canary)
+require replay reports and produce no unverified rows.
 
 Unverified rows are immediately available through the existing `/api/transfers`
 endpoint and Hasura `transfers` queries (including Explorer), which should show

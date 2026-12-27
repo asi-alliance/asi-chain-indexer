@@ -44,6 +44,10 @@ fn response(success: bool) -> Value {
     json!({"Produce":{"channel":{"channel":"result"},"data":{"pars":[expr("ETupleBody",json!({"ps":[expr("GBool",json!(success)),{}]}))]}}})
 }
 
+fn wallet_ack() -> Value {
+    json!({"Produce":{"channel":{"channel":"result"},"data":{"pars":[{}]}}})
+}
+
 fn wallet_call() -> Value {
     let channel = json!({"unforgeables":[{"unf_instance":{"GPrivateBody":{"id":[69]}}}]});
     let payer = json!({"unforgeables":[{"unf_instance":{"GDeployerIdBody":{"public_key":hex::decode(PK).unwrap()}}}]});
@@ -479,19 +483,39 @@ async fn check_wallet_transfers(pool: &PgPool, store: Store) -> Result<()> {
     let allowed = HashSet::new();
     let first = block("wallet", 1, &["root"], vec![deploy("wallet-start")]);
     let second = block("answer", 2, &["wallet"], vec![deploy("wallet-end")]);
-    let calls = report(
-        "wallet",
-        "wallet-start",
-        vec![wallet_call(), response(false), wallet_call()],
-    );
-    let result = report("answer", "wallet-end", vec![response(true)]);
+    let calls = report("wallet", "wallet-start", vec![wallet_call()]);
+    let result = report("answer", "wallet-end", vec![wallet_ack()]);
     ensure!(store.index_block(&first, None, &allowed).await.is_err());
+    // Both native contracts can appear on the canary. Neither reply format
+    // may confirm a call to the other contract, even on a later block.
+    for events in [
+        vec![call(), wallet_ack()],
+        vec![wallet_call(), response(true)],
+    ] {
+        let bad = report("wallet", "wallet-start", events);
+        let error = store
+            .index_block(&first, Some(&bad), &allowed)
+            .await
+            .unwrap_err();
+        ensure!(
+            error
+                .to_string()
+                .contains("malformed native transfer result")
+        );
+    }
     ensure!(
         store
             .index_block(&first, Some(&calls), &allowed)
             .await?
             .transfers
             == 0
+    );
+    let bad = report("answer", "wallet-end", vec![response(true)]);
+    ensure!(
+        store
+            .index_block(&second, Some(&bad), &allowed)
+            .await
+            .is_err()
     );
     ensure!(
         store
@@ -510,6 +534,18 @@ async fn check_wallet_transfers(pool: &PgPool, store: Store) -> Result<()> {
         rows == [(ADDR.to_owned(), slot.to_owned(), MAX_UINT.to_owned())],
         "unexpected wallet history: {rows:?}"
     );
+    let immediate = block("immediate", 3, &["answer"], vec![deploy("wallet-now")]);
+    let both = report("immediate", "wallet-now", vec![wallet_call(), wallet_ack()]);
+    ensure!(
+        store
+            .index_block(&immediate, Some(&both), &allowed)
+            .await?
+            .transfers
+            == 1
+    );
+    store
+        .repair_block(&immediate, Some(&both), &allowed)
+        .await?;
     Ok(())
 }
 

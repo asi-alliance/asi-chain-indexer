@@ -178,6 +178,7 @@ impl Store {
                     deploys,
                     reports,
                     Some(&owned),
+                    self.profile,
                 )
                 .await?;
             } else {

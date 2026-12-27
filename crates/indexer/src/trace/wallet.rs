@@ -9,6 +9,20 @@ pub(super) fn tuple(par: &Value) -> Option<&[Value]> {
     Some(expr(par)?.pointer("/ETupleBody/ps")?.as_array()?.as_slice())
 }
 
+// move_rev returns Par::default(). Accept omitted defaults and the explicit
+// empty fields in the observer's JSON representation, but no other payload.
+pub(super) fn is_empty_par(par: &Value) -> bool {
+    par.as_object().is_some_and(|fields| {
+        fields.iter().all(|(name, value)| match name.as_str() {
+            "connective_used" => value.as_bool() == Some(false),
+            "sends" | "receives" | "news" | "exprs" | "matches" | "unforgeables" | "bundles"
+            | "connectives" | "conditionals" | "locally_free" | "cost_signed_terms"
+            | "cost_stacks" => value.as_array().is_some_and(Vec::is_empty),
+            _ => false,
+        })
+    })
+}
+
 fn sized(out: &mut Vec<u8>, value: &[u8]) -> Result<()> {
     out.extend_from_slice(&u32::try_from(value.len())?.to_be_bytes());
     out.extend_from_slice(value);
