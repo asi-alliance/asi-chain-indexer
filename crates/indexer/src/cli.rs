@@ -1,7 +1,7 @@
 use crate::migrate::Action;
 use anyhow::{Context, Result, bail, ensure};
 
-pub const USAGE: &str = "asi-chain-indexer [--start-from HEIGHT] | --healthcheck | migrate status|upgrade|baseline | reindex-transfers | backfill-transfer-intents | backfill-finality [--from-height H] [--to-height H] [--batch-size N] [--dry-run]";
+pub const USAGE: &str = "asi-chain-indexer [--start-from HEIGHT] | --healthcheck | migrate status|upgrade|baseline | reindex-transfers | requeue-transfer BLOCK_HASH | backfill-transfer-intents | backfill-finality [--from-height H] [--to-height H] [--batch-size N] [--dry-run]";
 
 #[derive(Debug, PartialEq)]
 pub enum Command {
@@ -10,6 +10,7 @@ pub enum Command {
     Help,
     Migrate(Action),
     Repair,
+    Requeue(String),
     BackfillIntents,
     Finality {
         from: i64,
@@ -48,6 +49,13 @@ pub fn command(mut args: impl Iterator<Item = String>) -> Result<Command> {
             Command::Migrate(action)
         }
         "reindex-transfers" => Command::Repair,
+        "requeue-transfer" => {
+            let hash = args
+                .next()
+                .context("requeue-transfer requires a block hash")?;
+            ensure!(!hash.is_empty(), "empty block hash");
+            Command::Requeue(hash)
+        }
         "backfill-transfer-intents" => Command::BackfillIntents,
         "backfill-finality" => {
             let (mut from, mut to, mut batch, mut dry_run) = (0, None, 16, false);

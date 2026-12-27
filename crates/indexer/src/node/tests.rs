@@ -246,6 +246,7 @@ async fn trace_limit_covers_declared_and_streamed_bodies_and_allows_exact_retrie
         let metrics = Arc::new(Metrics::default());
         let client = client.with_metrics(metrics.clone());
         let error = client.trace_bytes("hash", 5).await.unwrap_err();
+        assert!(error.is::<ReplayTooLarge>());
         assert!(error.to_string().contains("TRACE_MAX_RESPONSE_BYTES=5"));
         assert_eq!(metrics.replay().oversized, Some(true));
         assert_eq!(metrics.replay().trace_bytes, Some(6));

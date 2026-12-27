@@ -54,6 +54,25 @@ impl fmt::Display for ReplayHistoryGone {
 }
 impl std::error::Error for ReplayHistoryGone {}
 
+#[derive(Debug)]
+pub struct ReplayTooLarge {
+    hash: String,
+    limit: usize,
+    bytes: u64,
+}
+
+impl fmt::Display for ReplayTooLarge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "replay trace for {} exceeds effective TRACE_MAX_RESPONSE_BYTES={} (at least {} bytes)",
+            self.hash, self.limit, self.bytes
+        )
+    }
+}
+
+impl std::error::Error for ReplayTooLarge {}
+
 #[derive(Clone)]
 pub struct NodeClient {
     rpc: Rpc,
@@ -363,9 +382,12 @@ impl NodeClient {
                 if let Some(metrics) = &self.metrics {
                     metrics.trace_size(bytes, true);
                 }
-                bail!(
-                    "replay trace for {hash} exceeds TRACE_MAX_RESPONSE_BYTES={limit} (at least {bytes} bytes)"
-                );
+                return Err(ReplayTooLarge {
+                    hash: hash.to_owned(),
+                    limit,
+                    bytes,
+                }
+                .into());
             }
             Ok(())
         };

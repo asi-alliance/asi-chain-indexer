@@ -4,6 +4,7 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod queue;
 mod replay;
 
 const PK: &str = "0479be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8";
@@ -553,11 +554,15 @@ async fn check_unverified_transfers(
         }
     };
     let before_backfill = bucket_count(1004).await?;
+    sqlx::query("DELETE FROM indexer_state WHERE key='transfer_unverified_from'")
+        .execute(pool)
+        .await?;
     ensure!(
         store.backfill_transfer_intents().await? == 1,
         "backfill should restore the missing source-derived transfer"
     );
     let after_backfill = bucket_count(1004).await?;
+    ensure!(crate::replay::status(pool).await?["unverified_from"] == 4);
     ensure!(
         after_backfill == before_backfill + 1,
         "backfill must reconcile existing metric buckets: before={before_backfill}, after={after_backfill}"

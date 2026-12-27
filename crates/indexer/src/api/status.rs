@@ -74,16 +74,15 @@ async fn chain_rate(s: &Shared) -> Result<(Option<i64>, Option<f64>), sqlx::Erro
     result
 }
 pub(super) async fn metrics(State(s): State<Shared>) -> Response {
-    let (cursor, rate) = tokio::join!(
-        sqlx::query_scalar::<_, i64>(
-            "SELECT value::bigint FROM indexer_state WHERE key='last_indexed_block'"
-        )
-        .fetch_optional(&s.db),
-        chain_rate(&s)
-    );
-    match cursor {
-        Ok(cursor) => s.metrics.set_completed(cursor.unwrap_or(-1)),
+    let (replay, rate) = tokio::join!(crate::replay::status(&s.db), chain_rate(&s));
+    match replay {
+        Ok(report) => {
+            s.metrics.replay_status(&report);
+            s.metrics
+                .set_completed(report["height"].as_i64().unwrap_or(-1));
+        }
         Err(e) => {
+            s.metrics.replay_status(&Value::Null);
             s.metrics.cursor_unavailable();
             tracing::warn!(error=%e,"Cannot read indexer cursor for scrape");
         }
@@ -150,13 +149,11 @@ async fn status_data(s: &Shared) -> Result<Value, ApiError> {
     let mut database = (*counts).clone();
     let state_sql = "SELECT
             (SELECT count(*) FROM validators), EXISTS(SELECT 1 FROM blocks WHERE block_number=0),
-            (SELECT updated_at FROM indexer_state WHERE key='last_indexed_block'),
             COALESCE((SELECT jsonb_object_agg(key,value) FROM indexer_state WHERE key IN
-            ('last_indexed_block','initial_history_height','observer_identity','block_finality_status','block_finality_history_status','block_coverage')),'{}'::jsonb)";
-    let (validators, has_genesis, last_sync, state) =
-        sqlx::query_as::<_, (i64, bool, Option<chrono::NaiveDateTime>, Value)>(state_sql)
-            .fetch_one(&s.db)
-            .await?;
+            ('initial_history_height','observer_identity','block_finality_status','block_finality_history_status','block_coverage')),'{}'::jsonb)";
+    let (validators, has_genesis, state) = sqlx::query_as::<_, (i64, bool, Value)>(state_sql)
+        .fetch_one(&s.db)
+        .await?;
     database["total_validators"] = json!(validators);
     let decode = |key: &str| {
         state[key]
@@ -164,10 +161,12 @@ async fn status_data(s: &Shared) -> Result<Value, ApiError> {
             .and_then(|v| serde_json::from_str::<Value>(v).ok())
             .unwrap_or_default()
     };
-    let last_indexed = state["last_indexed_block"]
-        .as_str()
-        .and_then(|v| v.parse::<i64>().ok())
-        .unwrap_or(-1);
+    // Coverage and cursor must come from the same PostgreSQL snapshot.
+    let mut replay = crate::replay::status(&s.db).await?;
+    let last_indexed = replay["height"].as_i64().unwrap_or(-1);
+    let last_sync = replay
+        .as_object_mut()
+        .and_then(|r| r.remove("last_sync_time"));
     let node = s.metrics.observation();
     let tip = node.tip.filter(|_| node.reachable);
     let cfg = &s.config;
@@ -182,7 +181,15 @@ async fn status_data(s: &Shared) -> Result<Value, ApiError> {
     } else {
         initial_height.unwrap_or(cfg.start) == 0
     };
+    replay["workers"] = json!(cfg.replay.workers);
+    if cfg.replay.workers > 0 {
+        replay["worker_response_limit_bytes"] = json!(cfg.replay.response_limit);
+    }
+    if !cfg.transfers {
+        replay["complete_through"] = Value::Null;
+    }
     Ok(json!({
+        "transfer_replay":replay,
         "indexer": {
             "version": env!("CARGO_PKG_VERSION"), "indexer_type": "grpc",
             "running": s.metrics.running.load(Ordering::Relaxed),

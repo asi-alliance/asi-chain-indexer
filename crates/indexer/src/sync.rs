@@ -233,7 +233,7 @@ impl Sync {
             node: self.node.clone(),
             store: self.store.clone(),
             metrics: self.metrics.clone(),
-            transfers: self.cfg.transfers,
+            transfers: self.cfg.transfers && self.store.replay_wake.is_none(),
             trace_limit: self.cfg.trace_limit,
             delay: self.cfg.delay,
         }
@@ -303,6 +303,9 @@ impl Sync {
                         self.node.block_availability(&id).await?,
                         Availability::Pruned
                     ) {
+                        // Persist the gap before saving the classification.
+                        // Recovery can stop and restart before writing a child.
+                        crate::replay::mark_gap(&self.store.pool, "transfer_gap_from", 0).await?;
                         self.coverage.classify(&id);
                         self.coverage.save(&self.store).await?;
                         allowed.insert(id);
@@ -390,6 +393,7 @@ impl Sync {
                         self.node.block_availability(&parent).await? == Availability::Pruned,
                         "repair requires missing ancestor {parent}"
                     );
+                    crate::replay::mark_gap(&self.store.pool, "transfer_gap_from", 0).await?;
                     self.coverage.classify(&parent);
                     allowed.insert(parent);
                 }
@@ -401,8 +405,11 @@ impl Sync {
                 cursor = (h, id);
             }
         }
-        sqlx::query("UPDATE indexer_state SET value='0',updated_at=now() WHERE key='native_transfer_backfill_required'").execute(&self.store.pool).await?;
-        Ok(())
+        crate::replay::finish_repair(
+            &self.store.pool,
+            self.store.start_height > 0 || self.coverage.has_gaps(),
+        )
+        .await
     }
     pub async fn cycle(&mut self) -> Result<()> {
         let mut cursor = self.store.cursor().await?.unwrap_or(-1);
@@ -469,10 +476,16 @@ impl Sync {
                 // fresh database. Keep an operator's next startup choice open.
                 bail!("observer reports retryable bodies at height {start}");
             }
+            if start > 0 {
+                crate::replay::mark_gap(&self.store.pool, "transfer_gap_from", 0).await?;
+            }
             self.store
                 .set_state(INITIAL_HEIGHT, &start.to_string())
                 .await?;
             self.boundary_saved = true;
+        }
+        if let Some(first) = pruned.iter().min() {
+            crate::replay::mark_gap(&self.store.pool, "transfer_gap_from", *first).await?;
         }
         self.metrics.pruned(self.coverage.page(&page.pruned), 0);
         self.coverage.save(&self.store).await?;

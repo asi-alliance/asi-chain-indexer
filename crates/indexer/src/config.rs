@@ -25,6 +25,7 @@ pub struct Config {
     pub recovery_steps: usize,
     pub finality_window: i64,
     pub transfers: bool,
+    pub replay: crate::replay::Settings,
     pub pending_nodes: Vec<(String, u16)>,
     pub pending_diagnostics: bool,
     pub pending_interval: Duration,
@@ -96,6 +97,7 @@ fn endpoints(s: &str) -> Result<Vec<(String, u16)>> {
 
 impl Config {
     pub fn from_env() -> Result<Self> {
+        let trace_limit = setting("TRACE_MAX_RESPONSE_BYTES", 64 * 1024 * 1024)?;
         let config = Self {
             database: setting(
                 "DATABASE_URL",
@@ -110,7 +112,7 @@ impl Config {
             protocol: setting("NODE_PROTOCOL_PROFILE", "uint256".to_owned())?,
             timeout: duration("NODE_TIMEOUT", 30., 0.001)?,
             grpc_limit: setting("GRPC_MAX_RECEIVE_MESSAGE_BYTES", 64 * 1024 * 1024)?,
-            trace_limit: setting("TRACE_MAX_RESPONSE_BYTES", 64 * 1024 * 1024)?,
+            trace_limit,
             decimals: setting("NATIVE_TOKEN_DECIMALS", 18)?,
             listen: setting("MONITORING_PORT", 9090)?,
             start: setting("START_FROM_BLOCK", 0)?,
@@ -121,6 +123,7 @@ impl Config {
             recovery_steps: setting("ANCESTOR_RECOVERY_STEPS", 64)?,
             finality_window: setting("FINALITY_RECENT_HEIGHTS", 64)?,
             transfers: enabled("ENABLE_ASI_TRANSFER_EXTRACTION", true)?,
+            replay: crate::replay::Settings::from_env(trace_limit)?,
             pending_nodes: endpoints(&env::var("PENDING_DEPLOYS_NODES").unwrap_or_default())?,
             pending_diagnostics: enabled("PENDING_DEPLOYS_DIAGNOSTICS", false)?,
             pending_interval: duration("PENDING_DEPLOYS_INTERVAL", 1., 0.2)?,
@@ -158,6 +161,10 @@ impl Config {
                 || (config.pending_interval.as_secs_f64() <= 10.
                     && config.pending_timeout <= config.pending_interval),
             "pending node timeout must fit its interval, and interval must fit the 10s heartbeat"
+        );
+        ensure!(
+            config.transfers || config.replay.workers == 0,
+            "TRANSFER_REPLAY_WORKERS requires ENABLE_ASI_TRANSFER_EXTRACTION"
         );
         Ok(config)
     }

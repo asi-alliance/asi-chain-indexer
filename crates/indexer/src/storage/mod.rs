@@ -1,4 +1,5 @@
 mod classify;
+mod deferred;
 mod genesis;
 mod intents;
 mod lifecycle;
@@ -24,6 +25,7 @@ pub struct Store {
     pub decimals: i32,
     pub start_height: i64,
     extract: bool,
+    pub(crate) replay_wake: Option<std::sync::Arc<tokio::sync::Notify>>,
     metrics: Arc<Metrics>,
 }
 #[derive(Default, Debug)]
@@ -161,11 +163,17 @@ impl Store {
             decimals,
             start_height,
             extract: true,
+            replay_wake: None,
             metrics,
         }
     }
     // Consume the response so only compact observations survive into the pool wait.
-    fn decode_trace(&self, trace: Vec<u8>, hash: &str, ids: &[&str]) -> Result<Vec<DeployEvents>> {
+    pub(crate) fn decode_trace(
+        &self,
+        trace: Vec<u8>,
+        hash: &str,
+        ids: &[&str],
+    ) -> Result<Vec<DeployEvents>> {
         let start = Instant::now();
         let events = crate::trace::decode(&trace, hash, ids);
         self.metrics
@@ -178,6 +186,10 @@ impl Store {
     }
     pub fn with_transfer_extraction(mut self, enabled: bool) -> Self {
         self.extract = enabled;
+        self
+    }
+    pub fn with_replay_queue(mut self, enabled: bool) -> Self {
+        self.replay_wake = enabled.then(Default::default);
         self
     }
     pub async fn state(&self, key: &str) -> Result<Option<String>> {
@@ -248,7 +260,8 @@ impl Store {
         let size = number(&info["blockSize"]);
         let deploys = items(block, "deploys")?;
         let ids = deploy_ids(deploys)?;
-        let needs_replay = self.extract && height > 0 && !deploys.is_empty();
+        let needs_replay =
+            self.extract && self.replay_wake.is_none() && height > 0 && !deploys.is_empty();
         // The reader omits reports for known hashes. Only the locked check below
         // can authorize a metadata-only update without a required report.
         let events = if needs_replay {
@@ -303,6 +316,21 @@ impl Store {
         }
         maintenance::block_bonds(&mut tx, hash, height, self.decimals, items(info, "bonds")?)
             .await?;
+        if self.replay_wake.is_some() && ids.len() > 1 {
+            // Replay locks canonical owners in this order as well.
+            sqlx::query("SELECT deploy_id FROM deployments WHERE deploy_id=ANY($1) ORDER BY deploy_id FOR UPDATE")
+                .bind(&ids).execute(&mut *tx).await?;
+        }
+        if height > 0
+            && (height <= self.start_height || parents.iter().any(|id| allowed.contains(id)))
+        {
+            // Neither a skipped prefix nor a missing parent's height is known
+            // to have a complete transfer history.
+            crate::replay::mark_gap(&mut *tx, "transfer_gap_from", 0).await?;
+        }
+        if !self.extract && height > 0 && (!ids.is_empty() || parents.len() >= 2) {
+            crate::replay::mark_gap(&mut *tx, "transfer_unverified_from", height).await?;
+        }
         store_deploys(&mut tx, hash, height, timestamp, deploys).await?;
         let mut transfers = 0;
         if let Some(events) = events {
@@ -331,6 +359,8 @@ impl Store {
                 false,
             )
             .await?
+        } else if self.replay_wake.is_some() {
+            deferred::enqueue(&mut tx, hash, height, deploys, &ids).await?;
         } else if self.extract && parents.len() >= 2 {
             lifecycle::merge_aliases(&mut tx, hash).await?
         }
@@ -343,6 +373,9 @@ impl Store {
             sqlx::query("INSERT INTO block_validators(block_hash,validator_public_key) SELECT $1,j->>'validator' FROM jsonb_array_elements($2) j WHERE j->>'validator'<>'' ON CONFLICT DO NOTHING").bind(hash).bind(sqlx::types::Json(justifications)).execute(&mut *tx).await?;
         }
         tx.commit().await?;
+        if let Some(wake) = &self.replay_wake {
+            wake.notify_one();
+        }
         Ok(IndexOutcome {
             inserted: true,
             deploys: deploys.len() as u64,

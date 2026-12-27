@@ -27,6 +27,8 @@ pub const METRICS_VERSION: i64 = 20_261_212_120_000;
 pub const METRICS_TAIL_VERSION: i64 = 20_261_215_010_000;
 /// Restore missing buckets across the entire network metrics lookback.
 pub const METRICS_LOOKBACK_VERSION: i64 = 20_261_226_222_400;
+/// Persist the handoff from the ordered writer to transfer workers.
+pub const TRANSFER_REPLAY_VERSION: i64 = 20_261_227_010_000;
 
 /// One baseline plus forward revisions. The list is explicit so the binary
 /// embeds exactly what it ships without pulling the sqlx macro stack.
@@ -61,6 +63,15 @@ pub(crate) fn migrator() -> Migrator {
                 Cow::Borrowed("restore network metrics lookback"),
                 MigrationType::Simple,
                 Cow::Borrowed(METRICS_LOOKBACK_SQL),
+                false,
+            ),
+            Migration::new(
+                TRANSFER_REPLAY_VERSION,
+                Cow::Borrowed("transfer replay jobs"),
+                MigrationType::Simple,
+                Cow::Borrowed(include_str!(
+                    "../../../migrations/20261227010000_transfer_replay_jobs.sql"
+                )),
                 false,
             ),
         ]),
@@ -474,10 +485,10 @@ mod tests {
             let mut connection = connection(&name).await?;
             upgrade(&mut connection).await?;
             let status = status(&mut connection).await?;
-            ensure!(status.current == Some(METRICS_LOOKBACK_VERSION), "{status:?}");
+            ensure!(status.current == Some(TRANSFER_REPLAY_VERSION), "{status:?}");
             ensure!(status.pending.is_empty() && status.modified.is_empty());
             upgrade(&mut connection).await?;
-            ensure!(applied_count(&mut connection).await? == 4);
+            ensure!(applied_count(&mut connection).await? == 5);
             let function: Option<String> = sqlx::query_scalar(
                 "SELECT to_regprocedure('public.refresh_network_metrics_buckets(integer,integer)')::text",
             )
@@ -551,13 +562,14 @@ mod tests {
                     == vec![
                         METRICS_VERSION,
                         METRICS_TAIL_VERSION,
-                        METRICS_LOOKBACK_VERSION
+                        METRICS_LOOKBACK_VERSION,
+                        TRANSFER_REPLAY_VERSION
                     ],
                 "{before:?}"
             );
             upgrade(&mut connection).await?;
-            ensure!(applied_count(&mut connection).await? == 4);
-            ensure!(status(&mut connection).await?.current == Some(METRICS_LOOKBACK_VERSION));
+            ensure!(applied_count(&mut connection).await? == 5);
+            ensure!(status(&mut connection).await?.current == Some(TRANSFER_REPLAY_VERSION));
             baseline(&mut connection).await.unwrap_err();
             Ok(())
         }
@@ -633,7 +645,8 @@ mod tests {
                         BASELINE_VERSION,
                         METRICS_VERSION,
                         METRICS_TAIL_VERSION,
-                        METRICS_LOOKBACK_VERSION
+                        METRICS_LOOKBACK_VERSION,
+                        TRANSFER_REPLAY_VERSION
                     ],
                 "{status:?}"
             );
@@ -750,13 +763,24 @@ mod tests {
             let pending = status(&mut connection).await?;
             ensure!(pending.current == Some(METRICS_VERSION), "{pending:?}");
             ensure!(
-                pending.pending == vec![METRICS_TAIL_VERSION, METRICS_LOOKBACK_VERSION],
+                pending.pending
+                    == vec![
+                        METRICS_TAIL_VERSION,
+                        METRICS_LOOKBACK_VERSION,
+                        TRANSFER_REPLAY_VERSION
+                    ],
                 "{pending:?}"
             );
             upgrade(&mut connection).await?;
             let after = status(&mut connection).await?;
-            ensure!(after.current == Some(METRICS_LOOKBACK_VERSION), "{after:?}");
-            ensure!(applied_count(&mut connection).await? == 4);
+            ensure!(after.current == Some(TRANSFER_REPLAY_VERSION), "{after:?}");
+            let unverified: String = sqlx::query_scalar(
+                "SELECT value FROM indexer_state WHERE key='transfer_unverified_from'",
+            )
+            .fetch_one(&mut connection)
+            .await?;
+            ensure!(unverified == "0", "previous history must remain unverified");
+            ensure!(applied_count(&mut connection).await? == 5);
 
             sqlx::query("SELECT public.refresh_network_metrics_buckets(1, 300)")
                 .execute(&mut connection)

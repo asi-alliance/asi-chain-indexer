@@ -1,5 +1,112 @@
 # Catch-up performance
 
+## Durable transfer replay
+
+The optional queue makes blocks visible while the observer is still serving
+execution reports. On a burst, one worker with the same observer concurrency
+as the serial control finished transfer history **later** than the control.
+The queue drained 8.60 s after the block cursor caught up. Four workers cut
+that gap to 0.95 s using four concurrent requests. The extra transactions
+increased SQL work and the four-worker run increased read latency.
+
+### Workload
+
+One release run per cell on the same x86-64 Linux host with Rust 1.97.0.
+The test process had a four-CPU quota and 2 GiB limit. PostgreSQL 18.6 had
+a separate four-CPU quota, 4 GiB limit, temporary storage, JIT off and
+`pg_stat_statements` enabled. Each run started with an empty database plus
+genesis. The writer, workers, loopback HTTP observer and readers shared one
+process, so peak RSS covers all of them together. There were no child workers.
+
+Each of 32 groups offered 16 sibling blocks, one later completion and one
+empty merge over three heights. The same 576 blocks carried 544 deploys,
+288 successful transfers and 4,503,640 replay bytes. The mock delayed each
+report by 8 ms. Two readers repeatedly fetched `GET /api/blocks?limit=5`,
+waiting 20 ms after each response. A sampler polled coverage every 50 ms.
+
+Block bodies were already in memory. The serial control fetched one replay
+then called the synchronous writer. This isolates the storage and replay
+stages and excludes normal block prefetch, discovery and gRPC body latency.
+The one-worker run kept the same single-request limit. The four-worker run
+measured the effect of increasing observer concurrency. The queued modes
+shared a 16 MiB response budget. A separate timed decode pass on the same
+payloads after the control burst averaged 31.9 µs per block, with a
+52.7 µs p95 among blocks with reports.
+
+### Throughput and lag
+
+The interval is milliseconds between groups. Block and deploy rates use
+time to the last block cursor. Transfer rates include draining the queue.
+SQL counts include readers, sampling and workers. The last column gives
+seconds to the block cursor and to observed transfer completion.
+
+| Interval | Workers | Blocks/min | Deploys/s | Transfers/s | SQL/block | RSS MiB | API p95 ms | Peak requests | Peak jobs | Block / transfer s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Burst | Sync | 4223 | 66.5 | 35.1 | 13.8 | 26.55 | 0.92 | 1 | 0 | 8.18 / 8.21 |
+| Burst | 1 | 30467 | 479.6 | 29.6 | 30.7 | 26.51 | 0.95 | 1 | 503 | 1.13 / 9.74 |
+| Burst | 4 | 28157 | 443.2 | 132.3 | 29.3 | 26.65 | 3.68 | 4 | 254 | 1.23 / 2.18 |
+| 500 | Sync | 2196 | 34.6 | 18.3 | 15.3 | 26.32 | 1.00 | 1 | 0 | 15.74 / 15.76 |
+| 500 | 1 | 2221 | 35.0 | 18.2 | 32.0 | 26.76 | 0.97 | 1 | 16 | 15.56 / 15.83 |
+| 500 | 4 | 2219 | 34.9 | 18.4 | 32.2 | 26.53 | 2.94 | 4 | 11 | 15.57 / 15.64 |
+| 200 | Sync | 4299 | 67.7 | 35.8 | 13.8 | 26.43 | 0.93 | 1 | 0 | 8.04 / 8.05 |
+| 200 | 1 | 5532 | 87.1 | 28.7 | 30.8 | 26.42 | 0.96 | 1 | 221 | 6.25 / 10.04 |
+| 200 | 4 | 5527 | 87.0 | 45.5 | 30.3 | 26.70 | 4.26 | 4 | 10 | 6.25 / 6.33 |
+
+Each burst sample shows heights behind the offered tip as block lag / transfer
+lag. Values use the nearest sample and stay at zero after completion.
+
+| Workers | 0 s | 1 s | 2 s | 4 s | 6 s | 8 s | 10 s | 12 s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Sync | 96/96 | 87/87 | 75/75 | 51/51 | 27/27 | 3/3 | 0/0 | 0/0 |
+| 1 | 96/96 | 12/87 | 0/77 | 0/57 | 0/39 | 0/18 | 0/0 | 0/0 |
+| 4 | 96/96 | 21/54 | 0/8 | 0/0 | 0/0 | 0/0 | 0/0 | 0/0 |
+
+For paced arrivals each cell reports the maximum block lag / transfer lag /
+pending jobs during eight consecutive groups. Peaks can occur at different
+times. All nine runs ended with zero lag and no outstanding jobs.
+
+| Interval | Workers | Groups 1–8 | 9–16 | 17–24 | 25–32 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 500 | Sync | 3/3/0 | 3/3/0 | 3/3/0 | 3/3/0 |
+| 500 | 1 | 3/3/16 | 3/3/16 | 3/3/16 | 3/3/15 |
+| 500 | 4 | 3/3/8 | 3/3/8 | 3/3/9 | 3/3/11 |
+| 200 | Sync | 9/9/0 | 15/15/0 | 18/18/0 | 24/24/0 |
+| 200 | 1 | 3/12/67 | 3/21/122 | 3/30/176 | 3/39/221 |
+| 200 | 4 | 3/3/10 | 3/3/9 | 3/3/10 | 3/3/10 |
+
+At 500 ms per group (36 blocks, 34 deploys and 18 transfers per second),
+all modes stayed within one group. At 200 ms (90 blocks, 85 deploys and
+45 transfers per second), the single worker accumulated a backlog while the
+block writer kept up. Only four workers kept both stages within one group.
+These short synthetic runs establish observed rates for this workload.
+Monitor both lag and job age before increasing traffic.
+
+### Reproduction
+
+Use a disposable local PostgreSQL role with database creation privileges
+and `pg_stat_statements` preloaded. Set `INDEXER_STORAGE_TEST_ADMIN_URL`
+to its admin database. Run each combination in its own process.
+
+```sh
+for period in 0 500 200; do
+  for workers in 0 1 4; do
+    INDEXER_REPLAY_BENCH=1 INDEXER_REPLAY_PERIOD_MS="$period" \
+      TRANSFER_REPLAY_WORKERS="$workers" TRANSFER_REPLAY_BUDGET_BYTES=16777216 \
+      cargo test --locked --release --workspace -- --ignored --nocapture \
+        --exact storage::tests::queue::benchmark::mixed_replay_load
+  done
+done
+```
+
+Workers use parent completion as their eligibility condition. Waiting for
+per-hash finality could defer a report beyond observer retention. Enabling
+that policy would require refreshing eligibility for each hash, measuring
+report availability through finalization and proving that a descendant can
+still recover a delayed invocation. This experiment provides no such retention
+guarantee, so the queue does not add a finality gate.
+
+## Whole-service comparison with the Python Indexer
+
 The standalone Indexer was compared with the Python Indexer on identical
 deterministic backlogs, identical gRPC blocks and HTTP replay reports, and fresh
 PostgreSQL 18.6 databases. Both services committed the same ledger rows and the
