@@ -306,9 +306,11 @@ fn pending_identity_depends_on_offer_and_policy() {
             .unwrap();
             let mut payload = profile.normalize(decoded).unwrap();
             normalize_pending(profile, &mut payload).unwrap();
-            assert_eq!(payload["totalAvailable"], 3);
-            assert_eq!(payload["deploys"][0]["isRejected"], true);
-            payload["deploys"][0].take()
+            let snapshot = crate::pending::Snapshot::new(payload, None).unwrap();
+            let mut poll = crate::pending::merge(&mut [None], vec![Ok(snapshot)], false);
+            assert_eq!(poll.total_available, 3);
+            assert_eq!(poll.rows[0]["isRejected"], true);
+            poll.rows.remove(0)
         };
         let price = if profile == Profile::CaCanary {
             Wire::Bytes(vec![255; 32].into())

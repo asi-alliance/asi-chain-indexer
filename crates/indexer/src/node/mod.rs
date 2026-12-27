@@ -162,7 +162,6 @@ impl NodeClient {
     async fn read(&self, name: &'static str, fields: &[(&str, Wire)], key: &str) -> Result<Value> {
         let _timer = self.timer(match name {
             "getBlock" => "block",
-            "getPendingDeploys" => "pending_deploys",
             other => other,
         });
         let response = self.rpc.unary(name, fields, self.rpc.timeout).await?;
@@ -398,7 +397,11 @@ impl NodeClient {
         )
     }
 
-    pub async fn pending_deploys(&self, filter: Option<&str>) -> Result<Value> {
+    pub async fn pending_deploys(
+        &self,
+        filter: Option<&str>,
+        diagnostics: bool,
+    ) -> Result<crate::pending::Snapshot> {
         let filter = filter.unwrap_or_default();
         let key = hex::decode(
             filter
@@ -406,15 +409,19 @@ impl NodeClient {
                 .or_else(|| filter.strip_prefix("0X"))
                 .unwrap_or(filter),
         )?;
-        let mut payload = self
-            .read(
+        let _timer = self.timer("pending_deploys");
+        let response = self
+            .rpc
+            .unary_response(
                 "getPendingDeploys",
                 &[("deployerPubkey", Wire::Bytes(key.into()))],
-                "payload",
+                self.rpc.timeout,
             )
             .await?;
-        normalize_pending(self.rpc.profile, &mut payload)?;
-        Ok(payload)
+        let (metadata, message, _) = response.into_parts();
+        let mut data = self.rpc.profile.normalize(payload(message, "payload")?)?;
+        normalize_pending(self.rpc.profile, &mut data)?;
+        crate::pending::Snapshot::new(data, diagnostics.then_some(&metadata))
     }
 
     pub async fn active_validators(&self) -> Result<Vec<Value>> {
@@ -465,7 +472,7 @@ fn normalize_pending(profile: Profile, payload: &mut Value) -> Result<()> {
         .as_array_mut()
         .context("pending deploy list missing")?;
     for entry in entries {
-        let mut deploy = entry["deploy"].take();
+        let deploy = &mut entry["deploy"];
         ensure!(deploy.is_object(), "missing pending deploy");
         if profile == Profile::CostAccountedRho
             && deploy["deployId"].as_str().is_some_and(|id| !id.is_empty())
@@ -478,8 +485,6 @@ fn normalize_pending(profile: Profile, payload: &mut Value) -> Result<()> {
                 .unwrap_or_default()
                 .into();
         }
-        deploy["isRejected"] = entry["isRejected"].take();
-        *entry = deploy;
     }
     Ok(())
 }

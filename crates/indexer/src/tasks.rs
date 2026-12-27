@@ -2,6 +2,7 @@ use crate::{
     config::{Config, setting},
     metrics::Metrics,
     node::NodeClient,
+    pending::{self, Diagnostics, Poll},
     storage::Store,
 };
 use anyhow::{Context, Result};
@@ -9,7 +10,7 @@ use futures::future::join_all;
 use num_bigint::BigUint;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::HashSet,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -301,7 +302,7 @@ impl Tasks {
         // on the next cycle, even if the cursor stays at the same height.
         membership.map(|_| ())
     }
-    pub async fn pending(&self) -> Result<()> {
+    pub async fn pending(&self, diagnostics: Option<Diagnostics>) -> Result<()> {
         let clients = self
             .cfg
             .pending_nodes
@@ -330,48 +331,19 @@ impl Tasks {
         let threshold = setting("SYNC_STALL_THRESHOLD", 3usize)?.max(1);
         loop {
             let start = Instant::now();
-            let results = join_all(clients.iter().map(|c| c.pending_deploys(None))).await;
-            let now = Instant::now();
-            let mut reachable = 0;
-            let mut extra = 0;
-            let mut merged: BTreeMap<String, Value> = BTreeMap::new();
-            for (slot, result) in snapshots.iter_mut().zip(results) {
-                match result {
-                    Ok(v) => {
-                        *slot = Some((now, v));
-                        reachable += 1;
-                    }
-                    Err(_)
-                        if slot.as_ref().is_some_and(|(t, _)| {
-                            now.duration_since(*t) >= Duration::from_secs(30)
-                        }) =>
-                    {
-                        *slot = None
-                    }
-                    _ => {}
-                }
-                if let Some((_, data)) = slot.as_ref() {
-                    let rows = data["deploys"]
-                        .as_array()
-                        .context("invalid pending snapshot")?;
-                    extra += data["totalAvailable"]
-                        .as_u64()
-                        .unwrap_or(rows.len() as u64)
-                        .saturating_sub(rows.len() as u64);
-                    for row in rows {
-                        if let Some(sig) = row["sig"].as_str().filter(|s| !s.is_empty()) {
-                            let previous =
-                                merged.entry(sig.to_owned()).or_insert_with(|| row.clone());
-                            if previous["isRejected"] == true && row["isRejected"] != true {
-                                *previous = row.clone();
-                            }
-                        }
-                    }
-                }
-            }
-            let count = merged.len();
-            let current=json!({"nodes":clients.len(),"reachable":reachable,"count":count,"total_available":count as u64+extra,"interval_ms":self.cfg.pending_interval.as_millis()}).to_string();
-            let rows: Vec<_> = merged.into_values().collect();
+            let enabled = diagnostics.is_some();
+            let results = join_all(clients.iter().map(|c| c.pending_deploys(None, enabled))).await;
+            let Poll {
+                rows,
+                reachable,
+                total_available,
+                view,
+            } = pending::merge(&mut snapshots, results, enabled);
+            let count = rows.len();
+            let current = json!({
+                "nodes": clients.len(), "reachable": reachable, "count": count,
+                "total_available": total_available, "interval_ms": self.cfg.pending_interval.as_millis()
+            }).to_string();
             let need_write = written.as_ref() != Some(&rows) || current != status;
             let heartbeat_due =
                 heartbeat.elapsed() + self.cfg.pending_interval >= Duration::from_secs(10);
@@ -382,6 +354,11 @@ impl Tasks {
             } else {
                 Ok(())
             };
+            // Evidence can change on an otherwise identical poll. Publish it
+            // independently of the row comparison and the database heartbeat.
+            if let Some(diagnostics) = &diagnostics {
+                diagnostics.publish(saved.is_ok().then_some(view));
+            }
             let failed = reachable == 0 || saved.is_err();
             match saved {
                 Ok(()) if need_write || heartbeat_due => {

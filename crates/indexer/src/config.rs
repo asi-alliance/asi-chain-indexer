@@ -25,6 +25,7 @@ pub struct Config {
     pub finality_window: i64,
     pub transfers: bool,
     pub pending_nodes: Vec<(String, u16)>,
+    pub pending_diagnostics: bool,
     pub pending_interval: Duration,
     pub pending_timeout: Duration,
 }
@@ -119,6 +120,7 @@ impl Config {
             finality_window: setting("FINALITY_RECENT_HEIGHTS", 64)?,
             transfers: enabled("ENABLE_ASI_TRANSFER_EXTRACTION", true)?,
             pending_nodes: endpoints(&env::var("PENDING_DEPLOYS_NODES").unwrap_or_default())?,
+            pending_diagnostics: enabled("PENDING_DEPLOYS_DIAGNOSTICS", false)?,
             pending_interval: duration("PENDING_DEPLOYS_INTERVAL", 1., 0.2)?,
             pending_timeout: duration("PENDING_DEPLOYS_TIMEOUT", 0.5, 0.001)?,
         };

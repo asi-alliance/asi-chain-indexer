@@ -100,14 +100,25 @@ impl Rpc {
         fields: &[(&str, Value)],
         timeout: Duration,
     ) -> Result<DynamicMessage> {
+        Ok(self
+            .unary_response(name, fields, timeout)
+            .await?
+            .into_inner())
+    }
+
+    pub async fn unary_response(
+        &self,
+        name: &str,
+        fields: &[(&str, Value)],
+        timeout: Duration,
+    ) -> Result<tonic::Response<DynamicMessage>> {
         let (method, query, path) = self.request(name, fields, timeout)?;
         tokio::time::timeout(timeout, async {
             Ok(self
                 .client()
                 .await?
                 .unary(query, path, NodeCodec(method.output()))
-                .await?
-                .into_inner())
+                .await?)
         })
         .await
         .context("node unary deadline exceeded")?
@@ -307,6 +318,102 @@ mod tests {
                 5 * 1024 * 1024
             );
             server.abort();
+        }
+    }
+
+    struct Pending(Profile, Option<usize>);
+
+    impl UnaryService<DynamicMessage> for Pending {
+        type Response = DynamicMessage;
+        type Future = future::Ready<Result<Response<Self::Response>, Status>>;
+
+        fn call(&mut self, _: Request<DynamicMessage>) -> Self::Future {
+            let new = |name| DynamicMessage::new(self.0.pool().get_message_by_name(name).unwrap());
+            let mut deploy = new("casper.DeployDataProto");
+            deploy.set_field_by_name("sig", Value::Bytes(vec![0xab].into()));
+            deploy.set_field_by_name("validAfterBlockNumber", Value::I64(120));
+            if self.0.uses_uint256() {
+                deploy.set_field_by_name("phloPrice", Value::Bytes(vec![0; 32].into()));
+            }
+            if self.0 == Profile::CostAccountedRho {
+                deploy.set_field_by_name("sig", Value::Bytes(vec![0xcd].into()));
+                deploy.set_field_by_name("deployId", Value::Bytes(vec![0xab].into()));
+            }
+            let mut info = new("casper.PendingDeployInfo");
+            info.set_field_by_name("deploy", Value::Message(deploy));
+            let mut payload = new("casper.PendingDeploysResponsePayload");
+            payload.set_field_by_name("deploys", Value::List(vec![Value::Message(info)]));
+            payload.set_field_by_name("totalAvailable", Value::U32(1));
+            let mut message = new("casper.v1.PendingDeploysResponse");
+            message.set_field_by_name("payload", Value::Message(payload));
+            let mut response = Response::new(message);
+            if let Some(size) = self.1 {
+                let entry = serde_json::json!({"sig":"ab", "observation":{
+                    "proposal_height":120, "observed_at_ms":chrono::Utc::now().timestamp_millis()
+                }});
+                // Pad inside the array so both test sizes carry valid JSON.
+                let evidence = format!("[{:>width$}]", entry.to_string(), width = size - 2);
+                assert_eq!(evidence.len(), size);
+                response
+                    .metadata_mut()
+                    .insert("x-asi-pending-observations-v1", evidence.parse().unwrap());
+            }
+            future::ready(Ok(response))
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_rpc_keeps_the_signed_bound_separate_from_optional_evidence() {
+        for profile in [
+            Profile::Classic,
+            Profile::Uint256,
+            Profile::CaCanary,
+            Profile::CostAccountedRho,
+        ] {
+            for (size, reason) in [
+                (None, "unknown"),
+                (Some(8192), "height"),
+                (Some(8193), "unknown"),
+            ] {
+                let app = Router::new().route(
+                    "/casper.v1.DeployService/getPendingDeploys",
+                    post(move |req| async move {
+                        let codec = NodeCodec(
+                            profile
+                                .pool()
+                                .get_message_by_name("casper.PendingDeploysQuery")
+                                .unwrap(),
+                        );
+                        tonic::server::Grpc::new(codec)
+                            .unary(Pending(profile, size), req)
+                            .await
+                    }),
+                );
+                let (port, server) = serve(app).await;
+                let client = crate::node::NodeClient::new(
+                    "127.0.0.1",
+                    port,
+                    port,
+                    profile,
+                    Duration::from_secs(2),
+                    1024 * 1024,
+                )
+                .unwrap();
+                let result = client.pending_deploys(None, true).await;
+                let poll = crate::pending::merge(&mut [None], vec![result], true);
+                assert_eq!(poll.reachable, 1, "{profile} metadata size {size:?}");
+                assert_eq!(poll.total_available, 1);
+                assert_eq!(poll.rows[0]["sig"], "ab");
+                assert_eq!(poll.rows[0]["isRejected"], false);
+                let bound = poll.rows[0]["validAfterBlockNumber"].as_i64();
+                let value =
+                    poll.view
+                        .describe("ab", bound, false, chrono::Utc::now().timestamp_millis());
+                assert_eq!(value["earliest_possible_height"], 121);
+                assert_eq!(value["coverage_complete"], true);
+                assert_eq!(value["defer_reason"], reason);
+                server.abort();
+            }
         }
     }
 
