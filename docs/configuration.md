@@ -35,7 +35,7 @@ The gRPC message limit is independent. Allow memory for several prefetched
 responses, JSON parsing and decoded events when sizing `BLOCK_PREFETCH`.
 
 The ordered writer validates the replay and releases the response buffer
-before waiting for a database connection. The block lock still protects the
+before waiting for the block write connection. The block lock still protects the
 existing-block check and all ledger updates. A missing, invalid or oversized
 required replay prevents the write and keeps the sync cursor behind that
 height. Check the observer response and memory budget before raising the

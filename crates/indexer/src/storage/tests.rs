@@ -1,6 +1,7 @@
 use super::*;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod replay;
@@ -53,6 +54,7 @@ async fn postgres_atomicity_and_dag() -> Result<()> {
 }
 
 async fn with_database(test: impl AsyncFnOnce(&PgPool) -> Result<()>) -> Result<()> {
+    static NEXT_TEST_DB: AtomicU64 = AtomicU64::new(0);
     let url = std::env::var("INDEXER_STORAGE_TEST_ADMIN_URL")?;
     let opts = PgConnectOptions::from_str(&url)?;
     ensure!(
@@ -65,9 +67,10 @@ async fn with_database(test: impl AsyncFnOnce(&PgPool) -> Result<()>) -> Result<
         .connect_with(opts.clone())
         .await?;
     let name = format!(
-        "indexer_storage_test_{}_{}",
+        "indexer_storage_test_{}_{}_{}",
         std::process::id(),
-        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),
+        NEXT_TEST_DB.fetch_add(1, Ordering::Relaxed)
     );
     sqlx::query(&format!("CREATE DATABASE {name}"))
         .execute(&admin)

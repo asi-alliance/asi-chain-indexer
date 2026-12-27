@@ -24,8 +24,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
-- Indexing and transfer repair decode replay reports before taking a database
-  connection or the block lock. The `write` stage now excludes decoding.
+- Indexing and transfer repair decode replay reports before taking the block
+  write connection or advisory lock. The `write` stage now excludes decoding.
 - `refresh_network_metrics_buckets()` recomputes every bucket in the configured
   lookback window on each run, aligned to the existing bucket grid. Late rows
   whose timestamps belong to an older materialized bucket (non-monotonic
