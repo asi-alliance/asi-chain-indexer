@@ -1,6 +1,7 @@
 # ASI Chain Indexer — Rust
 
 [![CI (dev)](https://github.com/asi-alliance/asi-chain-indexer/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/asi-alliance/asi-chain-indexer/actions/workflows/ci.yml)
+[![CI (main)](https://github.com/asi-alliance/asi-chain-indexer/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/asi-alliance/asi-chain-indexer/actions/workflows/ci.yml)
 [![Rust 1.97.0](https://img.shields.io/badge/rust-1.97.0-orange)](rust-toolchain.toml)
 [![PostgreSQL 18.6](https://img.shields.io/badge/postgresql-18.6-blue)](docker-compose.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
