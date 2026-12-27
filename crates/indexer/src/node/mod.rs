@@ -343,6 +343,10 @@ impl NodeClient {
 
     pub async fn trace_bytes(&self, hash: &str) -> Result<Bytes> {
         let _timer = self.timer("trace");
+        Ok(self.trace_response(hash).await?.bytes().await?)
+    }
+
+    pub(crate) async fn trace_response(&self, hash: &str) -> Result<reqwest::Response> {
         let response = self
             .http
             .get(self.url(&["reporting", "trace"]))
@@ -357,7 +361,7 @@ impl NodeClient {
             "observer trace failed (HTTP {})",
             response.status()
         );
-        Ok(response.bytes().await?)
+        Ok(response)
     }
 
     pub async fn address_balance(&self, address: &str) -> Result<Value> {

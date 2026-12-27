@@ -7,6 +7,7 @@ mod metrics;
 mod migrate;
 mod node;
 mod pending;
+mod replay;
 mod schema;
 mod storage;
 mod sync;
@@ -135,6 +136,9 @@ async fn run(command: cli::Command, alerts: alerts::Alerts) -> Result<()> {
         .connect(&cfg.database)
         .await
         .context(StartupFailure::Database)?;
+    if let cli::Command::Requeue(hash) = &command {
+        return replay::requeue(&pool, hash).await;
+    }
     // Hold a dedicated session for the lifetime of the writer (outside the reader pool).
     let mut lock = PgConnection::connect(&cfg.database)
         .await
@@ -147,8 +151,13 @@ async fn run(command: cli::Command, alerts: alerts::Alerts) -> Result<()> {
         "another standalone indexer owns this database"
     );
     schema::validate(&mut lock).await?;
+    let queued = cfg.replay.workers > 0 && matches!(command, cli::Command::Serve(_));
+    if !queued && !matches!(command, cli::Command::Finality { .. }) {
+        replay::ensure_drained(&pool).await?;
+    }
     let db = storage::Store::new(pool.clone(), cfg.decimals as i32, cfg.start)
-        .with_transfer_extraction(cfg.transfers);
+        .with_transfer_extraction(cfg.transfers)
+        .with_replay_queue(queued);
     if command == cli::Command::BackfillIntents {
         let result = tokio::select! {
             result = db.backfill_transfer_intents() => result.map(|transfers| {
@@ -204,6 +213,14 @@ async fn run(command: cli::Command, alerts: alerts::Alerts) -> Result<()> {
     let mut jobs: JoinSet<Result<()>> = JoinSet::new();
     let diagnostics = (cfg.pending_diagnostics && !cfg.pending_nodes.is_empty())
         .then(pending::Diagnostics::default);
+    if queued {
+        jobs.spawn(replay::run(
+            services.db.clone(),
+            node.clone(),
+            metrics.clone(),
+            cfg.replay,
+        ));
+    }
     if enabled("ENABLE_HEALTH_CHECK", true)? || enabled("ENABLE_METRICS", true)? {
         let app = api::router(
             pool.clone(),

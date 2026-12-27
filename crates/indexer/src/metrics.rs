@@ -74,6 +74,11 @@ pub struct Metrics {
     pruned_hashes: IntCounter,
     degraded: IntCounter,
     gone: IntCounter,
+    pub(crate) replay_bytes: IntCounter,
+    replay_jobs: prometheus::GaugeVec,
+    replay_partial: Gauge,
+    replay_lag: Gauge,
+    replay_oldest: Gauge,
     finality_verdicts: IntCounterVec,
     promotions: IntCounter,
     sync_duration: Histogram,
@@ -182,6 +187,33 @@ impl Default for Metrics {
             degraded: counter(
                 "pruned_degraded_blocks_total",
                 "Indexed blocks with a pruned ancestor.",
+            ),
+            replay_bytes: counter(
+                "transfer_replay_bytes_total",
+                "Replay bytes read by transfer workers.",
+            ),
+            replay_jobs: register(
+                &r,
+                prometheus::GaugeVec::new(
+                    Opts::new(
+                        "transfer_replay_jobs",
+                        "Transfer jobs by state. Blocked and retrying are subsets of pending.",
+                    ),
+                    &["state"],
+                )
+                .expect("valid replay gauges"),
+            ),
+            replay_partial: gauge(
+                "transfer_replay_partial",
+                "History contains pruned, skipped or unverified transfers.",
+            ),
+            replay_lag: gauge(
+                "transfer_replay_lag_blocks",
+                "Cursor heights since the first incomplete transfer block.",
+            ),
+            replay_oldest: gauge(
+                "transfer_replay_oldest_seconds",
+                "Age of the oldest unfinished transfer replay.",
             ),
             gone: counter(
                 "replay_history_gone_total",
@@ -372,6 +404,21 @@ impl Metrics {
     }
     pub fn replay_gone(&self) {
         self.gone.inc();
+    }
+    pub fn replayed(&self, count: u64) {
+        self.transfers.inc_by(count);
+        self.invalidate();
+    }
+    pub fn replay_status(&self, value: &serde_json::Value) {
+        let sample = |key: &str| value[key].as_f64().unwrap_or(f64::NAN);
+        for state in ["pending", "blocked", "retrying", "stopped"] {
+            self.replay_jobs
+                .with_label_values(&[state])
+                .set(sample(state));
+        }
+        self.replay_partial.set(sample("partial"));
+        self.replay_lag.set(sample("lag_blocks"));
+        self.replay_oldest.set(sample("oldest_seconds"));
     }
     pub fn finality(&self, verdict: &'static str, promoted: bool) {
         self.finality_verdicts.with_label_values(&[verdict]).inc();

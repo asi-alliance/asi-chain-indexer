@@ -24,6 +24,7 @@ pub struct Config {
     pub recovery_steps: usize,
     pub finality_window: i64,
     pub transfers: bool,
+    pub replay: crate::replay::Settings,
     pub pending_nodes: Vec<(String, u16)>,
     pub pending_diagnostics: bool,
     pub pending_interval: Duration,
@@ -119,6 +120,7 @@ impl Config {
             recovery_steps: setting("ANCESTOR_RECOVERY_STEPS", 64)?,
             finality_window: setting("FINALITY_RECENT_HEIGHTS", 64)?,
             transfers: enabled("ENABLE_ASI_TRANSFER_EXTRACTION", true)?,
+            replay: crate::replay::Settings::from_env()?,
             pending_nodes: endpoints(&env::var("PENDING_DEPLOYS_NODES").unwrap_or_default())?,
             pending_diagnostics: enabled("PENDING_DEPLOYS_DIAGNOSTICS", false)?,
             pending_interval: duration("PENDING_DEPLOYS_INTERVAL", 1., 0.2)?,
@@ -152,6 +154,10 @@ impl Config {
                 || (config.pending_interval.as_secs_f64() <= 10.
                     && config.pending_timeout <= config.pending_interval),
             "pending node timeout must fit its interval, and interval must fit the 10s heartbeat"
+        );
+        ensure!(
+            config.transfers || config.replay.workers == 0,
+            "TRANSFER_REPLAY_WORKERS requires ENABLE_ASI_TRANSFER_EXTRACTION"
         );
         Ok(config)
     }

@@ -1,7 +1,10 @@
 use super::*;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+mod queue;
 
 const PK: &str = "0479be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8";
 const ADDR: &str = "1111PXDQTDEd4XNuX4YWoB6XeL7ssWvhePGD2XmkENkG5sHfAMW9Q";
@@ -47,6 +50,11 @@ fn response(success: bool) -> Value {
 #[tokio::test]
 #[ignore = "requires INDEXER_STORAGE_TEST_ADMIN_URL for a local PostgreSQL role with CREATEDB"]
 async fn postgres_atomicity_and_dag() -> Result<()> {
+    with_database(exercise).await
+}
+
+async fn with_database(test: impl AsyncFnOnce(&PgPool) -> Result<()>) -> Result<()> {
+    static NEXT_TEST_DB: AtomicU64 = AtomicU64::new(0);
     let url = std::env::var("INDEXER_STORAGE_TEST_ADMIN_URL")?;
     let opts = PgConnectOptions::from_str(&url)?;
     ensure!(
@@ -59,9 +67,10 @@ async fn postgres_atomicity_and_dag() -> Result<()> {
         .connect_with(opts.clone())
         .await?;
     let name = format!(
-        "indexer_storage_test_{}_{}",
+        "indexer_storage_test_{}_{}_{}",
         std::process::id(),
-        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),
+        NEXT_TEST_DB.fetch_add(1, Ordering::Relaxed)
     );
     sqlx::query(&format!("CREATE DATABASE {name}"))
         .execute(&admin)
@@ -70,7 +79,7 @@ async fn postgres_atomicity_and_dag() -> Result<()> {
         .max_connections(3)
         .connect_with(opts.database(&name))
         .await?;
-    let run = exercise(&pool).await;
+    let run = test(&pool).await;
     pool.close().await;
     let cleanup = sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
         .execute(&admin)
@@ -544,11 +553,15 @@ async fn check_unverified_transfers(
         }
     };
     let before_backfill = bucket_count(1004).await?;
+    sqlx::query("DELETE FROM indexer_state WHERE key='transfer_unverified_from'")
+        .execute(pool)
+        .await?;
     ensure!(
         store.backfill_transfer_intents().await? == 1,
         "backfill should restore the missing source-derived transfer"
     );
     let after_backfill = bucket_count(1004).await?;
+    ensure!(crate::replay::status(pool).await?["unverified_from"] == 4);
     ensure!(
         after_backfill == before_backfill + 1,
         "backfill must reconcile existing metric buckets: before={before_backfill}, after={after_backfill}"

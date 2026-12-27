@@ -89,10 +89,15 @@ WITH relations(name, kind) AS (
     SELECT unnest(ARRAY['blocks','block_parents','block_validators','deployments','transfers',
         'pending_deploys','validators','validator_bonds','balance_states','epoch_transitions',
         'network_stats','indexer_state','native_transfer_calls','native_transfer_results',
-        'native_transfer_result_aliases','block_heights','network_tps_seconds']), 'table'
+        'native_transfer_result_aliases','block_heights','network_tps_seconds','transfer_replay_jobs']), 'table'
     UNION ALL SELECT unnest(ARRAY['native_transfer_lifecycle','block_heights_view','network_peak_tps_view']), 'view'
 ), columns(rel, col, typ) AS (
     VALUES ('blocks','token_decimals','integer'), ('blocks','block_size','bigint'),
+        ('transfer_replay_jobs','block_hash','text'), ('transfer_replay_jobs','block_number','bigint'),
+        ('transfer_replay_jobs','deploys','jsonb'), ('transfer_replay_jobs','state','text'),
+        ('transfer_replay_jobs','attempts','integer'), ('transfer_replay_jobs','failure','text'),
+        ('transfer_replay_jobs','queued_at','timestamp with time zone'),
+        ('transfer_replay_jobs','next_attempt','timestamp with time zone'),
         ('deployments','deployment_action','text'), ('transfers','event_index','integer'),
         ('transfers','native_result_id','text'), ('transfers','token_decimals','integer'),
         ('network_tps_seconds','second_start','timestamp with time zone'),

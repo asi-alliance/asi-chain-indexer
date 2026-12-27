@@ -1,4 +1,5 @@
 mod classify;
+mod deferred;
 mod genesis;
 mod intents;
 mod lifecycle;
@@ -19,6 +20,7 @@ pub struct Store {
     pub decimals: i32,
     pub start_height: i64,
     extract: bool,
+    pub(crate) replay_wake: Option<std::sync::Arc<tokio::sync::Notify>>,
 }
 #[derive(Default, Debug)]
 pub struct IndexOutcome {
@@ -143,10 +145,15 @@ impl Store {
             decimals,
             start_height,
             extract: true,
+            replay_wake: None,
         }
     }
     pub fn with_transfer_extraction(mut self, enabled: bool) -> Self {
         self.extract = enabled;
+        self
+    }
+    pub fn with_replay_queue(mut self, enabled: bool) -> Self {
+        self.replay_wake = enabled.then(Default::default);
         self
     }
     pub async fn state(&self, key: &str) -> Result<Option<String>> {
@@ -245,15 +252,16 @@ impl Store {
         if !missing.is_empty() {
             return Err(MissingParents(missing).into());
         }
-        let events = if self.extract && height != 0 && !deploys.is_empty() {
-            Some(crate::trace::decode(
-                trace.context("missing native replay report")?,
-                hash,
-                &ids,
-            )?)
-        } else {
-            None
-        };
+        let events =
+            if self.extract && self.replay_wake.is_none() && height != 0 && !deploys.is_empty() {
+                Some(crate::trace::decode(
+                    trace.context("missing native replay report")?,
+                    hash,
+                    &ids,
+                )?)
+            } else {
+                None
+            };
         let mut bonds = json!(items(info, "bonds")?);
         integer_json(&mut bonds);
         let justifications = items(info, "justifications")?;
@@ -270,6 +278,21 @@ impl Store {
         }
         maintenance::block_bonds(&mut tx, hash, height, self.decimals, items(info, "bonds")?)
             .await?;
+        if self.replay_wake.is_some() && ids.len() > 1 {
+            // Replay locks canonical owners in this order as well.
+            sqlx::query("SELECT deploy_id FROM deployments WHERE deploy_id=ANY($1) ORDER BY deploy_id FOR UPDATE")
+                .bind(&ids).execute(&mut *tx).await?;
+        }
+        if height > 0
+            && (height <= self.start_height || parents.iter().any(|id| allowed.contains(id)))
+        {
+            // Neither a skipped prefix nor a missing parent's height is known
+            // to have a complete transfer history.
+            crate::replay::mark_gap(&mut *tx, "transfer_gap_from", 0).await?;
+        }
+        if !self.extract && height > 0 && (!ids.is_empty() || parents.len() >= 2) {
+            crate::replay::mark_gap(&mut *tx, "transfer_unverified_from", height).await?;
+        }
         store_deploys(&mut tx, hash, height, timestamp, deploys).await?;
         let mut transfers = 0;
         if let Some(events) = events {
@@ -298,6 +321,8 @@ impl Store {
                 false,
             )
             .await?
+        } else if self.replay_wake.is_some() {
+            deferred::enqueue(&mut tx, hash, height, deploys, &ids).await?;
         } else if self.extract && parents.len() >= 2 {
             lifecycle::merge_aliases(&mut tx, hash).await?
         }
@@ -310,6 +335,9 @@ impl Store {
             sqlx::query("INSERT INTO block_validators(block_hash,validator_public_key) SELECT $1,j->>'validator' FROM jsonb_array_elements($2) j WHERE j->>'validator'<>'' ON CONFLICT DO NOTHING").bind(hash).bind(sqlx::types::Json(justifications)).execute(&mut *tx).await?;
         }
         tx.commit().await?;
+        if let Some(wake) = &self.replay_wake {
+            wake.notify_one();
+        }
         Ok(IndexOutcome {
             inserted: true,
             deploys: deploys.len() as u64,

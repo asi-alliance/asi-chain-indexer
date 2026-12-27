@@ -193,7 +193,12 @@ pub(super) async fn store_terms(
     insert_rows(db, &rows).await
 }
 
-async fn reconcile_buckets(db: &mut PgConnection, rows: &[Value]) -> Result<()> {
+pub(super) async fn reconcile_buckets(db: &mut PgConnection, rows: &[Value]) -> Result<()> {
+    // Serialize the recount with refresh_network_metrics_buckets, including
+    // jobs that complete long after the incremental refresh window moved on.
+    sqlx::query("SELECT pg_advisory_xact_lock(14852, 705)")
+        .execute(&mut *db)
+        .await?;
     for batch in rows.chunks(512) {
         sqlx::query(
             r#"UPDATE network_metrics_buckets b
@@ -266,13 +271,11 @@ impl Store {
             }
             if !out.is_empty() {
                 let mut tx = self.pool.begin().await?;
-                // Serialize with refresh_network_metrics_buckets so a concurrent
-                // rollup cannot overwrite the reconciled counts.
-                sqlx::query("SELECT pg_advisory_xact_lock(14852, 705)")
-                    .execute(&mut *tx)
-                    .await?;
                 let inserted = insert_rows(&mut tx, &out).await?;
                 if inserted > 0 {
+                    // This batch is in ascending deployment height order.
+                    let first = out[0]["height"].as_i64().context("missing intent height")?;
+                    crate::replay::mark_gap(&mut *tx, "transfer_unverified_from", first).await?;
                     reconcile_buckets(&mut tx, &out).await?;
                     changed += inserted;
                 }

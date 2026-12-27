@@ -8,6 +8,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Optional durable native transfer replay with bounded workers and retained
+  response bytes, per-block recovery, separate coverage in `/status` and
+  Prometheus metrics, and `requeue-transfer BLOCK_HASH` for stopped jobs.
+  Run `migrate upgrade` before startup. Synchronous replay remains the default.
+
 - Optional pending deploy height diagnostics separate the signed lower bound
   from evidence of a height deferral at each validator holding the deploy.
 - Optional Hasura Compose service and `scripts/full-init-hasura.sh` for

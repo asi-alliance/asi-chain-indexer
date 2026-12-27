@@ -48,6 +48,12 @@ impl Coverage {
     pub fn known(&self) -> &HashSet<String> {
         &self.known
     }
+    pub fn has_gaps(&self) -> bool {
+        !self.heights.is_empty()
+            || !self.classified_hashes.is_empty()
+            || !self.degraded_blocks.is_empty()
+            || self.prune_floor.is_some()
+    }
     pub fn first_pruned_height(&self) -> Option<i64> {
         self.heights.keys().next().copied()
     }
