@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [dev, main]
   pull_request:
-    branches: [main, dev]
+    branches: [dev, main]
   workflow_dispatch:
 
 permissions:
@@ -50,7 +50,7 @@ jobs:
           cargo clippy --locked --release --workspace --all-targets -- -D warnings
       - name: Test wire profiles, runtime and PostgreSQL transactions
         env:
-          INDEXER_STORAGE_TEST_ADMIN_URL: postgres://postgres@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres
+          INDEXER_STORAGE_TEST_ADMIN_URL: postgres://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres
         run: |
           cargo test --locked --release --workspace
           cargo test --locked --release --workspace -- --ignored

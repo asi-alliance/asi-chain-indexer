@@ -1,6 +1,6 @@
 # ASI Chain Indexer — Rust
 
-[![CI](https://github.com/asi-alliance/asi-chain-indexer-rust/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/asi-alliance/asi-chain-indexer-rust/actions/workflows/ci.yml)
+[![CI (dev)](https://github.com/asi-alliance/asi-chain-indexer/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/asi-alliance/asi-chain-indexer/actions/workflows/ci.yml)
 [![Rust 1.97.0](https://img.shields.io/badge/rust-1.97.0-orange)](rust-toolchain.toml)
 [![PostgreSQL 18.6](https://img.shields.io/badge/postgresql-18.6-blue)](docker-compose.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
@@ -315,6 +315,9 @@ docker-compose.hasura.yml  Optional GraphQL service
 
 ## Development
 
+Branch from `origin/dev` and target `dev` for ordinary pull requests. CI runs on
+pushes and pull requests to both `dev` and `main`. See [Contributing](CONTRIBUTING.md).
+
 ```sh
 cargo fmt -- --check
 cargo clippy --locked --release --all-targets -- -D warnings
@@ -328,7 +331,7 @@ release image, and audits the committed lockfile with RustSec.
 ## Releases
 
 Versions follow the workspace package version. See [CHANGELOG.md](CHANGELOG.md)
-and the [releases](https://github.com/asi-alliance/asi-chain-indexer-rust/releases)
+and the [releases](https://github.com/asi-alliance/asi-chain-indexer/releases)
 page.
 
 ## License

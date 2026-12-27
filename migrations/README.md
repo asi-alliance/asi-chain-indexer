@@ -159,7 +159,7 @@ at the baseline level.
 ## Historical context
 
 Revisions 000–009 and their Alembic wrapper remain in
-[asi-alliance/asi-chain-indexer](https://github.com/asi-alliance/asi-chain-indexer/tree/dev/migrations)
+[asi-alliance/asi-chain-indexer-python](https://github.com/asi-alliance/asi-chain-indexer-python/tree/38e6c716dbe240061a214a4497c4bb9ca9f306a2/migrations)
 for the Python service. This repository no longer mirrors that chain. The
 baseline is the migration boundary; all future schema changes are reviewed and
 released here.

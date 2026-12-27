@@ -83,5 +83,5 @@ transfers.
 
 The legacy Python service and its benchmark harness remain available for
 historical comparison. See
-[the benchmark harness](https://github.com/asi-alliance/asi-chain-indexer/tree/dev/tests/rust_runtime)
-and [the original report](https://github.com/asi-alliance/asi-chain-indexer/blob/7a5c80bbb7b40a27bfdbe8defa998f52dbb2d466/docs/benchmarks/standalone-rust.md).
+[the benchmark harness](https://github.com/asi-alliance/asi-chain-indexer-python/tree/38e6c716dbe240061a214a4497c4bb9ca9f306a2/tests/rust_runtime)
+and [the original report](https://github.com/asi-alliance/asi-chain-indexer-python/blob/7a5c80bbb7b40a27bfdbe8defa998f52dbb2d466/docs/benchmarks/standalone-rust.md).
