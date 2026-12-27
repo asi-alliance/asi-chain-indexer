@@ -81,7 +81,8 @@ are counted; existing historical buckets can be rebuilt from raw tables with
 | `FINALITY_RECENT_HEIGHTS` | `64` | Recent window for the finality sweep |
 | `MAINTENANCE_INTERVAL` | `60` | Validator, epoch and consensus refresh cadence while the cursor is idle |
 | `ENABLE_ASI_TRANSFER_EXTRACTION` | `true` | Derive confirmed native transfers from replay reports. When `false`, store source-derived `unverified` transfers from standard client terms without replay requests. Startup is refused while the upstream `native_transfer_backfill_required` marker is set |
-| `PENDING_DEPLOYS_NODES` | empty | Validator HTTP endpoints (`host:port`, comma-separated) whose deploy buffers form the pending view. Empty disables the poll |
+| `PENDING_DEPLOYS_NODES` | empty | Validator gRPC endpoints (`host:port`, comma-separated) whose deploy buffers form the pending view. Empty disables the poll |
+| `PENDING_DEPLOYS_DIAGNOSTICS` | `false` | Enable [pending height diagnostics](#pending-height-diagnostics) when pending nodes are configured |
 | `PENDING_DEPLOYS_INTERVAL` | `1` | Pending poll interval (maximum 10 when nodes are configured) |
 | `PENDING_DEPLOYS_TIMEOUT` | `0.5` | Pending poll request timeout; must not exceed the interval |
 | `RETENTION_ALERT_BLOCKS` | `50` | Alert when the cursor comes this close to the observer retention floor |
@@ -109,6 +110,71 @@ Streaming rules:
 | `READ_CACHE_MAX_ENTRIES` | `256` | Read cache capacity |
 | `LOG_LEVEL` | `INFO` | Log level for the crate target |
 | `LOG_FORMAT` | `json` | `json` or plain text |
+
+### Pending height diagnostics
+
+Set `PENDING_DEPLOYS_DIAGNOSTICS=true` and configure `PENDING_DEPLOYS_NODES`.
+Use `GET /api/pending-deploys/{sig}/height` with the lowercase hex signature
+from `pending_deploys.sig`. The endpoint returns 404 when disabled, when the
+signature is absent, or as soon as the indexer has recorded its inclusion.
+An included deploy can still appear in a validator's buffer.
+
+For example, a deploy signed with `validAfterBlockNumber = 120` must wait for
+a proposal strictly above 120. The current `getPendingDeploys` RPC exposes
+the signed value and rejection flag only. A single holder can produce this
+response even if another validator has reached height 140.
+
+```json
+{
+  "valid_after_block_number": 120,
+  "earliest_possible_height": 121,
+  "is_rejected": false,
+  "defer_reason": "unknown",
+  "coverage_complete": true,
+  "holders": [
+    {"polled_at_ms": 1735689600500, "is_rejected": false, "observation": null}
+  ]
+}
+```
+
+`earliest_possible_height` describes only the signed height check. It is
+`null` for a missing or negative bound or if adding one exceeds a signed
+64-bit height. The usual API rule for large integers applies. Each entry in
+`holders` describes one validator that returned the signature. Entries are
+anonymous and their positions can change across polls. The merged rejection
+flag stays false if any holder reports a fresh-buffer copy.
+
+`coverage_complete` describes buffer coverage. Every configured validator
+must return a complete snapshot in the same poll and the holders must agree
+with the stored bound. A failed poll can retain a cached buffer for up to
+30 seconds, but cached or truncated coverage cannot establish a reason.
+The endpoint reads local state and makes no node requests. Observations live
+in memory and do not trigger database writes or change pending counts.
+
+#### Optional validator evidence
+
+To report a reason, a validator or a trusted adapter with access to its
+proposer must supply the Indexer's optional `x-asi-pending-observations-v1`
+gRPC response metadata on that validator's `getPendingDeploys` call.
+Current nodes do not emit this extension. Send one ASCII JSON array of at
+most 32 KiB with unique signatures, for example
+
+```json
+[{"sig":"ab","observation":{"observed_at_ms":1735689600000,"proposal_height":120,"decision":"height_deferred"}}]
+```
+
+Use the validator's actual observation time in Unix milliseconds and the
+proposal height for that deploy, an explicit selection decision
+(`height_deferred`, `selected` or `other`), or both. The Indexer matches
+each signature only within the responding validator's buffer. Malformed or
+duplicate metadata leaves the buffer usable without diagnostic evidence.
+
+`defer_reason` is `height` only with complete coverage and fresh, consistent
+evidence from every holder. Each must report a non-rejected copy and either
+a proposal height at or below the signed bound or an explicit height deferral.
+Both fields must agree when present. Missing evidence, observations at least
+30 seconds old or later than receipt, and mixed outcomes leave the reason
+`unknown`. Chain tip, cursor and finalized heights never enter this decision.
 
 ## Alerts
 

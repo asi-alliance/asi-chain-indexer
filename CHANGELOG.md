@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Optional pending deploy height diagnostics separate the signed lower bound
+  from evidence of a height deferral at each validator holding the deploy.
 - Optional Hasura Compose service and `scripts/full-init-hasura.sh` for
   Explorer's public GraphQL schema on the migrated Rust database.
 - When `ENABLE_ASI_TRANSFER_EXTRACTION=false`, standard Rust client and Wallet

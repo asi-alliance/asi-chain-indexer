@@ -227,6 +227,22 @@ pub(super) async fn deployment(State(s): State<Shared>, Path(id): Path<String>) 
     safe_integers(&mut value);
     Ok(Json(value).into_response())
 }
+pub(super) async fn pending_height(
+    State(s): State<Shared>,
+    axum::Extension(diagnostics): axum::Extension<crate::pending::Diagnostics>,
+    Path(sig): Path<String>,
+) -> HttpResult {
+    let mut value = diagnostics
+        .lookup(&s.db, &sig)
+        .await?
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "Pending deploy not found"))?;
+    safe_integers(&mut value);
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(value),
+    )
+        .into_response())
+}
 pub(super) async fn transfers(State(s): State<Shared>, Query(q): Query<Params>) -> HttpResult {
     let page = q.page()?;
     let from = q.from.filter(|v| !v.is_empty());

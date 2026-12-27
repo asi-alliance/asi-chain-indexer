@@ -188,6 +188,7 @@ Migration commands also read `MIGRATION_STATEMENT_TIMEOUT_SECONDS` (default
 | `GET /api/deployments` | Paginated deployments, filterable by deployer and error flag |
 | `GET /api/deployments/search?q=` | Deployment search |
 | `GET /api/deployments/{id}` | Deployment by identifier |
+| `GET /api/pending-deploys/{sig}/height` | Optional [pending height diagnostics](docs/configuration.md#pending-height-diagnostics) for one signature |
 | `GET /api/transfers` | Paginated transfers, including unverified source-derived requests |
 | `GET /api/validators` | Current validator set |
 | `GET /api/address/{address}` | Balance for a vault address |
