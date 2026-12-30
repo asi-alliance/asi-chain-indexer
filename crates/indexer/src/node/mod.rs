@@ -333,17 +333,41 @@ impl NodeClient {
     pub async fn block_availability(&self, hash: &str) -> Result<Availability> {
         let _timer = self.timer("block_availability");
         ensure!(valid_hash(hash), "invalid block hash");
+        let hash = hash.to_ascii_lowercase();
+        tokio::time::timeout(self.short_timeout(), self.check_availability(&hash))
+            .await
+            .context("node block availability deadline exceeded")?
+    }
+
+    async fn check_availability(&self, hash: &str) -> Result<Availability> {
         let response = self
             .http
-            .get(self.url(&["api", "block", &hash.to_ascii_lowercase()]))
-            .timeout(self.short_timeout())
+            .get(self.url(&["api", "block", hash, "availability"]))
             .send()
             .await?;
-        let status = response.status().as_u16();
+        let mut status = response.status().as_u16();
         if status == 200 {
+            ensure!(
+                response.json::<bool>().await?,
+                "unexpected false block availability response"
+            );
             return Ok(Availability::Available);
         }
-        let body: Value = response.json().await?;
+        let mut body: Value = response.json().await?;
+        // Only a missing route identifies a legacy observer. Recheck on each
+        // call so an upgrade or rollback takes effect without a restart.
+        if status == 404 && body["error"] == "endpoint_not_found" {
+            let legacy = self
+                .http
+                .get(self.url(&["api", "block", hash]))
+                .send()
+                .await?;
+            status = legacy.status().as_u16();
+            if status == 200 {
+                return Ok(Availability::Available);
+            }
+            body = legacy.json().await?;
+        }
         match (status, body["error"].as_str()) {
             (410, Some("block_pruned")) => Ok(Availability::Pruned),
             (503, Some("block_unavailable")) => Ok(Availability::Unavailable),

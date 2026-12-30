@@ -2,6 +2,7 @@ use super::*;
 use axum::{Json, Router, http::StatusCode, routing::get};
 use prost::Message;
 use prost_reflect::DynamicMessage;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::net::TcpListener;
 
 const MAX: &str = "115792089237316195423570985008687907853269984665640564039457584007913129639935";
@@ -260,7 +261,63 @@ async fn trace_limit_covers_declared_and_streamed_bodies_and_allows_exact_retrie
 }
 
 #[tokio::test]
-async fn observer_error_code_is_part_of_availability_and_gone_is_typed() {
+async fn availability_probe_never_fetches_full_blocks_on_success_or_block_errors() {
+    let path = format!("/api/block/{}", "f".repeat(64));
+    let probe = format!("{path}/availability");
+    for (status, body, expected) in [
+        (200, "true", Some(Availability::Available)),
+        (200, "false", None),
+        (200, "{}", None),
+        (200, "not json", None),
+        (
+            404,
+            r#"{"error":"block_not_found"}"#,
+            Some(Availability::Missing),
+        ),
+        (
+            410,
+            r#"{"error":"block_pruned"}"#,
+            Some(Availability::Pruned),
+        ),
+        (
+            503,
+            r#"{"error":"block_unavailable"}"#,
+            Some(Availability::Unavailable),
+        ),
+        (404, "", None),
+        (404, "{}", None),
+        (404, r#"{"error":"block_pruned"}"#, None),
+        (429, r#"{"error":"rate_limited"}"#, None),
+        (503, r#"{"error":"observer_busy"}"#, None),
+        (500, r#"{"error":"endpoint_not_found"}"#, None),
+    ] {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counter = reads.clone();
+        let router = Router::new()
+            .route(
+                &probe,
+                get(move || async move { (StatusCode::from_u16(status).unwrap(), body) }),
+            )
+            .route(
+                &path,
+                get(move || {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    async { Json(json!({"blockInfo": {}})) }
+                }),
+            );
+        let (client, server) = http_mock(router).await;
+        assert_eq!(
+            client.block_availability(&"F".repeat(64)).await.ok(),
+            expected,
+            "HTTP {status} {body}"
+        );
+        assert_eq!(reads.load(Ordering::Relaxed), 0, "HTTP {status} {body}");
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn legacy_block_fallback_tracks_observer_upgrades_and_rollbacks() {
     for (status, code, expected) in [
         (200, "", Some(Availability::Available)),
         (410, "block_pruned", Some(Availability::Pruned)),
@@ -268,32 +325,70 @@ async fn observer_error_code_is_part_of_availability_and_gone_is_typed() {
         (404, "block_not_found", Some(Availability::Missing)),
         (503, "observer_busy", None),
         (404, "block_pruned", None),
+        (404, "endpoint_not_found", None),
     ] {
+        let upgraded = Arc::new(AtomicBool::new(false));
+        let supported = upgraded.clone();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counter = reads.clone();
         let router = Router::new()
             .route(
-                "/api/block/{hash}",
-                get(move || async move {
-                    (
-                        StatusCode::from_u16(status).unwrap(),
-                        Json(json!({"error":code})),
-                    )
+                "/api/block/{hash}/availability",
+                get(move || {
+                    let enabled = supported.load(Ordering::Relaxed);
+                    async move {
+                        if enabled {
+                            (StatusCode::OK, Json(json!(true)))
+                        } else {
+                            (
+                                StatusCode::NOT_FOUND,
+                                Json(json!({"error":"endpoint_not_found"})),
+                            )
+                        }
+                    }
                 }),
             )
-            .route("/reporting/trace", get(|| async { StatusCode::GONE }));
+            .route(
+                "/api/block/{hash}",
+                get(move || {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    async move {
+                        (
+                            StatusCode::from_u16(status).unwrap(),
+                            Json(json!({"error":code})),
+                        )
+                    }
+                }),
+            );
         let (client, server) = http_mock(router).await;
+        let hash = "f".repeat(64);
+        assert_eq!(client.block_availability(&hash).await.ok(), expected);
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        upgraded.store(true, Ordering::Relaxed);
         assert_eq!(
-            client.block_availability(&"f".repeat(64)).await.ok(),
-            expected
+            client.block_availability(&hash).await.unwrap(),
+            Availability::Available
         );
-        assert!(
-            client
-                .trace_bytes("hash", 1024)
-                .await
-                .unwrap_err()
-                .is::<ReplayHistoryGone>()
-        );
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        upgraded.store(false, Ordering::Relaxed);
+        assert_eq!(client.block_availability(&hash).await.ok(), expected);
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
         server.abort();
     }
+}
+
+#[tokio::test]
+async fn trace_gone_is_typed() {
+    let router = Router::new().route("/reporting/trace", get(|| async { StatusCode::GONE }));
+    let (client, server) = http_mock(router).await;
+    assert!(
+        client
+            .trace_bytes("hash", 1024)
+            .await
+            .unwrap_err()
+            .is::<ReplayHistoryGone>()
+    );
+    server.abort();
 }
 
 #[tokio::test]
