@@ -31,8 +31,16 @@ API. Apply all standard [migrations](../migrations/README.md) for this binary.
 
 ## Protocol 7 setup and upgrades
 
-For an observer returning HTTP 501 from `/reporting/trace` on non-genesis
-blocks, use the following settings to index blocks without replay requests.
+The default `uint256` wire profile cannot interpret Protocol 7 wallet calls.
+The writer checks the stored tip at startup and rejects Protocol 7 blocks
+under any other profile than `ca-canary` during indexing, repair and queued
+replay.
+
+Keep extraction disabled when the observer returns HTTP 501 from
+`/reporting/trace` on non-genesis blocks or exposes only execution results.
+Wallet acknowledgements alone cannot establish settlement. A compatible
+observer must supply phase-marked reports for admitted transfers retained
+after merging.
 
 ```sh
 export NODE_PROTOCOL_PROFILE=ca-canary
@@ -55,8 +63,9 @@ If an earlier version indexed Protocol 7 genesis, run
 `asi-chain-indexer backfill-ca-canary` with the original observer and precision
 settings. This requires exactly one indexed genesis block. The command checks
 its identity, parents, deployment signatures, terms, outcomes and bond data.
-One transaction restores genesis projections and converts post-genesis
-Protocol 7 cost placeholders to `NULL`. Repeating it preserves existing
+One transaction restores genesis projections, recounts existing deployment,
+transfer and TPS aggregates for the genesis timestamp, and converts
+post-genesis Protocol 7 cost placeholders to `NULL`. Repeating it preserves existing
 transfer IDs and nonzero costs. It leaves the block cursor, coverage gaps
 and transfer repair marker unchanged.
 

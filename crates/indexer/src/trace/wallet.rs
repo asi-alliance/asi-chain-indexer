@@ -9,13 +9,16 @@ pub(super) fn tuple(par: &Value) -> Option<&[Value]> {
     Some(expr(par)?.pointer("/ETupleBody/ps")?.as_array()?.as_slice())
 }
 
-// move_rev returns Par::default(). Accept omitted defaults and the explicit
-// empty fields in the observer's JSON representation, but no other payload.
-pub(super) fn is_empty_par(par: &Value) -> bool {
+// A scalar or tuple occupies exactly one expression. Nil has none.
+// Accept both omitted and explicitly empty defaults, never extra processes.
+pub(super) fn plain_par(par: &Value, expressions: usize) -> bool {
     par.as_object().is_some_and(|fields| {
-        fields.iter().all(|(name, value)| match name.as_str() {
+        fields.get("exprs").map_or(expressions == 0, |v| {
+            v.as_array().is_some_and(|v| v.len() == expressions)
+        }) && fields.iter().all(|(name, value)| match name.as_str() {
+            "exprs" => true,
             "connective_used" => value.as_bool() == Some(false),
-            "sends" | "receives" | "news" | "exprs" | "matches" | "unforgeables" | "bundles"
+            "sends" | "receives" | "news" | "matches" | "unforgeables" | "bundles"
             | "connectives" | "conditionals" | "locally_free" | "cost_signed_terms"
             | "cost_stacks" => value.as_array().is_some_and(Vec::is_empty),
             _ => false,

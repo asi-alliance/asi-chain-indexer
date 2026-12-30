@@ -166,6 +166,8 @@ impl Reader {
             "observer returned the wrong hash for {id}"
         );
         height(&block["blockInfo"])?;
+        self.store
+            .require_profile(block["blockInfo"]["version"].as_i64())?;
         let deploys = block["deploys"].as_array().context("missing deploy list")?;
         if let Some(count) = block["blockInfo"].get("deployCount") {
             ensure!(
@@ -201,6 +203,7 @@ impl Sync {
         metrics: Arc<Metrics>,
         cfg: Config,
     ) -> Result<Self> {
+        store.check_stored_profile().await?;
         let coverage = Coverage::load(&store).await?;
         let saved = saved_boundary(&store, &coverage).await?;
         if let Some(height) = saved {
@@ -438,6 +441,7 @@ impl Sync {
                 return Err(e);
             }
         };
+        self.store.require_profile(last["version"].as_i64())?;
         let tip = height(&last)?;
         self.observed_tip = Some(last);
         self.metrics.set_sync(tip, cursor);
@@ -460,6 +464,7 @@ impl Sync {
             .inspect_err(|_| self.metrics.set_unreachable())?;
         let mut rows: BTreeMap<i64, BTreeSet<String>> = BTreeMap::new();
         for info in &page.blocks {
+            self.store.require_profile(info["version"].as_i64())?;
             let h = height(info)?;
             ensure!((start..=end).contains(&h), "out-of-range observer response");
             rows.entry(h).or_default().insert(hash(info)?.to_owned());

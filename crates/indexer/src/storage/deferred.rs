@@ -90,8 +90,8 @@ impl Store {
             .bind(hash)
             .execute(&mut *tx)
             .await?;
-        let (height, time, decimals): (i64, i64, i32) = sqlx::query_as(
-            "SELECT b.block_number,b.timestamp,b.token_decimals
+        let (height, time, decimals, version): (i64, i64, i32, Option<i32>) = sqlx::query_as(
+            "SELECT b.block_number,b.timestamp,b.token_decimals,b.version
              FROM transfer_replay_jobs j JOIN blocks b USING(block_hash,block_number)
              WHERE j.block_hash=$1 AND j.state='pending' AND j.deploys=$2 FOR UPDATE OF j",
         )
@@ -99,6 +99,7 @@ impl Store {
         .bind(sqlx::types::Json(deploys))
         .fetch_one(&mut *tx)
         .await?;
+        self.require_profile(version.map(i64::from))?;
         let (parents, blocked): (i64, bool) = sqlx::query_as(
             "SELECT count(*), count(j.block_hash)>0
              FROM block_parents p LEFT JOIN transfer_replay_jobs j ON j.block_hash=p.parent_hash

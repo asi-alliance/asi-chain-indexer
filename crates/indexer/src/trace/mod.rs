@@ -246,22 +246,49 @@ pub enum NativeChannel {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Reply {
-    Vault(bool),
-    Wallet,
+enum Payload {
+    Nil,
+    Message,
+    Other,
 }
 
-fn native_reply(profile: Profile, send: &Value) -> Option<Reply> {
+#[derive(Debug, PartialEq, Eq)]
+pub struct Reply {
+    success: bool,
+    payload: Payload,
+}
+
+impl Reply {
+    // Vault and wallet replies both use a boolean tuple. Only the original
+    // call (possibly in another block) identifies the expected payload.
+    pub fn outcome(self, kind: NativeChannel) -> Option<bool> {
+        match (kind, self.success, self.payload) {
+            (NativeChannel::Vault, success, _) => Some(success),
+            (NativeChannel::Wallet, true, Payload::Nil) => Some(true),
+            (NativeChannel::Wallet, false, Payload::Message) => Some(false),
+            _ => None,
+        }
+    }
+}
+
+fn native_reply(send: &Value) -> Option<Reply> {
     let [one] = send.pointer("/data/pars")?.as_array()?.as_slice() else {
         return None;
     };
-    if profile == Profile::CaCanary && wallet::is_empty_par(one) {
-        return Some(Reply::Wallet);
-    }
-    let [flag, _] = expr(one)?.pointer("/ETupleBody/ps")?.as_array()?.as_slice() else {
+    let [flag, value] = wallet::tuple(one)? else {
         return None;
     };
-    Some(Reply::Vault(expr(flag)?.get("GBool")?.as_bool()?))
+    let success = expr(flag)?.get("GBool")?.as_bool()?;
+    let payload = if !wallet::plain_par(one, 1) || !wallet::plain_par(flag, 1) {
+        Payload::Other
+    } else if wallet::plain_par(value, 0) {
+        Payload::Nil
+    } else if wallet::plain_par(value, 1) && expr(value).is_some_and(|v| v["GString"].is_string()) {
+        Payload::Message
+    } else {
+        Payload::Other
+    };
+    Some(Reply { success, payload })
 }
 
 fn native_channel(profile: Profile, par: &Value) -> Result<Option<NativeChannel>> {
@@ -306,8 +333,8 @@ fn native_event(
     phase: &str,
     index: i32,
 ) -> Result<Option<Event>> {
-    let (from, to, raw, ret) = match (kind, pars) {
-        (NativeChannel::Vault, [from, _, to, raw, _, ret]) => (from, to, raw, ret),
+    let (request, ret) = match (kind, pars) {
+        (NativeChannel::Vault, [from, _, to, raw, _, ret]) => (Some((from, to, raw)), ret),
         (NativeChannel::Wallet, [method, args, ret]) => {
             ensure!(ret.is_object(), "invalid wallet return channel");
             let method = expr(method)
@@ -316,11 +343,27 @@ fn native_event(
             if method != "transfer" {
                 return Ok(None);
             }
-            let [from, to, raw] = wallet::tuple(args).context("invalid wallet transfer tuple")?
-            else {
-                bail!("unsupported wallet transfer arguments")
+            // A well-formed wallet invocation can still pass a value the
+            // contract refuses. Keep its channel so a later refusal can close it.
+            ensure!(args.is_object(), "invalid wallet argument Par");
+            let request = match wallet::tuple(args) {
+                Some([from, to, raw]) => {
+                    ensure!(
+                        from.is_object() && to.is_object() && raw.is_object(),
+                        "invalid wallet transfer Par"
+                    );
+                    Some((from, to, raw))
+                }
+                Some(_) => None,
+                None => {
+                    ensure!(
+                        !expr(args).is_some_and(|x| x.get("ETupleBody").is_some()),
+                        "invalid wallet tuple encoding"
+                    );
+                    None
+                }
             };
-            (from, to, raw, ret)
+            (request, ret)
         }
         _ => bail!("unsupported native transfer arguments"),
     };
@@ -338,12 +381,26 @@ fn native_event(
             _ => bail!("invalid native transfer address type"),
         }
     };
+    // requested_amount is non-null text. An empty value records that no
+    // numeric amount was supplied, and can never confirm a movement.
+    let (from, to, amount) = if let Some((from, to, raw)) = request {
+        let amount = if kind == NativeChannel::Wallet
+            && !expr(raw).is_some_and(|x| x.get("GInt").is_some() || x.get("GBigInt").is_some())
+        {
+            String::new()
+        } else {
+            signed_amount(raw)?
+        };
+        (address(from)?, address(to)?, amount)
+    } else {
+        (None, None, String::new())
+    };
     Ok(Some(Event::Call {
         channel,
         kind,
-        from: address(from)?,
-        to: address(to)?,
-        amount: signed_amount(raw)?,
+        from,
+        to,
+        amount,
         index,
     }))
 }
@@ -405,7 +462,7 @@ fn deploy_events(profile: Profile, d: &Value) -> Result<Vec<Event>> {
                 if let Some(channel) = send.get("channel").filter(|v| v.is_object()) {
                     out.push(Event::Response {
                         channel: channel_key(channel)?,
-                        reply: native_reply(profile, send),
+                        reply: native_reply(send),
                         phase,
                         index: responses,
                     });
@@ -428,32 +485,49 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn wallet_acknowledgement_requires_one_empty_par() {
-        let reply = |pars: Value| native_reply(Profile::CaCanary, &json!({"data":{"pars":pars}}));
-        assert_eq!(reply(json!([{}])), Some(Reply::Wallet));
+    fn wallet_acknowledgement_requires_boolean_tuple_and_matching_payload() {
+        let reply = |pars: Value| native_reply(&json!({"data":{"pars":pars}}));
+        let tuple = |success: bool, value: Value| {
+            let flag = json!({"exprs":[{"expr_instance":{"GBool":success}}]});
+            json!([{"exprs":[{"expr_instance":{"ETupleBody":{"ps":[flag,value]}}}]}])
+        };
+        let wallet = |pars| reply(pars).and_then(|r| r.outcome(NativeChannel::Wallet));
+        let message = json!({"exprs":[{"expr_instance":{"GString":"Insufficient funds"}}]});
+        assert_eq!(wallet(tuple(true, json!({}))), Some(true));
+        assert_eq!(wallet(tuple(false, message.clone())), Some(false));
+        assert_eq!(wallet(tuple(true, message)), None);
+        assert_eq!(wallet(tuple(false, json!({}))), None);
         assert_eq!(
-            reply(json!([{
-                "sends": [], "receives": [], "news": [], "exprs": [], "matches": [],
-                "unforgeables": [], "bundles": [], "connectives": [], "conditionals": [],
-                "locally_free": [], "connective_used": false, "cost_signed_terms": [],
-                "cost_stacks": []
-            }])),
-            Some(Reply::Wallet)
+            reply(tuple(false, json!({})))
+                .unwrap()
+                .outcome(NativeChannel::Vault),
+            Some(false)
         );
+        let explicit = json!({
+            "sends": [], "receives": [], "news": [], "exprs": [], "matches": [],
+            "unforgeables": [], "bundles": [], "connectives": [], "conditionals": [],
+            "locally_free": [], "connective_used": false, "cost_signed_terms": [],
+            "cost_stacks": []
+        });
+        assert_eq!(wallet(tuple(true, explicit.clone())), Some(true));
         for pars in [
             json!([]),
             json!([{}, {}]),
+            json!([{}]),
+            json!([explicit]),
             json!([null]),
-            json!([{"exprs":[{}]}]),
-            json!([{"connective_used":true}]),
-            json!([{"unexpected":[]}]),
         ] {
             assert_eq!(reply(pars), None);
         }
-        assert_eq!(
-            native_reply(Profile::Uint256, &json!({"data":{"pars":[{}]}})),
-            None
-        );
+        for malformed in [
+            json!(null),
+            json!({"exprs":[{}]}),
+            json!({"connective_used":true}),
+            json!({"unexpected":[]}),
+        ] {
+            assert_eq!(wallet(tuple(true, malformed.clone())), None);
+            assert_eq!(wallet(tuple(false, malformed)), None);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]

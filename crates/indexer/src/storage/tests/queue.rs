@@ -213,14 +213,32 @@ async fn canary_unsupported_replay_stays_incomplete_until_requeue() -> Result<()
             .with_replay_queue(true);
         let mut body = block("a", 1, &["root"], vec![deploy("d")]);
         body["blockInfo"]["version"] = json!(7);
-        let wire = report("a", "d", vec![wallet_call(), wallet_ack()]);
-        let data = source(&vec![(body.clone(), wire)], Duration::ZERO);
+        let wire = report("a", "d", vec![wallet_call(), response(true)]);
+        let data = source(&vec![(body.clone(), wire.clone())], Duration::ZERO);
         let (node, server) = observer_for(data.clone(), Profile::CaCanary).await?;
         let allowed = HashSet::new();
         db.index_block(&block("root", 0, &[], vec![]), None, &allowed)
             .await?;
+        let wrong = db.clone().with_profile(Profile::Uint256);
+        ensure!(wrong.index_block(&body, None, &allowed).await.is_err());
+        ensure!(!db.has_block("a").await?);
         db.index_block(&body, None, &allowed).await?;
         db.advance_cursor(1).await?;
+
+        // A restart without NODE_PROTOCOL_PROFILE must not acknowledge an
+        // empty wallet history just because uint256 can parse the same wire.
+        ensure!(wrong.check_stored_profile().await.is_err());
+        ensure!(
+            wrong
+                .repair_block(&body, Some(wire.clone()), &allowed)
+                .await
+                .is_err()
+        );
+        let deploys = wrong.replay_deploys("a").await?;
+        let reports = wrong.decode_trace(wire, "a", &["d"])?;
+        ensure!(wrong.publish_replay("a", &deploys, reports).await.is_err());
+        ensure!(db.ready_replays(&[], 1).await? == ["a"]);
+        ensure!(replay::status(pool).await?["complete_through"] == 0);
         let settings = Settings::new(1, 65536, 5, 65536)?;
         data.fault.store(5, Ordering::SeqCst);
         replay::attempt(&db, &node, &metrics, "a", settings).await?;

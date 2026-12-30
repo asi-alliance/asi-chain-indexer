@@ -1,7 +1,6 @@
 use super::*;
 use crate::node::Profile;
-use crate::trace::{DeployEvents, Event, NativeChannel, Reply, ascii_json};
-use anyhow::bail;
+use crate::trace::{DeployEvents, Event, NativeChannel, ascii_json};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
 
@@ -279,11 +278,9 @@ pub(super) async fn reconcile(
                         "missing or ambiguous native transfer result"
                     );
                     let call = t.waiting.pop().unwrap();
-                    let success = match (call.kind, reply) {
-                        (NativeChannel::Wallet, Some(Reply::Wallet)) => true,
-                        (NativeChannel::Vault, Some(Reply::Vault(success))) => success,
-                        _ => bail!("malformed native transfer result"),
-                    };
+                    let success = reply
+                        .and_then(|r| r.outcome(call.kind))
+                        .context("malformed native transfer result")?;
                     results += 1;
                     let id = observation_id(hash, &deploy, index);
                     writes.results.push(json!({"id":id,"call":call.id,"deploy":deploy,"idx":index,"phase":phase,"success":success}));
@@ -298,6 +295,10 @@ pub(super) async fn reconcile(
                         ensure!(
                             valid(&call.from) && valid(&call.to),
                             "malformed successful native transfer identity"
+                        );
+                        ensure!(
+                            !call.amount.is_empty(),
+                            "successful transfer without a numeric amount"
                         );
                         ensure!(call.amount != "0", "successful transfer of zero");
                         let scaled = human(&call.amount, call.decimals)?;

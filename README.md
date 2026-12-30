@@ -180,8 +180,10 @@ deploy ID. Both use the standard [migrations](migrations/README.md).
 The canary observer can return HTTP 501 for required non-genesis reports.
 Set `ENABLE_ASI_TRANSFER_EXTRACTION=false` and `TRANSFER_REPLAY_WORKERS=0`
 for block, deploy, validator and genesis indexing on such an observer.
-A current block cursor alone cannot confirm wallet history. Unknown ordering
-costs are stored as SQL `NULL` in `deployments.phlo_cost`.
+Keep extraction off until the reporting source supplies settled outcomes.
+A current block cursor and successful wallet replies alone cannot confirm
+wallet history. Unknown ordering costs are stored as SQL `NULL` in
+`deployments.phlo_cost`.
 See [Protocol 7 setup and upgrades](docs/configuration.md#protocol-7-setup-and-upgrades)
 and [wire details](protos/README.md#ca-canary).
 

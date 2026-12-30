@@ -76,6 +76,38 @@ pub(super) async fn apply_movements(
     Ok(())
 }
 
+// A repaired allocation adds a synthetic deployment as well as a transfer.
+// Both can predate the normal metrics lookback. Recount only existing rows.
+async fn refresh_genesis_rollups(db: &mut PgConnection, time: i64) -> Result<()> {
+    intents::reconcile_buckets(db, &[json!({"ts":time})]).await?;
+    sqlx::query(
+        "UPDATE network_metrics_buckets b SET deployments_count=(
+            SELECT count(*) FROM deployments d
+            WHERE d.timestamp >= floor(extract(epoch FROM b.bucket_start)*1000)::bigint
+              AND d.timestamp < floor(extract(epoch FROM b.bucket_end)*1000)::bigint
+        ) WHERE $1 >= floor(extract(epoch FROM b.bucket_start)*1000)::bigint
+            AND $1 < floor(extract(epoch FROM b.bucket_end)*1000)::bigint",
+    )
+    .bind(time)
+    .execute(&mut *db)
+    .await?;
+    // The TPS refresh deletes and reinserts rows without a session lock.
+    sqlx::query("LOCK TABLE network_tps_seconds IN SHARE ROW EXCLUSIVE MODE")
+        .execute(&mut *db)
+        .await?;
+    sqlx::query(
+        "UPDATE network_tps_seconds s SET deployments_count=(
+            SELECT count(*) FROM deployments d
+            WHERE d.timestamp >= floor(extract(epoch FROM s.second_start)*1000)::bigint
+              AND d.timestamp < floor(extract(epoch FROM s.second_start)*1000)::bigint+1000
+        ) WHERE s.second_start=date_trunc('second',to_timestamp($1::bigint / 1000.0))",
+    )
+    .bind(time)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 // The preflight read releases its connection before parsing. Only the repeated
 // check after the advisory lock can authorize a write.
 async fn repair_identity<'e>(
@@ -146,6 +178,7 @@ impl Store {
         backfill_canary: bool,
     ) -> Result<()> {
         let info = &block["blockInfo"];
+        self.require_profile(number(&info["version"]))?;
         let hash = required(info, "blockHash")?;
         let reported_height = number(&info["blockNumber"]).context("missing block height")?;
         let deploys = items(block, "deploys")?;
@@ -189,7 +222,9 @@ impl Store {
                 .execute(&mut *tx)
                 .await?;
             }
-            intents::reconcile_buckets(&mut tx, &[json!({"ts":time})]).await?;
+            if number(&info["version"]) == Some(7) {
+                refresh_genesis_rollups(&mut tx, time).await?;
+            }
         } else {
             ensure!(
                 find_missing(&mut tx, &parents, height, self.start_height, allowed)
@@ -231,8 +266,7 @@ impl Store {
                 let recorded:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM native_transfer_calls WHERE block_hash=$1) OR EXISTS(SELECT FROM native_transfer_results WHERE block_hash=$1)").bind(hash).fetch_one(&mut *tx).await?;
                 ensure!(!recorded, "empty block has existing native observations");
             }
-            if self.profile == crate::node::Profile::CaCanary && number(&info["version"]) == Some(7)
-            {
+            if number(&info["version"]) == Some(7) {
                 sqlx::query(
                     "UPDATE deployments SET phlo_cost=NULL WHERE block_hash=$1 AND phlo_cost=0",
                 )

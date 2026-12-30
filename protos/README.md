@@ -49,8 +49,12 @@ snapshot leaves active membership unknown.
 
 The replay decoder recognizes `rho:rev:wallet` on private channel byte
 `0x45`. A user call supplies `"transfer"`, a tuple of payer, recipient and
-amount, and a return channel. A successful wallet transfer produces one
-empty `Par` on that channel. A failed deploy contributes no user movements.
+amount, and a return channel. The native wallet wraps a successful transfer
+result in `(true, Nil)` and returns `(false, GString(message))` on refusal.
+A bare `Nil` is invalid. A refusal records a failed result without a movement.
+If a wallet request supplies no numeric amount, `requested_amount` is the
+empty string in the non-null text column. Such a request can only be refused.
+A failed deploy contributes no user movements.
 The legacy vault still requires its boolean result tuple. To match replies
 across blocks, the Indexer prefixes the stored wallet return channel with
 `wallet:` and keeps the existing vault channel encoding.
@@ -63,6 +67,13 @@ mint batches and stores the liquid allocations separately from validator
 bonds. Both the original integer amounts and wide amounts with the `n` suffix
 are supported. Wallet addresses must be unique across batches. Sorting
 addresses keeps allocation IDs stable across repairs.
+
+A wallet reply describes execution. Settlement also requires admission and
+a positive merge verdict, as checked by
+[`kept_transfers`](https://github.com/F1R3FLY-io/f1r3node-rust/blob/9593b72777031d86d6d9a182da346dc136c5c389/casper/src/rust/v6/settle.rs).
+Only enable extraction with a reporting source that supplies phase-marked
+events for settled outcomes and excludes discarded journal entries. The
+decoder cannot reconstruct a merge verdict from an acknowledgement.
 
 The pinned observer lacks non-genesis Protocol 7 replay reports. A missing
 required report blocks synchronous indexing. With durable replay, the block

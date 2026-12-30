@@ -173,6 +173,28 @@ impl Store {
         self.profile = profile;
         self
     }
+    // The uint256 and canary wire formats overlap. Decoding a Protocol 7
+    // block under uint256 would silently discard wallet events.
+    pub(crate) fn require_profile(&self, version: Option<i64>) -> Result<()> {
+        ensure!(
+            version != Some(7) || self.profile == crate::node::Profile::CaCanary,
+            "Protocol 7 requires NODE_PROTOCOL_PROFILE=ca-canary"
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn check_stored_profile(&self) -> Result<()> {
+        if self.profile != crate::node::Profile::CaCanary {
+            let last: Option<i32> =
+                sqlx::query_scalar("SELECT version FROM blocks ORDER BY block_number DESC LIMIT 1")
+                    .fetch_optional(&self.pool)
+                    .await?
+                    .flatten();
+            self.require_profile(last.map(i64::from))?;
+        }
+        Ok(())
+    }
+
     // Consume the response so only compact observations survive into the pool wait.
     pub(crate) fn decode_trace(
         &self,
@@ -256,6 +278,7 @@ impl Store {
     ) -> Result<IndexOutcome> {
         let info = &block["blockInfo"];
         let hash = required(info, "blockHash")?;
+        self.require_profile(number(&info["version"]))?;
         let height = number(&info["blockNumber"]).context("missing block height")?;
         ensure!(
             height >= 0 && (0..=77).contains(&self.decimals),
@@ -337,9 +360,7 @@ impl Store {
         if !self.extract && height > 0 && (!ids.is_empty() || parents.len() >= 2) {
             crate::replay::mark_gap(&mut *tx, "transfer_unverified_from", height).await?;
         }
-        let ordering_only = self.profile == crate::node::Profile::CaCanary
-            && height > 0
-            && number(&info["version"]) == Some(7);
+        let ordering_only = height > 0 && number(&info["version"]) == Some(7);
         store_deploys(&mut tx, hash, height, timestamp, deploys, ordering_only).await?;
         let mut transfers = 0;
         if let Some(events) = events {
