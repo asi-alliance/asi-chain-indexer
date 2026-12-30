@@ -157,6 +157,13 @@ struct Observer {
 }
 
 async fn observer(data: Arc<Observer>) -> Result<(NodeClient, JoinHandle<()>)> {
+    observer_for(data, Profile::Uint256).await
+}
+
+async fn observer_for(
+    data: Arc<Observer>,
+    profile: Profile,
+) -> Result<(NodeClient, JoinHandle<()>)> {
     let route = get(move |Query(params): Query<HashMap<String, String>>| {
         let data = data.clone();
         async move {
@@ -169,6 +176,7 @@ async fn observer(data: Arc<Observer>) -> Result<(NodeClient, JoinHandle<()>)> {
                 ("a", 2) => (StatusCode::OK, vec![0; 65537]),
                 ("a", 3) => (StatusCode::GONE, vec![]),
                 ("a", 4) => (StatusCode::OK, b"{}".to_vec()),
+                ("a", 5) => (StatusCode::NOT_IMPLEMENTED, vec![]),
                 _ => (StatusCode::OK, data.reports[hash].clone()),
             };
             data.bytes
@@ -186,12 +194,65 @@ async fn observer(data: Arc<Observer>) -> Result<(NodeClient, JoinHandle<()>)> {
             "127.0.0.1",
             port,
             port,
-            Profile::Uint256,
+            profile,
             Duration::from_secs(3),
             1024,
         )?,
         server,
     ))
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn canary_unsupported_replay_stays_incomplete_until_requeue() -> Result<()> {
+    with_database(async |pool| {
+        crate::migrate::migrator().run(pool).await?;
+        let metrics = Arc::new(Metrics::default());
+        let db = Store::new(pool.clone(), 18, 0, metrics.clone())
+            .with_profile(Profile::CaCanary)
+            .with_replay_queue(true);
+        let mut body = block("a", 1, &["root"], vec![deploy("d")]);
+        body["blockInfo"]["version"] = json!(7);
+        let wire = report("a", "d", vec![wallet_call(), wallet_ack()]);
+        let data = source(&vec![(body.clone(), wire)], Duration::ZERO);
+        let (node, server) = observer_for(data.clone(), Profile::CaCanary).await?;
+        let allowed = HashSet::new();
+        db.index_block(&block("root", 0, &[], vec![]), None, &allowed)
+            .await?;
+        db.index_block(&body, None, &allowed).await?;
+        db.advance_cursor(1).await?;
+        let settings = Settings::new(1, 65536, 5, 65536)?;
+        data.fault.store(5, Ordering::SeqCst);
+        replay::attempt(&db, &node, &metrics, "a", settings).await?;
+        let state = replay::status(pool).await?;
+        ensure!(
+            state["complete_through"] == 0
+                && state["stopped"] == 1
+                && state["unsupported"] == 1
+                && state["sample"][0]["state"] == "exhausted"
+                && state["sample"][0]["attempts"] == 1,
+            "{state}"
+        );
+        ensure!(db.ready_replays(&[], 1).await?.is_empty());
+        let count = async || {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM transfers WHERE block_hash='a'")
+                .fetch_one(pool)
+                .await
+        };
+        ensure!(count().await? == 0);
+        data.fault.store(0, Ordering::SeqCst);
+        replay::requeue(pool, "a").await?;
+        replay::attempt(&db, &node, &metrics, "a", settings).await?;
+        let state = replay::status(pool).await?;
+        ensure!(
+            state["complete_through"] == 1 && state["stopped"] == 0 && state["unsupported"] == 0,
+            "{state}"
+        );
+        ensure!(count().await? == 1);
+        server.abort();
+        Ok(())
+    })
+    .await
 }
 
 fn fixture() -> Corpus {

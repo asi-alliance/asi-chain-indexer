@@ -139,6 +139,83 @@ async fn postgres_native_genesis() -> Result<()> {
     with_database(genesis::check_native_genesis).await
 }
 
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn canary_backfill_preserves_coverage_and_reported_costs() -> Result<()> {
+    with_database(check_canary_backfill).await
+}
+
+async fn check_canary_backfill(pool: &PgPool) -> Result<()> {
+    crate::migrate::migrator().run(pool).await?;
+    let db = Store::new(pool.clone(), 18, 0, Arc::default())
+        .with_profile(Profile::CaCanary)
+        .with_transfer_extraction(false);
+    let allowed = HashSet::new();
+    let mut mint = deploy("mint");
+    let term = format!(
+        r#"new revGenesis(`rho:rev:genesis`), ret in {{ revGenesis!("mint", [("{ADDR}", 10)], *ret) }}"#
+    );
+    mint["term"] = json!(term);
+    let mut root = block("root", 0, &[], vec![mint]);
+    root["blockInfo"]["version"] = json!(7);
+    db.index_block(&root, None, &allowed).await?;
+    let mut first = block("a", 1, &["root"], vec![deploy("unknown"), deploy("known")]);
+    first["blockInfo"]["version"] = json!(7);
+    first["deploys"][0]["cost"] = json!(0);
+    first["deploys"][1]["cost"] = json!(42);
+    db.index_block(&first, None, &allowed).await?;
+    let mut second = block("b", 2, &["a"], vec![deploy("legacy")]);
+    second["blockInfo"]["version"] = json!(6);
+    db.index_block(&second, None, &allowed).await?;
+    db.advance_cursor(2).await?;
+    let costs = async || {
+        sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT phlo_cost FROM deployments WHERE block_number>0 ORDER BY deploy_id",
+        )
+        .fetch_all(pool)
+        .await
+    };
+    ensure!(costs().await? == [Some(42), Some(0), None]);
+    let mints = async || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM transfers WHERE status='genesis_mint' AND amount_dust=10",
+        )
+        .fetch_one(pool)
+        .await
+    };
+    ensure!(mints().await? == 1);
+
+    // Simulate the old ledger, then interrupt the final write. Allocation
+    // repair and placeholder removal must either both commit or neither.
+    sqlx::raw_sql(
+        "DELETE FROM transfers WHERE status='genesis_mint';
+             UPDATE deployments SET phlo_cost=0 WHERE deploy_id='unknown';
+             ALTER TABLE deployments ADD CONSTRAINT stop_backfill CHECK (phlo_cost IS NOT NULL);",
+    )
+    .execute(pool)
+    .await?;
+    ensure!(db.backfill_ca_canary(&root).await.is_err());
+    ensure!(mints().await? == 0 && costs().await? == [Some(42), Some(0), Some(0)]);
+    sqlx::query("ALTER TABLE deployments DROP CONSTRAINT stop_backfill")
+        .execute(pool)
+        .await?;
+    ensure!(
+        db.clone()
+            .with_profile(Profile::Uint256)
+            .backfill_ca_canary(&root)
+            .await
+            .is_err()
+    );
+    ensure!(db.backfill_ca_canary(&first).await.is_err());
+    for _ in 0..2 {
+        db.backfill_ca_canary(&root).await?;
+        ensure!(mints().await? == 1 && costs().await? == [Some(42), Some(0), None]);
+        ensure!(db.cursor().await? == Some(2));
+        ensure!(db.state("transfer_unverified_from").await?.as_deref() == Some("1"));
+    }
+    Ok(())
+}
+
 async fn with_database(test: impl AsyncFnOnce(&PgPool) -> Result<()>) -> Result<()> {
     static NEXT_TEST_DB: AtomicU64 = AtomicU64::new(0);
     let url = std::env::var("INDEXER_STORAGE_TEST_ADMIN_URL")?;

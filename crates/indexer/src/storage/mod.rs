@@ -337,7 +337,10 @@ impl Store {
         if !self.extract && height > 0 && (!ids.is_empty() || parents.len() >= 2) {
             crate::replay::mark_gap(&mut *tx, "transfer_unverified_from", height).await?;
         }
-        store_deploys(&mut tx, hash, height, timestamp, deploys).await?;
+        let ordering_only = self.profile == crate::node::Profile::CaCanary
+            && height > 0
+            && number(&info["version"]) == Some(7);
+        store_deploys(&mut tx, hash, height, timestamp, deploys, ordering_only).await?;
         let mut transfers = 0;
         if let Some(events) = events {
             transfers = lifecycle::reconcile(
@@ -396,6 +399,7 @@ async fn store_deploys(
     height: i64,
     time: i64,
     deploys: &[Value],
+    ordering_only: bool,
 ) -> Result<()> {
     let mut addresses = HashMap::<&str, String>::new();
     for chunk in deploys.chunks(512) {
@@ -409,7 +413,11 @@ async fn store_deploys(
                 .unwrap_or("");
             let address = addresses.entry(pk).or_insert_with(|| asi_address(pk));
             let price = raw_amount(d.get("phloPrice").unwrap_or(&json!(1)))?;
-            rows.push(json!({"sig":required(d,"sig")?,"pk":pk,"address":address,"term":term,"ts":number(&d["timestamp"]).unwrap_or(time),"alg":d["sigAlgorithm"].as_str().unwrap_or("secp256k1"),"price":price,"lim":number(&d["phloLimit"]).unwrap_or(1000000),"cost":number(&d["cost"]).unwrap_or(0),"after":number(&d["validAfterBlockNumber"]),"error":d["systemDeployError"].as_str().filter(|s|!s.is_empty()),"errored":d["errored"].as_bool().unwrap_or(false),"family":family,"action":action,"status":d["status"].as_str().unwrap_or("included")}));
+            // A Protocol 7 ordering block can contain a placeholder zero.
+            // Neither phloLimit nor an execution receipt establishes the final charge.
+            let reported = number(&d["cost"]).unwrap_or(0);
+            let cost = (!ordering_only || reported != 0).then_some(reported);
+            rows.push(json!({"sig":required(d,"sig")?,"pk":pk,"address":address,"term":term,"ts":number(&d["timestamp"]).unwrap_or(time),"alg":d["sigAlgorithm"].as_str().unwrap_or("secp256k1"),"price":price,"lim":number(&d["phloLimit"]).unwrap_or(1000000),"cost":cost,"after":number(&d["validAfterBlockNumber"]),"error":d["systemDeployError"].as_str().filter(|s|!s.is_empty()),"errored":d["errored"].as_bool().unwrap_or(false),"family":family,"action":action,"status":d["status"].as_str().unwrap_or("included")}));
         }
         sqlx::query(r#"INSERT INTO deployments(deploy_id,block_hash,block_number,deployer,deployer_address,term,timestamp,sig,sig_algorithm,phlo_price,phlo_limit,phlo_cost,valid_after_block_number,errored,error_message,deployment_type,deployment_action,status)
             SELECT sig,$2,$3,pk,address,term,ts,sig,alg,price,lim,cost,"after",errored OR error IS NOT NULL,error,family,action,status FROM jsonb_to_recordset($1) AS r(sig text,pk text,address text,term text,ts bigint,alg text,price numeric,lim bigint,cost bigint,"after" bigint,error text,errored bool,family text,action text,status text)

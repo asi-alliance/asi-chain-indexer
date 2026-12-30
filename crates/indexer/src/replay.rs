@@ -3,7 +3,7 @@
 use crate::{
     config::setting,
     metrics::Metrics,
-    node::{NodeClient, ReplayHistoryGone, ReplayTooLarge},
+    node::{NodeClient, ReplayHistoryGone, ReplayTooLarge, ReplayUnsupported},
     storage::Store,
 };
 use anyhow::{Result, ensure};
@@ -129,6 +129,8 @@ async fn process(
             node.trace_bytes(hash, limit).await.map_err(|err| {
                 if err.is::<ReplayHistoryGone>() {
                     "gone"
+                } else if err.is::<ReplayUnsupported>() {
+                    "unsupported"
                 } else if err.is::<ReplayTooLarge>() {
                     "oversized"
                 } else {
@@ -169,7 +171,7 @@ pub(crate) async fn attempt(
             }
             let state: String = sqlx::query_scalar(
                 "UPDATE transfer_replay_jobs SET attempts=attempts+1,failure=$2,
-                 state=CASE WHEN $2='gone' THEN 'gone' WHEN attempts+1 >= $3 THEN 'exhausted' ELSE 'pending' END,
+                 state=CASE WHEN $2='gone' THEN 'gone' WHEN $2='unsupported' OR attempts+1 >= $3 THEN 'exhausted' ELSE 'pending' END,
                  next_attempt=clock_timestamp()+make_interval(secs=>least(60,1<<least(attempts,6)))
                  WHERE block_hash=$1 AND state='pending' RETURNING state")
                 .bind(hash).bind(reason).bind(settings.attempts).fetch_one(&store.pool).await?;
@@ -240,6 +242,7 @@ pub async fn status(pool: &PgPool) -> Result<Value, sqlx::Error> {
              count(*) FILTER(WHERE state='pending' AND blocked) blocked,
              count(*) FILTER(WHERE state='pending' AND attempts>0) retrying,
              count(*) FILTER(WHERE state IN ('gone','exhausted')) stopped,
+             count(*) FILTER(WHERE failure='unsupported') unsupported,
              min(block_number) first_pending,
              (SELECT value::bigint FROM indexer_state WHERE key='transfer_unverified_from') unverified_from,
              (SELECT value::bigint FROM indexer_state WHERE key='transfer_gap_from') gap_from,

@@ -56,6 +56,19 @@ impl fmt::Display for ReplayHistoryGone {
 impl std::error::Error for ReplayHistoryGone {}
 
 #[derive(Debug)]
+pub struct ReplayUnsupported(pub String);
+impl fmt::Display for ReplayUnsupported {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "observer does not support replay for {} (HTTP 501). A compatible reporting source is required",
+            self.0
+        )
+    }
+}
+impl std::error::Error for ReplayUnsupported {}
+
+#[derive(Debug)]
 pub struct ReplayTooLarge {
     hash: String,
     limit: usize,
@@ -395,6 +408,9 @@ impl NodeClient {
             .await?;
         if response.status().as_u16() == 410 {
             return Err(ReplayHistoryGone(hash.to_owned()).into());
+        }
+        if response.status().as_u16() == 501 {
+            return Err(ReplayUnsupported(hash.to_owned()).into());
         }
         ensure!(
             response.status().is_success(),

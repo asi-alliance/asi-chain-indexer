@@ -135,6 +135,7 @@ asi-chain-indexer --start-from 100                 # fresh database, first heigh
 asi-chain-indexer migrate status                   # schema version and pending work
 asi-chain-indexer migrate upgrade                  # apply pending migrations
 asi-chain-indexer migrate baseline                 # adopt the baseline schema
+asi-chain-indexer backfill-ca-canary               # repair Protocol 7 genesis and unknown costs
 asi-chain-indexer reindex-transfers                # repair native transfer history
 asi-chain-indexer requeue-transfer BLOCK_HASH      # retry a stopped transfer job
 asi-chain-indexer backfill-transfer-intents        # fill unverified source-derived transfers locally
@@ -173,11 +174,16 @@ and constraint. The settings operators change first:
 | `TRANSFER_REPLAY_WORKERS` | `0` | Keep synchronous extraction or use 1–8 workers for [durable replay](docs/configuration.md#durable-transfer-replay) |
 | `MONITORING_PORT` | `9090` | Read API and metrics listener |
 
-For protocol 7 cost accounting, set `NODE_PROTOCOL_PROFILE=ca-canary`.
+For Protocol 7 cost accounting, use `NODE_PROTOCOL_PROFILE=ca-canary`.
 The earlier `cost-accounted-rho` profile targets funded offers with a separate
-deploy ID. Both use the existing database schema. Confirmed transfers require
-phase-marked replay reports from the observer. See the [CA protocol notes](protos/README.md#ca-canary)
-before enabling replay on a canary observer.
+deploy ID. Both use the standard [migrations](migrations/README.md).
+The canary observer can return HTTP 501 for required non-genesis reports.
+Set `ENABLE_ASI_TRANSFER_EXTRACTION=false` and `TRANSFER_REPLAY_WORKERS=0`
+for block, deploy, validator and genesis indexing on such an observer.
+A current block cursor alone cannot confirm wallet history. Unknown ordering
+costs are stored as SQL `NULL` in `deployments.phlo_cost`.
+See [Protocol 7 setup and upgrades](docs/configuration.md#protocol-7-setup-and-upgrades)
+and [wire details](protos/README.md#ca-canary).
 
 Migration commands also read `MIGRATION_STATEMENT_TIMEOUT_SECONDS` (default
 `300`, range 1–86400) and require an explicit `DATABASE_URL`.

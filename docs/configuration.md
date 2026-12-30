@@ -27,7 +27,42 @@ runtime for sync, pending deploys and transfer repair. Startup checks the native
 precision separately. Use `ca-canary` for protocol 7 and allow read-only
 `POST /api/explore-deploy` for validator membership. Other profiles use
 `GET /api/validators`. Use `cost-accounted-rho` only with the earlier funded-offer
-API. Neither CA profile requires a database migration.
+API. Apply all standard [migrations](../migrations/README.md) for this binary.
+
+## Protocol 7 setup and upgrades
+
+For an observer returning HTTP 501 from `/reporting/trace` on non-genesis
+blocks, use the following settings to index blocks without replay requests.
+
+```sh
+export NODE_PROTOCOL_PROFILE=ca-canary
+export ENABLE_ASI_TRANSFER_EXTRACTION=false
+export TRANSFER_REPLAY_WORKERS=0
+```
+
+This still indexes deploys, pending snapshots when configured, validator bonds
+and successful native genesis mint batches. Later wallet transfers remain
+unconfirmed. Source-derived hints only match legacy ASIVault templates.
+The observer can report zero cost in a Protocol 7 ordering block before
+settlement. The Indexer stores missing and zero costs on those deployments
+as SQL `NULL`. Preserve this distinction in downstream fee displays.
+See [upstream #1556](https://github.com/F1R3FLY-io/f1r3node-rust/issues/1556)
+for the remaining reporting requirements.
+
+On an existing canary database, drain any replay jobs and stop the writer.
+Run `asi-chain-indexer migrate upgrade` before using the new binary.
+If an earlier version indexed Protocol 7 genesis, run
+`asi-chain-indexer backfill-ca-canary` with the original observer and precision
+settings. This requires exactly one indexed genesis block. The command checks
+its identity, parents, deployment signatures, terms, outcomes and bond data.
+One transaction restores genesis projections and converts post-genesis
+Protocol 7 cost placeholders to `NULL`. Repeating it preserves existing
+transfer IDs and nonzero costs. It leaves the block cursor, coverage gaps
+and transfer repair marker unchanged.
+
+A fresh database indexes these fields during normal sync. To verify subsequent
+wallet movements, use `reindex-transfers` once an observer supplies the
+[required reports](../protos/README.md#ca-canary) for the full indexed history.
 
 ### Replay limits and timings
 
@@ -90,7 +125,7 @@ Migration commands (`migrate status|upgrade|baseline`) require an explicit
 
 The writer takes a PostgreSQL session advisory lock (`14852,703`). A second
 writer on the same database is rejected, including one started for
-`reindex-transfers` or `backfill-transfer-intents`. Neither `backfill-finality`
+`reindex-transfers`, `backfill-ca-canary` or `backfill-transfer-intents`. Neither `backfill-finality`
 nor `requeue-transfer` takes the writer lock.
 
 ## Network metrics rollup
@@ -171,8 +206,10 @@ rounded down. With workers enabled, `GET /status` reports that limit in
 bodies. Allow extra memory for transport buffers, decoding and database rows.
 Monitor disk usage separately as job metadata grows during an outage.
 
-Read `transfer_replay` in `GET /status`. `pending` includes active, blocked and
-retrying work. `stopped` counts exhausted and gone jobs. `sample` lists up to
+Read `config.node_protocol_profile` and `transfer_replay` in `GET /status`.
+Within `transfer_replay`, `enabled` indicates whether extraction is on.
+`pending` includes active, blocked and retrying work. `stopped` counts
+exhausted and gone jobs. `sample` lists up to
 ten outstanding hashes, prioritizing stopped jobs. `lag_blocks` counts cursor
 heights from the earliest unfinished job. A drained queue can still have
 `partial=1` due to a skipped prefix, pruned body or unverified history.
@@ -183,8 +220,10 @@ extraction disabled. Monitor `indexer_transfer_replay_jobs`,
 `indexer_transfer_replay_oldest_seconds` together.
 
 Retry delays start at one second, double and cap at 60 seconds. HTTP 410 stops
-the hash immediately as `gone`. Other failures stop at the attempt limit as
-`exhausted`. After restoring the report, selecting a suitable observer or
+the hash immediately as `gone`. HTTP 501 stops it as `exhausted` with
+`failure='unsupported'` on the first attempt. The `unsupported` count in
+`transfer_replay` is a subset of `stopped`. Other failures stop at the attempt
+limit as `exhausted`. After restoring the report, selecting a suitable observer or
 adjusting the response budget, run `asi-chain-indexer requeue-transfer BLOCK_HASH`.
 This resets a stopped job and can run alongside the writer. Discover all stopped
 hashes with the following read-only query.
@@ -197,8 +236,8 @@ ORDER BY block_number, block_hash;
 
 The ledger update and job deletion commit together. Restart with workers
 enabled after interruption. Drain all jobs before switching to synchronous
-mode, disabling extraction, running `backfill-transfer-intents` or running
-`reindex-transfers`. The latter two commands also require a stopped writer.
+mode or disabling extraction. Drain jobs and stop the writer before running
+`backfill-transfer-intents`, `backfill-ca-canary` or `reindex-transfers`.
 Use `reindex-transfers` with an observer that serves the required reports to
 verify previously indexed blocks. Repair preserves known missing history.
 If repair changes transfers outside the scheduled metrics lookback, run the

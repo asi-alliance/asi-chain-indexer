@@ -123,6 +123,28 @@ impl Store {
         trace: Option<Vec<u8>>,
         allowed: &HashSet<String>,
     ) -> Result<()> {
+        self.repair_inner(block, trace, allowed, false).await
+    }
+
+    pub async fn backfill_ca_canary(&self, genesis: &Value) -> Result<()> {
+        let info = &genesis["blockInfo"];
+        ensure!(
+            self.profile == crate::node::Profile::CaCanary
+                && number(&info["blockNumber"]) == Some(0)
+                && number(&info["version"]) == Some(7),
+            "expected ca-canary Protocol 7 genesis"
+        );
+        self.repair_inner(genesis, None, &HashSet::new(), true)
+            .await
+    }
+
+    async fn repair_inner(
+        &self,
+        block: &Value,
+        trace: Option<Vec<u8>>,
+        allowed: &HashSet<String>,
+        backfill_canary: bool,
+    ) -> Result<()> {
         let info = &block["blockInfo"];
         let hash = required(info, "blockHash")?;
         let reported_height = number(&info["blockNumber"]).context("missing block height")?;
@@ -158,6 +180,16 @@ impl Store {
         ensure!(!omitted, "stored deployment missing from repair block");
         if height == 0 {
             genesis::store(&mut tx, hash, time, decimals, deploys, info, true).await?;
+            if backfill_canary {
+                sqlx::query(
+                    "UPDATE deployments d SET phlo_cost=NULL FROM blocks b
+                    WHERE d.block_hash=b.block_hash AND d.block_number=b.block_number
+                    AND b.block_number>0 AND b.version=7 AND d.phlo_cost=0",
+                )
+                .execute(&mut *tx)
+                .await?;
+            }
+            intents::reconcile_buckets(&mut tx, &[json!({"ts":time})]).await?;
         } else {
             ensure!(
                 find_missing(&mut tx, &parents, height, self.start_height, allowed)
@@ -198,6 +230,15 @@ impl Store {
             } else {
                 let recorded:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM native_transfer_calls WHERE block_hash=$1) OR EXISTS(SELECT FROM native_transfer_results WHERE block_hash=$1)").bind(hash).fetch_one(&mut *tx).await?;
                 ensure!(!recorded, "empty block has existing native observations");
+            }
+            if self.profile == crate::node::Profile::CaCanary && number(&info["version"]) == Some(7)
+            {
+                sqlx::query(
+                    "UPDATE deployments SET phlo_cost=NULL WHERE block_hash=$1 AND phlo_cost=0",
+                )
+                .bind(hash)
+                .execute(&mut *tx)
+                .await?;
             }
             if parents.len() >= 2 {
                 lifecycle::merge_aliases(&mut tx, hash).await?

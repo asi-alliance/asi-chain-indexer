@@ -58,10 +58,18 @@ Deployer IDs resolve to ASI addresses. Private slots and compound owners
 use `wallet:<hex>`, the canonical wallet channel hash. These identifiers
 can appear in transfer history but cannot be passed to the vault balance API.
 
-The pinned observer lacks non-genesis protocol 7 replay reports. With transfer
-extraction enabled, a missing required report prevents cursor advancement.
-Use an observer that supplies phase-marked events for confirmed history.
-Receipts, fees and compact summaries alone cannot establish a transfer.
+At height zero, the Indexer reads complete successful `rho:rev:genesis`
+mint batches and stores the liquid allocations separately from validator
+bonds. Both the original integer amounts and wide amounts with the `n` suffix
+are supported. Wallet addresses must be unique across batches. Sorting
+addresses keeps allocation IDs stable across repairs.
+
+The pinned observer lacks non-genesis Protocol 7 replay reports. A missing
+required report blocks synchronous indexing. With durable replay, the block
+cursor can advance while transfer coverage remains incomplete. Receipts,
+fee events and compact summaries alone cannot establish a user transfer
+or the exact charge. See [upstream #1556](https://github.com/F1R3FLY-io/f1r3node-rust/issues/1556)
+and [upgrade instructions](../docs/configuration.md#protocol-7-setup-and-upgrades).
 With `ENABLE_ASI_TRANSFER_EXTRACTION=false`, block indexing can proceed
 without reports. The source fallback and `backfill-transfer-intents` only
 recognize legacy ASIVault templates. Protocol 7 `w!("transfer", ...)` calls

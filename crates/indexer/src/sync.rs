@@ -365,6 +365,23 @@ impl Sync {
         })
         .await
     }
+    /// Reconcile an earlier canary database without claiming trace coverage.
+    pub async fn backfill_ca_canary(&self) -> Result<()> {
+        ensure!(
+            self.cfg.protocol == crate::node::Profile::CaCanary,
+            "backfill-ca-canary requires NODE_PROTOCOL_PROFILE=ca-canary"
+        );
+        let hashes: Vec<String> =
+            sqlx::query_scalar("SELECT block_hash FROM blocks WHERE block_number=0 LIMIT 2")
+                .fetch_all(&self.store.pool)
+                .await?;
+        let [genesis] = hashes.as_slice() else {
+            bail!("backfill-ca-canary requires exactly one indexed genesis block");
+        };
+        let block = self.reader().details(genesis).await?;
+        self.store.backfill_ca_canary(&block).await
+    }
+
     pub async fn repair_history(&mut self) -> Result<()> {
         let reader = self.reader();
         let mut cursor = (-1i64, String::new());

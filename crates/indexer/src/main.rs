@@ -213,6 +213,9 @@ async fn run(command: cli::Command, alerts: alerts::Alerts) -> Result<()> {
         return services.backfill(from, to, batch, dry_run).await;
     }
     let mut writer = sync::Sync::new(db, node.clone(), metrics.clone(), cfg.clone()).await?;
+    if command == cli::Command::BackfillCaCanary {
+        return tokio::select! {result=writer.backfill_ca_canary()=>result, lost=watch_writer(lock)=>lost};
+    }
     if command == cli::Command::Repair {
         return tokio::select! {result=writer.repair_history()=>result, lost=watch_writer(lock)=>lost};
     }
