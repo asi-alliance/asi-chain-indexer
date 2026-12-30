@@ -2,6 +2,7 @@ use super::*;
 use axum::{Json, Router, http::StatusCode, routing::get};
 use prost::Message;
 use prost_reflect::DynamicMessage;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::net::TcpListener;
 
 const MAX: &str = "115792089237316195423570985008687907853269984665640564039457584007913129639935";
@@ -359,6 +360,13 @@ fn pending_identity_depends_on_offer_and_policy() {
 }
 
 async fn http_mock(router: Router) -> (NodeClient, tokio::task::JoinHandle<()>) {
+    http_mock_with_timeout(router, Duration::from_secs(2)).await
+}
+
+async fn http_mock_with_timeout(
+    router: Router,
+    timeout: Duration,
+) -> (NodeClient, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -368,7 +376,7 @@ async fn http_mock(router: Router) -> (NodeClient, tokio::task::JoinHandle<()>) 
             port,
             port,
             Profile::Classic,
-            Duration::from_secs(2),
+            timeout,
             1024 * 1024,
         )
         .unwrap(),
@@ -421,7 +429,97 @@ async fn canary_reads_exact_active_stakes_in_one_exploration() {
 }
 
 #[tokio::test]
-async fn observer_error_code_is_part_of_availability_and_gone_is_typed() {
+async fn trace_limit_covers_declared_and_streamed_bodies_and_allows_exact_retries() {
+    use axum::body::Body;
+    for chunked in [false, true] {
+        let router = Router::new().route(
+            "/reporting/trace",
+            get(move || async move {
+                if chunked {
+                    Body::from_stream(futures::stream::iter([
+                        Ok::<_, std::io::Error>("abc"),
+                        Ok("def"),
+                    ]))
+                } else {
+                    Body::from("abcdef")
+                }
+            }),
+        );
+        let (client, server) = http_mock(router).await;
+        let metrics = Arc::new(Metrics::default());
+        let client = client.with_metrics(metrics.clone());
+        let error = client.trace_bytes("hash", 5).await.unwrap_err();
+        assert!(error.is::<ReplayTooLarge>());
+        assert!(error.to_string().contains("TRACE_MAX_RESPONSE_BYTES=5"));
+        assert_eq!(metrics.replay().oversized, Some(true));
+        assert_eq!(metrics.replay().trace_bytes, Some(6));
+        assert_eq!(client.trace_bytes("hash", 6).await.unwrap(), b"abcdef");
+        assert_eq!(metrics.replay().oversized, Some(false));
+        let scrape = metrics.encode().unwrap();
+        assert!(scrape.contains("indexer_trace_oversized_total 1\n"));
+        assert!(scrape.contains("indexer_trace_bytes_count 2\n"));
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn availability_probe_never_fetches_full_blocks_on_success_or_block_errors() {
+    let path = format!("/api/block/{}", "f".repeat(64));
+    let probe = format!("{path}/availability");
+    for (status, body, expected) in [
+        (200, "true", Some(Availability::Available)),
+        (200, "false", None),
+        (200, "{}", None),
+        (200, "not json", None),
+        (
+            404,
+            r#"{"error":"block_not_found"}"#,
+            Some(Availability::Missing),
+        ),
+        (
+            410,
+            r#"{"error":"block_pruned"}"#,
+            Some(Availability::Pruned),
+        ),
+        (
+            503,
+            r#"{"error":"block_unavailable"}"#,
+            Some(Availability::Unavailable),
+        ),
+        (404, "", None),
+        (404, "{}", None),
+        (404, r#"{"error":"block_pruned"}"#, None),
+        (429, r#"{"error":"rate_limited"}"#, None),
+        (503, r#"{"error":"observer_busy"}"#, None),
+        (500, r#"{"error":"endpoint_not_found"}"#, None),
+    ] {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counter = reads.clone();
+        let router = Router::new()
+            .route(
+                &probe,
+                get(move || async move { (StatusCode::from_u16(status).unwrap(), body) }),
+            )
+            .route(
+                &path,
+                get(move || {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    async { Json(json!({"blockInfo": {}})) }
+                }),
+            );
+        let (client, server) = http_mock(router).await;
+        assert_eq!(
+            client.block_availability(&"F".repeat(64)).await.ok(),
+            expected,
+            "HTTP {status} {body}"
+        );
+        assert_eq!(reads.load(Ordering::Relaxed), 0, "HTTP {status} {body}");
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn legacy_block_fallback_tracks_observer_upgrades_and_rollbacks() {
     for (status, code, expected) in [
         (200, "", Some(Availability::Available)),
         (410, "block_pruned", Some(Availability::Pruned)),
@@ -429,32 +527,109 @@ async fn observer_error_code_is_part_of_availability_and_gone_is_typed() {
         (404, "block_not_found", Some(Availability::Missing)),
         (503, "observer_busy", None),
         (404, "block_pruned", None),
+        (404, "endpoint_not_found", None),
     ] {
+        let upgraded = Arc::new(AtomicBool::new(false));
+        let supported = upgraded.clone();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counter = reads.clone();
         let router = Router::new()
             .route(
-                "/api/block/{hash}",
-                get(move || async move {
-                    (
-                        StatusCode::from_u16(status).unwrap(),
-                        Json(json!({"error":code})),
-                    )
+                "/api/block/{hash}/availability",
+                get(move || {
+                    let enabled = supported.load(Ordering::Relaxed);
+                    async move {
+                        if enabled {
+                            (StatusCode::OK, Json(json!(true)))
+                        } else {
+                            (
+                                StatusCode::NOT_FOUND,
+                                Json(json!({"error":"endpoint_not_found"})),
+                            )
+                        }
+                    }
                 }),
             )
-            .route("/reporting/trace", get(|| async { StatusCode::GONE }));
+            .route(
+                "/api/block/{hash}",
+                get(move || {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    async move {
+                        (
+                            StatusCode::from_u16(status).unwrap(),
+                            Json(json!({"error":code})),
+                        )
+                    }
+                }),
+            );
         let (client, server) = http_mock(router).await;
+        let hash = "f".repeat(64);
+        assert_eq!(client.block_availability(&hash).await.ok(), expected);
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        upgraded.store(true, Ordering::Relaxed);
         assert_eq!(
-            client.block_availability(&"f".repeat(64)).await.ok(),
-            expected
+            client.block_availability(&hash).await.unwrap(),
+            Availability::Available
         );
-        assert!(
-            client
-                .trace_bytes("hash")
-                .await
-                .unwrap_err()
-                .is::<ReplayHistoryGone>()
-        );
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        upgraded.store(false, Ordering::Relaxed);
+        assert_eq!(client.block_availability(&hash).await.ok(), expected);
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
         server.abort();
     }
+}
+
+#[tokio::test]
+async fn availability_probe_and_legacy_fallback_share_one_deadline() {
+    // Each response fits the timeout alone. A fresh timeout for the fallback
+    // would let the full block read succeed.
+    const DELAY: Duration = Duration::from_millis(400);
+    const TIMEOUT: Duration = Duration::from_millis(600);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counter = reads.clone();
+    let router = Router::new()
+        .route(
+            "/api/block/{hash}/availability",
+            get(|| async {
+                tokio::time::sleep(DELAY).await;
+                (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({"error":"endpoint_not_found"})),
+                )
+            }),
+        )
+        .route(
+            "/api/block/{hash}",
+            get(move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+                async {
+                    tokio::time::sleep(DELAY).await;
+                    Json(json!({"blockInfo": {}}))
+                }
+            }),
+        );
+    let (client, server) = http_mock_with_timeout(router, TIMEOUT).await;
+    let error = client
+        .block_availability(&"f".repeat(64))
+        .await
+        .unwrap_err();
+    assert_eq!(reads.load(Ordering::Relaxed), 1, "fallback must start");
+    assert!(error.is::<tokio::time::error::Elapsed>(), "{error:#}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn trace_gone_is_typed() {
+    let router = Router::new().route("/reporting/trace", get(|| async { StatusCode::GONE }));
+    let (client, server) = http_mock(router).await;
+    assert!(
+        client
+            .trace_bytes("hash", 1024)
+            .await
+            .unwrap_err()
+            .is::<ReplayHistoryGone>()
+    );
+    server.abort();
 }
 
 #[tokio::test]

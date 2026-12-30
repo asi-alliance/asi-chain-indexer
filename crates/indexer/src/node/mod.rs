@@ -2,10 +2,11 @@ mod rpc;
 mod schema;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use rpc::tests::sync_mock;
 
 use crate::metrics::Metrics;
 use anyhow::{Context, Result, bail, ensure};
-use bytes::Bytes;
 use prost_reflect::Value as Wire;
 use reqwest::{Client, Url};
 use rpc::{Rpc, payload, take_value};
@@ -53,6 +54,25 @@ impl fmt::Display for ReplayHistoryGone {
     }
 }
 impl std::error::Error for ReplayHistoryGone {}
+
+#[derive(Debug)]
+pub struct ReplayTooLarge {
+    hash: String,
+    limit: usize,
+    bytes: u64,
+}
+
+impl fmt::Display for ReplayTooLarge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "replay trace for {} exceeds effective TRACE_MAX_RESPONSE_BYTES={} (at least {} bytes)",
+            self.hash, self.limit, self.bytes
+        )
+    }
+}
+
+impl std::error::Error for ReplayTooLarge {}
 
 #[derive(Clone)]
 pub struct NodeClient {
@@ -313,17 +333,41 @@ impl NodeClient {
     pub async fn block_availability(&self, hash: &str) -> Result<Availability> {
         let _timer = self.timer("block_availability");
         ensure!(valid_hash(hash), "invalid block hash");
+        let hash = hash.to_ascii_lowercase();
+        tokio::time::timeout(self.short_timeout(), self.check_availability(&hash))
+            .await
+            .context("node block availability deadline exceeded")?
+    }
+
+    async fn check_availability(&self, hash: &str) -> Result<Availability> {
         let response = self
             .http
-            .get(self.url(&["api", "block", &hash.to_ascii_lowercase()]))
-            .timeout(self.short_timeout())
+            .get(self.url(&["api", "block", hash, "availability"]))
             .send()
             .await?;
-        let status = response.status().as_u16();
+        let mut status = response.status().as_u16();
         if status == 200 {
+            ensure!(
+                response.json::<bool>().await?,
+                "unexpected false block availability response"
+            );
             return Ok(Availability::Available);
         }
-        let body: Value = response.json().await?;
+        let mut body: Value = response.json().await?;
+        // Only a missing route identifies a legacy observer. Recheck on each
+        // call so an upgrade or rollback takes effect without a restart.
+        if status == 404 && body["error"] == "endpoint_not_found" {
+            let legacy = self
+                .http
+                .get(self.url(&["api", "block", hash]))
+                .send()
+                .await?;
+            status = legacy.status().as_u16();
+            if status == 200 {
+                return Ok(Availability::Available);
+            }
+            body = legacy.json().await?;
+        }
         match (status, body["error"].as_str()) {
             (410, Some("block_pruned")) => Ok(Availability::Pruned),
             (503, Some("block_unavailable")) => Ok(Availability::Unavailable),
@@ -341,9 +385,9 @@ impl NodeClient {
             .filter(|n| *n >= 0))
     }
 
-    pub async fn trace_bytes(&self, hash: &str) -> Result<Bytes> {
+    pub async fn trace_bytes(&self, hash: &str, limit: usize) -> Result<Vec<u8>> {
         let _timer = self.timer("trace");
-        let response = self
+        let mut response = self
             .http
             .get(self.url(&["reporting", "trace"]))
             .query(&[("blockHash", hash)])
@@ -357,7 +401,44 @@ impl NodeClient {
             "observer trace failed (HTTP {})",
             response.status()
         );
-        Ok(response.bytes().await?)
+        let check_size = |bytes: u64| -> Result<()> {
+            if bytes > limit as u64 {
+                if let Some(metrics) = &self.metrics {
+                    metrics.trace_size(bytes, true);
+                }
+                return Err(ReplayTooLarge {
+                    hash: hash.to_owned(),
+                    limit,
+                    bytes,
+                }
+                .into());
+            }
+            Ok(())
+        };
+        // A declared size can reject a response early. Chunked bodies still
+        // need a check before each append, independently of the gRPC limit.
+        let declared = response.content_length().unwrap_or(0);
+        check_size(declared)?;
+        let mut body = Vec::new();
+        body.try_reserve_exact(declared as usize)
+            .context("cannot reserve replay response buffer")?;
+        while let Some(chunk) = response.chunk().await? {
+            check_size(body.len() as u64 + chunk.len() as u64)?;
+            if body.len() + chunk.len() > body.capacity() {
+                let target = body
+                    .capacity()
+                    .saturating_mul(2)
+                    .max(body.len() + chunk.len())
+                    .min(limit);
+                body.try_reserve_exact(target - body.len())
+                    .context("cannot grow replay response buffer")?;
+            }
+            body.extend_from_slice(&chunk);
+        }
+        if let Some(metrics) = &self.metrics {
+            metrics.trace_size(body.len() as u64, false);
+        }
+        Ok(body)
     }
 
     pub async fn address_balance(&self, address: &str) -> Result<Value> {

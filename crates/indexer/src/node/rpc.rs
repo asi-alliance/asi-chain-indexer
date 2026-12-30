@@ -183,7 +183,7 @@ pub(super) fn missing(message: DynamicMessage) -> Result<super::MissingBlock> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use axum::{Router, routing::post};
     use futures::{StreamExt, future, stream};
@@ -224,8 +224,8 @@ mod tests {
 
         fn call(&mut self, req: Request<DynamicMessage>) -> Self::Future {
             let query = req.into_inner();
-            let hash = query.get_field_by_name("hash").unwrap();
-            let hash = hash.as_str().unwrap();
+            let requested = query.get_field_by_name("hash");
+            let hash = requested.as_deref().map_or("h1", |v| v.as_str().unwrap());
             let flag = query
                 .get_field_by_name("exactTransferAmounts")
                 .and_then(|v| v.as_bool());
@@ -233,7 +233,11 @@ mod tests {
             let new = |name| DynamicMessage::new(self.0.pool().get_message_by_name(name).unwrap());
             let mut light = new("casper.LightBlockInfo");
             light.set_field_by_name("blockHash", Value::String(hash.into()));
+            light.set_field_by_name("blockNumber", Value::I64(1));
+            light.set_field_by_name("deployCount", Value::I32(1));
             let mut deploy = new("casper.DeployInfo");
+            deploy.set_field_by_name("sig", Value::String("d1".into()));
+            deploy.set_field_by_name("deployer", Value::String("sender".into()));
             let price = if !self.0.uses_uint256() {
                 Value::I64(123)
             } else {
@@ -246,7 +250,11 @@ mod tests {
             let mut block = new("casper.BlockInfo");
             block.set_field_by_name("blockInfo", Value::Message(light));
             block.set_field_by_name("deploys", Value::List(vec![Value::Message(deploy)]));
-            let mut response = new("casper.v1.BlockResponse");
+            let mut response = new(if requested.is_some() {
+                "casper.v1.BlockResponse"
+            } else {
+                "casper.v1.LastFinalizedBlockResponse"
+            });
             response.set_field_by_name("blockInfo", Value::Message(block));
             future::ready(Ok(Response::new(response)))
         }
@@ -448,6 +456,7 @@ mod tests {
                     if end != 3 || height != 2 {
                         let mut block = new("casper.LightBlockInfo");
                         block.set_field_by_name("blockNumber", Value::I64(height));
+                        block.set_field_by_name("blockHash", Value::String(format!("h{height}")));
                         reply.set_field_by_name("blockInfo", Value::Message(block));
                     }
                     Ok(reply)
@@ -457,28 +466,57 @@ mod tests {
         }
     }
 
+    fn range_router(profile: Profile) -> Router {
+        Router::new().route(
+            "/casper.v1.DeployService/getBlocksByHeights",
+            post(move |req| async move {
+                let codec = NodeCodec(
+                    profile
+                        .pool()
+                        .get_message_by_name("casper.BlocksQueryByHeight")
+                        .unwrap(),
+                );
+                tonic::server::Grpc::new(codec)
+                    .server_streaming(Range(profile), req)
+                    .await
+            }),
+        )
+    }
+
+    /// One finalized block at height 1 containing deployment d1.
+    pub(crate) async fn sync_mock(
+        profile: Profile,
+    ) -> (
+        u16,
+        tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
+    ) {
+        let mut app = range_router(profile);
+        for (method, query) in [
+            ("getBlock", "casper.BlockQuery"),
+            ("lastFinalizedBlock", "casper.LastFinalizedBlockQuery"),
+        ] {
+            app = app.route(
+                &format!("/casper.v1.DeployService/{method}"),
+                post(move |req| async move {
+                    let codec = NodeCodec(profile.pool().get_message_by_name(query).unwrap());
+                    tonic::server::Grpc::new(codec)
+                        .unary(GetBlock(profile), req)
+                        .await
+                }),
+            );
+        }
+        serve(app).await
+    }
+
     #[tokio::test]
     async fn partial_or_overdue_range_never_returns_a_truncated_page() {
         for profile in [
             Profile::Classic,
+            Profile::Uint256,
             Profile::CostAccountedRho,
             Profile::CaCanary,
         ] {
-            let app = Router::new().route(
-                "/casper.v1.DeployService/getBlocksByHeights",
-                post(move |req| async move {
-                    let codec = NodeCodec(
-                        profile
-                            .pool()
-                            .get_message_by_name("casper.BlocksQueryByHeight")
-                            .unwrap(),
-                    );
-                    tonic::server::Grpc::new(codec)
-                        .server_streaming(Range(profile), req)
-                        .await
-                }),
-            );
-            let (port, server) = serve(app).await;
+            let (port, server) = serve(range_router(profile)).await;
             let client = crate::node::NodeClient::new(
                 "127.0.0.1",
                 port,

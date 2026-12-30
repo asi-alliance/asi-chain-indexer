@@ -136,6 +136,7 @@ asi-chain-indexer migrate status                   # schema version and pending 
 asi-chain-indexer migrate upgrade                  # apply pending migrations
 asi-chain-indexer migrate baseline                 # adopt the baseline schema
 asi-chain-indexer reindex-transfers                # repair native transfer history
+asi-chain-indexer requeue-transfer BLOCK_HASH      # retry a stopped transfer job
 asi-chain-indexer backfill-transfer-intents        # fill unverified source-derived transfers locally
 asi-chain-indexer backfill-finality --from-height 0 --to-height 1000 --dry-run
 asi-chain-indexer --healthcheck                    # container health probe
@@ -169,6 +170,7 @@ and constraint. The settings operators change first:
 | `NATIVE_TOKEN_DECIMALS` | `18` | Checked against the observer at startup |
 | `START_FROM_BLOCK` | `0` | First height on a fresh database |
 | `ENABLE_ASI_TRANSFER_EXTRACTION` | `true` | Derive confirmed native transfers from replay reports; when `false`, store source-derived `unverified` transfers instead |
+| `TRANSFER_REPLAY_WORKERS` | `0` | Keep synchronous extraction or use 1–8 workers for [durable replay](docs/configuration.md#durable-transfer-replay) |
 | `MONITORING_PORT` | `9090` | Read API and metrics listener |
 
 For protocol 7 cost accounting, set `NODE_PROTOCOL_PROFILE=ca-canary`.
@@ -186,7 +188,7 @@ Migration commands also read `MIGRATION_STATEMENT_TIMEOUT_SECONDS` (default
 | --- | --- |
 | `GET /health` | Process liveness |
 | `GET /ready`, `GET /readiness` | Database and observer readiness (`503` when unavailable) |
-| `GET /status` | Cursor, tip, lag, coverage, finality and configuration |
+| `GET /status` | Cursor, tip, lag, coverage, finality, replay timings and configuration |
 | `GET /metrics` | Prometheus exposition |
 | `GET /api/stats/network` | Network summary, deployment mix and trailing rates |
 | `GET /api/blocks` | Paginated blocks |
@@ -239,8 +241,21 @@ reverse. `backfill-finality` intentionally runs without the writer lock.
 **Restart and history.** A restart resumes the durable cursor. A later start
 height is accepted only when the observer confirms it and history is intentionally
 partial; otherwise the writer reports both heights and stops. Pruned bodies are
-recorded in the coverage ledger. HTTP 410 for a required replay stops the writer
-so an operator can select an observer that still serves the history.
+recorded in the coverage ledger. By default HTTP 410 for a required replay stops
+the writer so an operator can select an observer that still serves the history.
+
+**Optional transfer queue.** With workers enabled, each non-genesis block commits
+with its deployments, parent edges and replay job. Transfers can appear later.
+An unavailable replay delays its descendants while independent branches continue.
+Read `transfer_replay` in `GET /status` for the earliest unfinished height, stopped jobs
+and known history gaps. See the [recovery procedure](docs/configuration.md#durable-transfer-replay)
+and [mixed load measurements](docs/performance.md#durable-transfer-replay).
+
+**Replay limits.** The synchronous writer and transfer repair validate each replay before
+acquiring the block transaction's connection. The default HTTP body limit is
+64 MiB per report. Queued workers also respect their share of the response
+budget. See [replay limits and timings](docs/configuration.md#replay-limits-and-timings)
+for sizing and diagnostics.
 
 **Idle cost.** Maintenance reuses the finalized header from the sync cycle. A
 caught-up writer asks the observer for one header per cycle and reads the validator
@@ -283,6 +298,9 @@ existing buckets can be recomputed safely with
 | --- | --- |
 | `indexer_chain_deployments_per_second` | Stored deploy inclusions in the minute ending at the latest indexed non-genesis block timestamp |
 | `indexer_indexing_deployments_per_second` | Newly committed deploys in the last minute of wall time |
+| `indexer_trace_bytes` | Histogram of replay body sizes, including rejected sizes |
+| `indexer_trace_oversized_total` / `indexer_trace_decode_failures_total` | Size limit rejections and invalid replay reports |
+| `indexer_block_stage_duration_seconds` | Per-stage latency including replay fetch, decode, pool wait and block transaction |
 | `process_cpu_seconds_total` | CPU seconds used by the Linux service process |
 | `process_resident_memory_bytes` | Current resident memory of the Linux service process |
 
@@ -300,6 +318,14 @@ disabled.
 | Wire profiles | `uint256`, `classic`, `ca-canary` and `cost-accounted-rho`, selected at runtime |
 | Hasura | v2.51.4, with `HASURA_GRAPHQL_STRINGIFY_NUMERIC_TYPES=true` |
 | Node API | Read-only gRPC and HTTP |
+
+After a negative finality result or a failed block read, the indexer can check
+for a readable body with `GET /api/block/{hash}/availability`. A successful
+probe returns JSON `true` regardless of finality. Only HTTP 404 with
+`endpoint_not_found` triggers a single legacy `GET /api/block/{hash}` within
+the same timeout. A `block_not_found` response means the block is unknown.
+The indexer checks support on each call, so observer upgrades and rollbacks
+need no indexer restart.
 
 Monetary values stay exact: raw amounts are `uint256`-bounded and stored as
 `NUMERIC`, with per-row token precision preserved. The service never signs,

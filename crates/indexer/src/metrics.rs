@@ -28,6 +28,31 @@ pub struct SyncObservation {
     pub reachable: bool,
 }
 
+/// Last completed sample of each stage. Prefetch can run ahead of the writer.
+#[derive(Clone, Copy, Default, serde::Serialize)]
+pub(crate) struct ReplayStats {
+    pub trace_bytes: Option<u64>,
+    pub oversized: Option<bool>,
+    pub trace_fetch_seconds: Option<f64>,
+    pub trace_decode_seconds: Option<f64>,
+    pub decode_failed: Option<bool>,
+    pub pool_wait_seconds: Option<f64>,
+    pub transaction_seconds: Option<f64>,
+}
+
+pub(crate) struct StageTimer<'a> {
+    metrics: &'a Metrics,
+    stage: &'static str,
+    start: Instant,
+}
+
+impl Drop for StageTimer<'_> {
+    fn drop(&mut self) {
+        self.metrics
+            .stage(self.stage, self.start.elapsed().as_secs_f64());
+    }
+}
+
 /// One-second buckets bounded by the fixed 60-second wall-clock window.
 #[derive(Default)]
 struct Commits(VecDeque<(u64, u64)>);
@@ -74,11 +99,20 @@ pub struct Metrics {
     pruned_hashes: IntCounter,
     degraded: IntCounter,
     gone: IntCounter,
+    pub(crate) replay_bytes: IntCounter,
+    replay_jobs: prometheus::GaugeVec,
+    replay_partial: Gauge,
+    replay_lag: Gauge,
+    replay_oldest: Gauge,
     finality_verdicts: IntCounterVec,
     promotions: IntCounter,
     sync_duration: Histogram,
     node_duration: HistogramVec,
     stage_duration: HistogramVec,
+    trace_bytes: Histogram,
+    trace_oversized: IntCounter,
+    decode_failures: IntCounter,
+    replay: Mutex<ReplayStats>,
     http_duration: HistogramVec,
     loop_lag: Histogram,
     pending_count: Gauge,
@@ -183,6 +217,33 @@ impl Default for Metrics {
                 "pruned_degraded_blocks_total",
                 "Indexed blocks with a pruned ancestor.",
             ),
+            replay_bytes: counter(
+                "transfer_replay_bytes_total",
+                "Bytes in complete reports downloaded by transfer workers.",
+            ),
+            replay_jobs: register(
+                &r,
+                prometheus::GaugeVec::new(
+                    Opts::new(
+                        "transfer_replay_jobs",
+                        "Transfer jobs by state. Blocked and retrying are subsets of pending.",
+                    ),
+                    &["state"],
+                )
+                .expect("valid replay gauges"),
+            ),
+            replay_partial: gauge(
+                "transfer_replay_partial",
+                "History contains pruned, skipped or unverified transfers.",
+            ),
+            replay_lag: gauge(
+                "transfer_replay_lag_blocks",
+                "Cursor heights since the first incomplete transfer block.",
+            ),
+            replay_oldest: gauge(
+                "transfer_replay_oldest_seconds",
+                "Age of the oldest unfinished transfer replay.",
+            ),
             gone: counter(
                 "replay_history_gone_total",
                 "Replay requests returning HTTP 410.",
@@ -213,6 +274,19 @@ impl Default for Metrics {
                 STAGE_BUCKETS,
                 &["stage"],
             ),
+            trace_bytes: histogram(
+                "trace_bytes",
+                "Replay body bytes received or reported at rejection.",
+                &[
+                    1024., 16384., 262144., 1048576., 4194304., 16777216., 67108864., 268435456.,
+                ],
+            ),
+            trace_oversized: counter(
+                "trace_oversized_total",
+                "Replay bodies exceeding the configured limit.",
+            ),
+            decode_failures: counter("trace_decode_failures_total", "Invalid replay reports."),
+            replay: Mutex::default(),
             http_duration: histograms(
                 "http_request_duration_seconds",
                 "Monitoring and API request latency by route template.",
@@ -357,6 +431,40 @@ impl Metrics {
         self.stage_duration
             .with_label_values(&[name])
             .observe(seconds);
+        match name {
+            "trace_fetch" => self.replay.lock().unwrap().trace_fetch_seconds = Some(seconds),
+            "pool_wait" => self.replay.lock().unwrap().pool_wait_seconds = Some(seconds),
+            "transaction" => self.replay.lock().unwrap().transaction_seconds = Some(seconds),
+            _ => {}
+        }
+    }
+    pub fn time_stage(&self, stage: &'static str) -> StageTimer<'_> {
+        StageTimer {
+            metrics: self,
+            stage,
+            start: Instant::now(),
+        }
+    }
+    pub fn trace_size(&self, bytes: u64, oversized: bool) {
+        self.trace_bytes.observe(bytes as f64);
+        if oversized {
+            self.trace_oversized.inc();
+        }
+        let mut replay = self.replay.lock().unwrap();
+        replay.trace_bytes = Some(bytes);
+        replay.oversized = Some(oversized);
+    }
+    pub fn trace_decode(&self, seconds: f64, failed: bool) {
+        self.stage("trace_decode", seconds);
+        if failed {
+            self.decode_failures.inc();
+        }
+        let mut replay = self.replay.lock().unwrap();
+        replay.trace_decode_seconds = Some(seconds);
+        replay.decode_failed = Some(failed);
+    }
+    pub fn replay(&self) -> ReplayStats {
+        *self.replay.lock().unwrap()
     }
     pub fn node_request(&self, name: &'static str, seconds: f64) {
         self.node_duration
@@ -372,6 +480,21 @@ impl Metrics {
     }
     pub fn replay_gone(&self) {
         self.gone.inc();
+    }
+    pub fn replayed(&self, count: u64) {
+        self.transfers.inc_by(count);
+        self.invalidate();
+    }
+    pub fn replay_status(&self, value: &serde_json::Value) {
+        let sample = |key: &str| value[key].as_f64().unwrap_or(f64::NAN);
+        for state in ["pending", "blocked", "retrying", "stopped"] {
+            self.replay_jobs
+                .with_label_values(&[state])
+                .set(sample(state));
+        }
+        self.replay_partial.set(sample("partial"));
+        self.replay_lag.set(sample("lag_blocks"));
+        self.replay_oldest.set(sample("oldest_seconds"));
     }
     pub fn finality(&self, verdict: &'static str, promoted: bool) {
         self.finality_verdicts.with_label_values(&[verdict]).inc();

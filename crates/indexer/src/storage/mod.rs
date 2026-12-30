@@ -1,4 +1,5 @@
 mod classify;
+mod deferred;
 mod genesis;
 mod intents;
 mod lifecycle;
@@ -8,10 +9,15 @@ mod repair;
 mod tests;
 pub use classify::{asi_address, valid_vault_address};
 
+use crate::{metrics::Metrics, trace::DeployEvents};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use sqlx::{PgConnection, PgPool};
-use std::collections::{HashMap, HashSet};
+use sqlx::{Connection, PgConnection, PgPool, Postgres, pool::PoolConnection};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Instant,
+};
 
 #[derive(Clone)]
 pub struct Store {
@@ -20,6 +26,8 @@ pub struct Store {
     pub start_height: i64,
     extract: bool,
     profile: crate::node::Profile,
+    pub(crate) replay_wake: Option<std::sync::Arc<tokio::sync::Notify>>,
+    metrics: Arc<Metrics>,
 }
 #[derive(Default, Debug)]
 pub struct IndexOutcome {
@@ -102,6 +110,18 @@ fn integer_json(v: &mut Value) {
     }
 }
 
+fn deploy_ids(deploys: &[Value]) -> Result<Vec<&str>> {
+    let ids = deploys
+        .iter()
+        .map(|v| required(v, "sig"))
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(
+        ids.iter().copied().collect::<HashSet<_>>().len() == ids.len(),
+        "duplicate block deploy ID"
+    );
+    Ok(ids)
+}
+
 fn parent_list(info: &Value) -> Result<Vec<String>> {
     items(info, "parentsHashList")?
         .iter()
@@ -138,21 +158,44 @@ async fn write_state(db: &mut PgConnection, key: &str, value: &str) -> Result<()
     Ok(())
 }
 impl Store {
-    pub fn new(pool: PgPool, decimals: i32, start_height: i64) -> Self {
+    pub fn new(pool: PgPool, decimals: i32, start_height: i64, metrics: Arc<Metrics>) -> Self {
         Self {
             pool,
             decimals,
             start_height,
             extract: true,
             profile: crate::node::Profile::Uint256,
+            replay_wake: None,
+            metrics,
         }
     }
     pub fn with_profile(mut self, profile: crate::node::Profile) -> Self {
         self.profile = profile;
         self
     }
+    // Consume the response so only compact observations survive into the pool wait.
+    pub(crate) fn decode_trace(
+        &self,
+        trace: Vec<u8>,
+        hash: &str,
+        ids: &[&str],
+    ) -> Result<Vec<DeployEvents>> {
+        let start = Instant::now();
+        let events = crate::trace::decode(self.profile, &trace, hash, ids);
+        self.metrics
+            .trace_decode(start.elapsed().as_secs_f64(), events.is_err());
+        events
+    }
+    async fn block_connection(&self) -> Result<PoolConnection<Postgres>> {
+        let _wait = self.metrics.time_stage("pool_wait");
+        Ok(self.pool.acquire().await?)
+    }
     pub fn with_transfer_extraction(mut self, enabled: bool) -> Self {
         self.extract = enabled;
+        self
+    }
+    pub fn with_replay_queue(mut self, enabled: bool) -> Self {
+        self.replay_wake = enabled.then(Default::default);
         self
     }
     pub async fn state(&self, key: &str) -> Result<Option<String>> {
@@ -208,7 +251,7 @@ impl Store {
     pub async fn index_block(
         &self,
         block: &Value,
-        trace: Option<&[u8]>,
+        trace: Option<Vec<u8>>,
         allowed: &HashSet<String>,
     ) -> Result<IndexOutcome> {
         let info = &block["blockInfo"];
@@ -221,7 +264,24 @@ impl Store {
         let timestamp = number(&info["timestamp"]).unwrap_or(0);
         let finalized = info["isFinalized"].as_bool() == Some(true);
         let size = number(&info["blockSize"]);
-        let mut tx = self.pool.begin().await?;
+        let deploys = items(block, "deploys")?;
+        let ids = deploy_ids(deploys)?;
+        let needs_replay =
+            self.extract && self.replay_wake.is_none() && height > 0 && !deploys.is_empty();
+        // The reader omits reports for known hashes. Only the locked check below
+        // can authorize a metadata-only update without a required report.
+        let events = if needs_replay {
+            trace
+                .map(|body| self.decode_trace(body, hash, &ids))
+                .transpose()?
+        } else {
+            None
+        };
+
+        let _write = self.metrics.time_stage("write");
+        let mut connection = self.block_connection().await?;
+        let _transaction = self.metrics.time_stage("transaction");
+        let mut tx = connection.begin().await?;
         // Serialize competing writers of the same block before reading or writing its projections.
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 14852))")
             .bind(hash)
@@ -237,30 +297,15 @@ impl Store {
             tx.commit().await?;
             return Ok(IndexOutcome::default());
         }
-        let deploys = items(block, "deploys")?;
-        let ids = deploys
-            .iter()
-            .map(|v| required(v, "sig"))
-            .collect::<Result<Vec<_>>>()?;
         ensure!(
-            ids.iter().copied().collect::<HashSet<_>>().len() == ids.len(),
-            "duplicate block deploy ID"
+            !needs_replay || events.is_some(),
+            "missing native replay report"
         );
         let parents = parent_list(info)?;
         let missing = find_missing(&mut tx, &parents, height, self.start_height, allowed).await?;
         if !missing.is_empty() {
             return Err(MissingParents(missing).into());
         }
-        let events = if self.extract && height != 0 && !deploys.is_empty() {
-            Some(crate::trace::decode(
-                self.profile,
-                trace.context("missing native replay report")?,
-                hash,
-                &ids,
-            )?)
-        } else {
-            None
-        };
         let mut bonds = json!(items(info, "bonds")?);
         integer_json(&mut bonds);
         let justifications = items(info, "justifications")?;
@@ -277,6 +322,21 @@ impl Store {
         }
         maintenance::block_bonds(&mut tx, hash, height, self.decimals, items(info, "bonds")?)
             .await?;
+        if self.replay_wake.is_some() && ids.len() > 1 {
+            // Replay locks canonical owners in this order as well.
+            sqlx::query("SELECT deploy_id FROM deployments WHERE deploy_id=ANY($1) ORDER BY deploy_id FOR UPDATE")
+                .bind(&ids).execute(&mut *tx).await?;
+        }
+        if height > 0
+            && (height <= self.start_height || parents.iter().any(|id| allowed.contains(id)))
+        {
+            // Neither a skipped prefix nor a missing parent's height is known
+            // to have a complete transfer history.
+            crate::replay::mark_gap(&mut *tx, "transfer_gap_from", 0).await?;
+        }
+        if !self.extract && height > 0 && (!ids.is_empty() || parents.len() >= 2) {
+            crate::replay::mark_gap(&mut *tx, "transfer_unverified_from", height).await?;
+        }
         store_deploys(&mut tx, hash, height, timestamp, deploys).await?;
         let mut transfers = 0;
         if let Some(events) = events {
@@ -306,6 +366,8 @@ impl Store {
                 false,
             )
             .await?
+        } else if self.replay_wake.is_some() {
+            deferred::enqueue(&mut tx, hash, height, deploys, &ids).await?;
         } else if self.extract && parents.len() >= 2 {
             lifecycle::merge_aliases(&mut tx, hash).await?
         }
@@ -318,6 +380,9 @@ impl Store {
             sqlx::query("INSERT INTO block_validators(block_hash,validator_public_key) SELECT $1,j->>'validator' FROM jsonb_array_elements($2) j WHERE j->>'validator'<>'' ON CONFLICT DO NOTHING").bind(hash).bind(sqlx::types::Json(justifications)).execute(&mut *tx).await?;
         }
         tx.commit().await?;
+        if let Some(wake) = &self.replay_wake {
+            wake.notify_one();
+        }
         Ok(IndexOutcome {
             inserted: true,
             deploys: deploys.len() as u64,
