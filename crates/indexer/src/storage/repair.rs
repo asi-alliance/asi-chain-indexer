@@ -86,13 +86,13 @@ async fn repair_identity<'e>(
 ) -> Result<(i64, i64, i32, Vec<String>)> {
     let mut query = String::from(
         "SELECT block_number, timestamp, token_decimals,
-            ARRAY(SELECT parent_hash FROM block_parents WHERE block_hash=$1 ORDER BY parent_index)
+            ARRAY(SELECT parent_hash FROM block_parents WHERE block_hash=$1 ORDER BY parent_index), version
          FROM blocks WHERE block_hash=$1",
     );
     if lock {
         query.push_str(" FOR UPDATE");
     }
-    let row: (i64, i64, i32, Vec<String>) = sqlx::query_as(&query)
+    let row: (i64, i64, i32, Vec<String>, Option<i32>) = sqlx::query_as(&query)
         .bind(hash)
         .fetch_optional(db)
         .await?
@@ -101,13 +101,17 @@ async fn repair_identity<'e>(
         Some(row.0) == number(&info["blockNumber"]) && Some(row.1) == number(&info["timestamp"]),
         "replay block identity differs from stored block"
     );
-    if row.0 != 0 {
+    ensure!(
+        (row.4 == Some(7)) == (number(&info["version"]) == Some(7)),
+        "replay Protocol 7 version differs from stored block"
+    );
+    if row.0 != 0 || row.4 == Some(7) {
         ensure!(
             row.3 == parent_list(info)?,
             "replay DAG parent edges differ from stored block"
         );
     }
-    Ok(row)
+    Ok((row.0, row.1, row.2, row.3))
 }
 
 impl Store {
@@ -153,16 +157,7 @@ impl Store {
             .bind(hash).bind(&ids).fetch_one(&mut *tx).await?;
         ensure!(!omitted, "stored deployment missing from repair block");
         if height == 0 {
-            genesis::store(
-                &mut tx,
-                hash,
-                time,
-                decimals,
-                deploys,
-                items(info, "bonds")?,
-                true,
-            )
-            .await?;
+            genesis::store(&mut tx, hash, time, decimals, deploys, info, true).await?;
         } else {
             ensure!(
                 find_missing(&mut tx, &parents, height, self.start_height, allowed)

@@ -42,18 +42,117 @@ fn allocations(deploys: &[Value]) -> Result<Vec<(String, String)>> {
     }
     Ok(result)
 }
+
+const REV_MINT: &str = r#"new revGenesis(`rho:rev:genesis`), ret in { revGenesis!("mint","#;
+
+// rev_stacks_generator emits one complete mint per batch. Never scan an
+// arbitrary Rholang program for matching tuples, or index the separate bonds call.
+fn native_allocations(deploys: &[Value]) -> Result<Vec<(String, String)>> {
+    let mut result = Vec::new();
+    let mut seen = HashSet::new();
+    for d in deploys {
+        let term = d["term"].as_str().unwrap_or("").trim();
+        let Some(body) = term.strip_prefix(REV_MINT) else {
+            continue;
+        };
+        if d["errored"].as_bool() == Some(true)
+            || d["systemDeployError"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        {
+            continue;
+        }
+        let list = body
+            .strip_prefix(" [(")
+            .and_then(|s| s.strip_suffix(")], *ret) }"))
+            .context("invalid native genesis mint")?;
+        for entry in list.split("), (") {
+            let (address, amount) = entry
+                .strip_prefix('"')
+                .and_then(|s| s.split_once("\", "))
+                .context("invalid native genesis allocation")?;
+            ensure!(
+                valid_vault_address(address),
+                "invalid native genesis address"
+            );
+            ensure!(seen.insert(address), "duplicate native genesis address");
+            let raw = unsigned(amount.strip_suffix('n').unwrap_or(amount))?;
+            ensure!(raw != "0", "zero native genesis allocation");
+            result.push((address.to_owned(), raw.to_owned()));
+        }
+    }
+    // The database retains deploy IDs but no batch order. Keep synthetic IDs
+    // stable when a repair returns the same signed batches in another order.
+    result.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    Ok(result)
+}
+
+// A repair may add missing synthetic rows, but must never accept changed source
+// terms for existing deploy IDs, or replace the signed block's bond amounts.
+async fn check_native_replay(
+    db: &mut PgConnection,
+    hash: &str,
+    deploys: &[Value],
+    bonds: &[Value],
+) -> Result<()> {
+    let mut expected_bonds = json!(bonds);
+    integer_json(&mut expected_bonds);
+    let matches: bool = sqlx::query_scalar(
+        r#"SELECT EXISTS(SELECT FROM blocks WHERE block_hash=$1 AND block_number=0
+               AND version=7 AND bonds_map=$2)
+           AND NOT EXISTS (
+               SELECT FROM jsonb_to_recordset($3) AS x(sig text,term text,errored bool,"systemDeployError" text)
+               LEFT JOIN deployments d ON d.block_hash=$1 AND d.deploy_id=x.sig
+               WHERE d.deploy_id IS NULL OR d.term IS DISTINCT FROM coalesce(x.term,'')
+                 OR d.deployment_type IN ('genesis_bond','genesis_mint')
+                 OR d.errored IS DISTINCT FROM (coalesce(x.errored,false) OR coalesce(x."systemDeployError",'')<>'')
+           )"#,
+    )
+    .bind(hash)
+    .bind(expected_bonds)
+    .bind(sqlx::types::Json(deploys))
+    .fetch_one(db)
+    .await?;
+    ensure!(matches, "native genesis replay differs from stored inputs");
+    Ok(())
+}
+
 pub(super) async fn store(
     db: &mut PgConnection,
     hash: &str,
     time: i64,
     decimals: i32,
     deploys: &[Value],
-    bonds: &[Value],
+    info: &Value,
     repairing: bool,
 ) -> Result<u64> {
+    let bonds = items(info, "bonds")?;
+    let native = number(&info["version"]) == Some(7);
+    let wallets = if native {
+        ensure!(
+            number(&info["blockNumber"]) == Some(0) && parent_list(info)?.is_empty(),
+            "native genesis must be parentless at height zero"
+        );
+        if let Some(count) = info.get("deployCount") {
+            ensure!(
+                number(count) == Some(deploys.len() as i64),
+                "incomplete native genesis"
+            );
+        }
+        if repairing {
+            check_native_replay(db, hash, deploys, bonds).await?;
+        }
+        native_allocations(deploys)?
+    } else {
+        allocations(deploys)?
+    };
+    let mut liquid = BigUint::default();
     let mut rows = vec![];
     let mut balances = BTreeMap::new();
-    for (i, (addr, raw)) in allocations(deploys)?.into_iter().enumerate() {
+    for (i, (addr, raw)) in wallets.into_iter().enumerate() {
+        if native {
+            liquid += raw.parse::<BigUint>()?;
+        }
         let scaled = human(&raw, decimals)?;
         rows.push(json!({"id":format!("genesis_allocation_{}",i+1),"pk":"0".repeat(64),"src":"genesis","dst":addr,"term":format!("Genesis ASI allocation to {addr}: {scaled} ASI"),"kind":"genesis_mint","raw":raw,"scaled":scaled}));
         balances.insert(addr, json!({"raw":raw,"scaled":scaled,"bonded":false}));
@@ -80,6 +179,12 @@ pub(super) async fn store(
                 )
                 .is_none(),
             "duplicate genesis balance"
+        );
+    }
+    if native {
+        ensure!(
+            (liquid + &total).bits() <= 256,
+            "native genesis supply exceeds uint256"
         );
     }
     let raw = total.to_string();
@@ -158,4 +263,119 @@ pub(super) async fn store(
             .bind(sqlx::types::Json(batch)).bind(decimals).bind(hash).execute(&mut *db).await?;
     }
     Ok(rows.len() as u64)
+}
+
+#[cfg(test)]
+fn mint(entries: &str) -> Value {
+    json!({"term": format!(r#"new revGenesis(`rho:rev:genesis`), ret in {{ revGenesis!("mint", [{entries}], *ret) }}"#)})
+}
+
+#[test]
+fn native_mints_require_complete_successful_batches() -> Result<()> {
+    let a = asi_address(&format!("{:0128x}", 1));
+    let b = asi_address(&format!("{:0128x}", 2));
+    let c = asi_address(&format!("{:0128x}", 3));
+    let first = mint(&format!(r#"("{a}", 1), ("{b}", 9223372036854775807)"#));
+    let next = mint(&format!(r#"("{c}", 1000000000000000000000000n)"#));
+    let mut failed = first.clone();
+    failed["errored"] = json!(true);
+    let mut rejected = next.clone();
+    rejected["systemDeployError"] = json!("failed");
+    let fake = json!({"term": format!("// {}", required(&first, "term")?)});
+    let mut expected = vec![
+        (a.clone(), "1".into()),
+        (b, "9223372036854775807".into()),
+        (c, "1000000000000000000000000".into()),
+    ];
+    expected.sort_unstable();
+    assert_eq!(
+        native_allocations(&[first.clone(), failed, rejected, fake, next.clone()])?,
+        expected
+    );
+    assert_eq!(native_allocations(&[next, first.clone()])?, expected);
+    assert!(allocations(std::slice::from_ref(&first))?.is_empty());
+    assert!(native_allocations(&[first.clone(), first]).is_err());
+    for bad in [
+        format!(r#"("{a}", 1), ("{a}", -1)"#),
+        format!(r#"("{a}", 0)"#),
+        format!(r#"("{a}", {MAX_UINT}0n)"#),
+        format!(r#"("{a}", 1), Nil"#),
+        format!(r#"("{a}a", 1)"#),
+    ] {
+        assert!(native_allocations(&[mint(&bad)]).is_err());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) async fn check_native_genesis(pool: &PgPool) -> Result<()> {
+    crate::migrate::migrator().run(pool).await?;
+    let store = Store::new(pool.clone(), 18, 0, Arc::default())
+        .with_profile(crate::node::Profile::CaCanary)
+        .with_transfer_extraction(false);
+    let allowed = HashSet::new();
+    let pk = format!("04{:0128x}", 1);
+    let address = asi_address(&pk);
+    let mut wallets = mint(&format!(r#"("{address}", 100000000000000000001n)"#));
+    wallets["sig"] = json!("wallets");
+    let bonds = format!(
+        r#"new revGenesis(`rho:rev:genesis`), ret in {{ revGenesis!("bonds", [("{pk}".hexToBytes(), 42)], *ret) }}"#
+    );
+    let genesis = json!({
+        "blockInfo": {"blockHash":"native","blockNumber":0,"version":7,"timestamp":1,
+                      "deployCount":2,"bonds":[{"validator":pk,"stake":"42"}]},
+        "deploys": [wallets, {"sig":"bonds","term":bonds}],
+    });
+    let mut invalid = genesis.clone();
+    invalid["blockInfo"]["parentsHashList"] = json!(["parent"]);
+    ensure!(store.index_block(&invalid, None, &allowed).await.is_err());
+    invalid = genesis.clone();
+    invalid["deploys"][0]["term"] = mint(&format!(r#"("{address}", {MAX_UINT}n)"#))["term"].clone();
+    ensure!(store.index_block(&invalid, None, &allowed).await.is_err());
+    ensure!(store.index_block(&genesis, None, &allowed).await?.transfers == 2);
+    let snapshot = "SELECT t.id,t.amount_dust::text,trim_scale(t.amount_asi)::text
+        FROM transfers t JOIN balance_states b ON b.address=t.to_address AND b.block_hash=t.block_hash
+        WHERE t.status='genesis_mint' AND t.token_decimals=18 AND b.unbonded_balance_dust=t.amount_dust";
+    let original: (i64, String, String) = sqlx::query_as(snapshot).fetch_one(pool).await?;
+    ensure!(original.1 == "100000000000000000001" && original.2 == "100.000000000000000001");
+    let mut forged = genesis.clone();
+    forged["deploys"][0]["term"] = mint(&format!(r#"("{address}", 1)"#))["term"].clone();
+    ensure!(store.repair_block(&forged, None, &allowed).await.is_err());
+    forged = genesis.clone();
+    forged["blockInfo"]["bonds"][0]["stake"] = json!("99");
+    ensure!(store.repair_block(&forged, None, &allowed).await.is_err());
+    forged = genesis.clone();
+    forged["blockInfo"]["version"] = json!(1);
+    ensure!(store.repair_block(&forged, None, &allowed).await.is_err());
+    forged = genesis.clone();
+    forged["deploys"].as_array_mut().unwrap().remove(0);
+    forged["blockInfo"]["deployCount"] = json!(1);
+    ensure!(store.repair_block(&forged, None, &allowed).await.is_err());
+    ensure!(
+        sqlx::query_as::<_, (i64, String, String)>(snapshot)
+            .fetch_one(pool)
+            .await?
+            == original
+    );
+    // Reproduce a database that originally indexed only the genesis bonds.
+    sqlx::raw_sql(
+        "DELETE FROM transfers WHERE status='genesis_mint';
+         DELETE FROM deployments WHERE deployment_type='genesis_mint';
+         DELETE FROM balance_states WHERE unbonded_balance_dust>0;",
+    )
+    .execute(pool)
+    .await?;
+    store.repair_block(&genesis, None, &allowed).await?;
+    let restored: (i64, String, String) = sqlx::query_as(snapshot).fetch_one(pool).await?;
+    ensure!(restored.1 == original.1 && restored.2 == original.2);
+    for _ in 0..2 {
+        store.repair_block(&genesis, None, &allowed).await?;
+        let after: (i64, String, String) = sqlx::query_as(snapshot).fetch_one(pool).await?;
+        ensure!(after == restored);
+        let counts: (i64, i64) = sqlx::query_as(
+            "SELECT count(*), count(*) FILTER(WHERE status='genesis_bond' AND amount_dust=42) FROM transfers"
+        ).fetch_one(pool).await?;
+        ensure!(counts == (2, 1));
+    }
+    Ok(())
 }

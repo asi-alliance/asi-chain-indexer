@@ -362,7 +362,7 @@ impl Store {
                 timestamp,
                 self.decimals,
                 deploys,
-                items(info, "bonds")?,
+                info,
                 false,
             )
             .await?

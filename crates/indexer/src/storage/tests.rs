@@ -133,6 +133,12 @@ async fn postgres_atomicity_and_dag() -> Result<()> {
     with_database(exercise).await
 }
 
+#[tokio::test]
+#[ignore = "requires INDEXER_STORAGE_TEST_ADMIN_URL for a local PostgreSQL role with CREATEDB"]
+async fn postgres_native_genesis() -> Result<()> {
+    with_database(genesis::check_native_genesis).await
+}
+
 async fn with_database(test: impl AsyncFnOnce(&PgPool) -> Result<()>) -> Result<()> {
     static NEXT_TEST_DB: AtomicU64 = AtomicU64::new(0);
     let url = std::env::var("INDEXER_STORAGE_TEST_ADMIN_URL")?;
