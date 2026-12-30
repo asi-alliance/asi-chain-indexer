@@ -311,6 +311,14 @@ disabled.
 | Hasura | v2.51.4, with `HASURA_GRAPHQL_STRINGIFY_NUMERIC_TYPES=true` |
 | Node API | Read-only gRPC and HTTP |
 
+After a negative finality result or a failed block read, the indexer can check
+for a readable body with `GET /api/block/{hash}/availability`. A successful
+probe returns JSON `true` regardless of finality. Only HTTP 404 with
+`endpoint_not_found` triggers a single legacy `GET /api/block/{hash}` within
+the same timeout. A `block_not_found` response means the block is unknown.
+The indexer checks support on each call, so observer upgrades and rollbacks
+need no indexer restart.
+
 Monetary values stay exact: raw amounts are `uint256`-bounded and stored as
 `NUMERIC`, with per-row token precision preserved. The service never signs,
 funds, transfers or mutates node state.
