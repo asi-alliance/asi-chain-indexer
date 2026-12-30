@@ -463,18 +463,24 @@ impl NodeClient {
             .precision
             .get()
             .context("native token precision has not been verified")?;
-        let response = self
-            .http
-            .get(self.url(&["api", "balance", address]))
-            .timeout(self.short_timeout())
-            .send()
-            .await?;
-        ensure!(
-            response.status().as_u16() == 200,
-            "observer balance failed (HTTP {})",
-            response.status()
-        );
-        let data: Value = response.json().await?;
+        let data: Value = if self.rpc.profile == Profile::CaCanary {
+            tokio::time::timeout(self.short_timeout(), self.canary_balance(address))
+                .await
+                .context("native balance deadline exceeded")??
+        } else {
+            let response = self
+                .http
+                .get(self.url(&["api", "balance", address]))
+                .timeout(self.short_timeout())
+                .send()
+                .await?;
+            ensure!(
+                response.status().as_u16() == 200,
+                "observer balance failed (HTTP {})",
+                response.status()
+            );
+            response.json().await?
+        };
         ensure!(
             data["address"].as_str() == Some(address),
             "observer returned a different address"
@@ -492,6 +498,37 @@ impl NodeClient {
         Ok(
             json!({"address":address,"balance":balance,"token_decimals":decimals,"block_hash":hash,"block_number":height}),
         )
+    }
+
+    async fn canary_balance(&self, address: &str) -> Result<Value> {
+        ensure!(
+            crate::storage::valid_vault_address(address),
+            "invalid wallet address"
+        );
+        let block = self.last_finalized_block().await?;
+        let hash = block["blockHash"]
+            .as_str()
+            .filter(|h| valid_hash(h))
+            .context("missing finalized hash")?;
+        let height = block["blockNumber"]
+            .as_i64()
+            .filter(|h| *h >= 0)
+            .context("missing finalized height")?;
+        // Only a checksum-validated base58 address can enter this fixed read.
+        let term = format!(
+            r#"new wallet(`rho:rev:wallet`), ret in {{ wallet!("balance", "{address}", *ret) }}"#
+        );
+        let reply: Value = self
+            .http
+            .post(self.url(&["api", "explore-deploy-by-block-hash"]))
+            .json(&json!({"term":term,"blockHash":hash,"usePreStateHash":false}))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let balance = wallet_balance(&reply, hash, height)?;
+        Ok(json!({"address":address,"balance":balance,"blockHash":hash,"blockNumber":height}))
     }
 
     pub async fn pending_deploys(
@@ -646,6 +683,40 @@ fn canary_validators(data: &Value) -> Result<Vec<Value>> {
             validator(key, &bond["ExprBigInt"]["data"])
         })
         .collect()
+}
+
+fn wallet_balance(reply: &Value, hash: &str, height: i64) -> Result<String> {
+    let block = reply["block"].get("blockInfo").unwrap_or(&reply["block"]);
+    ensure!(
+        block["blockHash"] == hash && block["blockNumber"].as_i64() == Some(height),
+        "wallet response differs from finalized block"
+    );
+    let [result] = reply["expr"]
+        .as_array()
+        .context("missing wallet response")?
+        .as_slice()
+    else {
+        bail!("expected a single wallet response")
+    };
+    let [flag, amount] = result["ExprTuple"]["data"]
+        .as_array()
+        .context("missing wallet tuple")?
+        .as_slice()
+    else {
+        bail!("invalid wallet tuple")
+    };
+    ensure!(flag["ExprBool"]["data"] == true, "wallet balance refused");
+    let value = match (amount.get("ExprInt"), amount.get("ExprBigInt")) {
+        (Some(v), None) | (None, Some(v)) => &v["data"],
+        _ => bail!("expected a single wallet amount"),
+    };
+    let raw = match value {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        _ => bail!("invalid wallet amount"),
+    };
+    amount_number(&raw)?;
+    Ok(raw)
 }
 
 fn valid_hash(s: &str) -> bool {

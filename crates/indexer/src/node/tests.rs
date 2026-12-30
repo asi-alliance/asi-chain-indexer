@@ -7,6 +7,38 @@ use tokio::net::TcpListener;
 
 const MAX: &str = "115792089237316195423570985008687907853269984665640564039457584007913129639935";
 
+#[test]
+fn native_balance_requires_a_successful_reply_at_the_finalized_block() -> Result<()> {
+    let hash = "ab".repeat(32);
+    let reply = |amount: Value| {
+        json!({
+            "block":{"blockHash":hash,"blockNumber":7},
+            "expr":[{"ExprTuple":{"data":[{"ExprBool":{"data":true}},amount]}}]
+        })
+    };
+    let mut data = reply(json!({"ExprBigInt":{"data":MAX}}));
+    assert_eq!(wallet_balance(&data, &hash, 7)?, MAX);
+    assert!(wallet_balance(&data, &"cc".repeat(32), 7).is_err());
+    assert!(wallet_balance(&data, &hash, 8).is_err());
+    data["expr"][0]["ExprTuple"]["data"][0]["ExprBool"]["data"] = json!(false);
+    assert!(wallet_balance(&data, &hash, 7).is_err());
+    let mut zero = reply(json!({"ExprInt":{"data":0}}));
+    zero["block"] = json!({"blockInfo":zero["block"]});
+    assert_eq!(wallet_balance(&zero, &hash, 7)?, "0");
+    for bad in [
+        json!({"ExprBigInt":{"data":format!("{MAX}0")}}),
+        json!({"ExprInt":{"data":-1}}),
+        json!({"ExprString":{"data":"refused"}}),
+        json!({"ExprInt":{"data":1},"ExprBigInt":{"data":"2"}}),
+    ] {
+        assert!(wallet_balance(&reply(bad), &hash, 7).is_err());
+    }
+    let mut multiple = reply(json!({"ExprInt":{"data":"1"}}));
+    multiple["expr"] = json!([multiple["expr"][0], multiple["expr"][0]]);
+    assert!(wallet_balance(&multiple, &hash, 7).is_err());
+    Ok(())
+}
+
 fn message(profile: Profile, name: &str, fields: &[(&str, Wire)]) -> DynamicMessage {
     let desc = profile.pool().get_message_by_name(name).unwrap();
     let mut m = DynamicMessage::new(desc);

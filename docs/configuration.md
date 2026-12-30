@@ -31,6 +31,12 @@ API. Apply all standard [migrations](../migrations/README.md) for this binary.
 
 ## Protocol 7 setup and upgrades
 
+With `ca-canary`, `GET /api/address/{address}` reads the native wallet at
+the Observer's last finalized block. The Indexer checks the returned hash,
+height and success flag and returns the atomic amount as a decimal string.
+This read works with transfer extraction disabled. The balance can change
+even when indexed transfer history is incomplete.
+
 The default `uint256` wire profile cannot interpret Protocol 7 wallet calls.
 The writer checks the stored tip at startup and rejects Protocol 7 blocks
 under any other profile than `ca-canary` during indexing, repair and queued
