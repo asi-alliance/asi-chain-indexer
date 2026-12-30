@@ -209,19 +209,18 @@ fn missing_entries_preserve_negative_floor_but_require_height_and_hash() {
 }
 
 async fn http_mock(router: Router) -> (NodeClient, tokio::task::JoinHandle<()>) {
+    http_mock_with_timeout(router, Duration::from_secs(2)).await
+}
+
+async fn http_mock_with_timeout(
+    router: Router,
+    timeout: Duration,
+) -> (NodeClient, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     (
-        NodeClient::new(
-            "127.0.0.1",
-            port,
-            port,
-            "classic",
-            Duration::from_secs(2),
-            1024 * 1024,
-        )
-        .unwrap(),
+        NodeClient::new("127.0.0.1", port, port, "classic", timeout, 1024 * 1024).unwrap(),
         task,
     )
 }
@@ -375,6 +374,45 @@ async fn legacy_block_fallback_tracks_observer_upgrades_and_rollbacks() {
         assert_eq!(reads.load(Ordering::Relaxed), 2);
         server.abort();
     }
+}
+
+#[tokio::test]
+async fn availability_probe_and_legacy_fallback_share_one_deadline() {
+    // Each response fits the timeout alone. A fresh timeout for the fallback
+    // would let the full block read succeed.
+    const DELAY: Duration = Duration::from_millis(400);
+    const TIMEOUT: Duration = Duration::from_millis(600);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counter = reads.clone();
+    let router = Router::new()
+        .route(
+            "/api/block/{hash}/availability",
+            get(|| async {
+                tokio::time::sleep(DELAY).await;
+                (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({"error":"endpoint_not_found"})),
+                )
+            }),
+        )
+        .route(
+            "/api/block/{hash}",
+            get(move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+                async {
+                    tokio::time::sleep(DELAY).await;
+                    Json(json!({"blockInfo": {}}))
+                }
+            }),
+        );
+    let (client, server) = http_mock_with_timeout(router, TIMEOUT).await;
+    let error = client
+        .block_availability(&"f".repeat(64))
+        .await
+        .unwrap_err();
+    assert_eq!(reads.load(Ordering::Relaxed), 1, "fallback must start");
+    assert!(error.is::<tokio::time::error::Elapsed>(), "{error:#}");
+    server.abort();
 }
 
 #[tokio::test]
