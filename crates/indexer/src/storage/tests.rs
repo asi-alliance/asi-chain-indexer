@@ -4,6 +4,7 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod deployment_counts;
 mod queue;
 mod replay;
 
@@ -93,9 +94,29 @@ async fn with_database(test: impl AsyncFnOnce(&PgPool) -> Result<()>) -> Result<
         }
     }
 }
+
+async fn serve_api(
+    pool: &PgPool,
+    diagnostics: Option<crate::pending::Diagnostics>,
+) -> Result<(String, tokio::task::AbortHandle)> {
+    use crate::{api, config::Config, node::NodeClient};
+    use std::time::Duration;
+
+    let app = api::router(
+        pool.clone(),
+        NodeClient::new("127.0.0.1", 1, 1, "classic", Duration::from_secs(1), 1024)?,
+        Arc::new(Metrics::default()),
+        &Config::from_env()?,
+        diagnostics,
+    )?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}/api", listener.local_addr()?);
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    Ok((base, server.abort_handle()))
+}
+
 async fn check_pending_height(store: &Store) -> Result<()> {
-    use crate::{api, config::Config, metrics::Metrics, node::NodeClient, pending};
-    use std::{sync::Arc, time::Duration};
+    use crate::pending;
 
     // Both signatures are still in the buffer, but "same" was already indexed.
     let data = json!({"totalAvailable":2, "deploys":[
@@ -109,16 +130,8 @@ async fn check_pending_height(store: &Store) -> Result<()> {
         .await?;
     let diagnostics = pending::Diagnostics::default();
     diagnostics.publish(Some(poll.view));
-    let app = api::router(
-        store.pool.clone(),
-        NodeClient::new("127.0.0.1", 1, 1, "classic", Duration::from_secs(1), 1024)?,
-        Arc::new(Metrics::default()),
-        &Config::from_env()?,
-        Some(diagnostics),
-    )?;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let base = format!("http://{}/api/pending-deploys", listener.local_addr()?);
-    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let (base, server) = serve_api(&store.pool, Some(diagnostics)).await?;
+    let base = format!("{base}/pending-deploys");
     let http = reqwest::Client::builder().no_proxy().build()?;
     let included = http.get(format!("{base}/same/height")).send().await?;
     let absent = http.get(format!("{base}/cd/height")).send().await?;
