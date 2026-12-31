@@ -278,7 +278,11 @@ the Rust runner without replaying SQL. See [migrations](migrations/README.md).
 ## Metrics
 
 The `metrics-cron` service refreshes the statistics rollups at startup and every
-three minutes. `network_metrics_buckets` covers thirty days by default and is
+three minutes. It also saves the [four transaction tab totals](migrations/README.md#transaction-tab-totals)
+in one `indexer_state` row for Explorer. Existing installations need the updated
+`scripts/refresh-network-metrics-once.sh` in the cron container.
+
+`network_metrics_buckets` covers thirty days by default and is
 the fast path for the Explorer's statistics query; an empty table falls back to
 a slower raw aggregation. See [migrations](migrations/README.md#network-metrics-rollup)
 for the refresh model and timeouts. After upgrading to the metrics refresh fix,
