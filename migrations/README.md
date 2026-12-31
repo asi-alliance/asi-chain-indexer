@@ -13,6 +13,7 @@ migrate` command.
 | `20261215010000_fix_network_metrics_tail.sql` | Recomputes the rollup from the first surviving bucket in the lookback through the trailing bucket. |
 | `20261226222400_restore_network_metrics_lookback.sql` | Restores missing buckets throughout the lookback while preserving the existing grid. |
 | `20261227010000_transfer_replay_jobs.sql` | Adds durable jobs and marks pre-existing history as unverified. |
+| `20261230160800_fix_block_deployment_counts.sql` | Repairs block deployment counts and keeps them current when a deploy moves to another hash. |
 | `<timestamp>_<description>.sql` | Future forward-only revisions, applied in version order. |
 
 The replay migration does not reconstruct jobs from current deployment owners.
@@ -93,8 +94,8 @@ ownership of future migrations to the Rust runner:
    with the embedded baseline profile. A mismatch lists the affected objects and
    records nothing.
 3. Run `asi-chain-indexer migrate upgrade` to apply the forward revisions through
-   the transfer replay migration.
-4. Run `asi-chain-indexer migrate status` and confirm `current: 20261227010000`
+   the [block deployment count repair](#block-deployment-counts).
+4. Run `asi-chain-indexer migrate status` and confirm `current: 20261230160800`
    with no pending versions.
 5. Start the Rust writer. The existing `alembic_version` table may stay; it is
    ignored by the catalog comparison and never modified.
@@ -106,6 +107,42 @@ never run a bare `alembic stamp` on a database that the Rust runner tracks.
 `baseline` accepts only the exact baseline schema. It cannot adopt a database
 that already contains later revisions from another tool; those databases must be
 recreated or upgraded by their owning tool first.
+
+## Block deployment counts
+
+The [read API](../README.md#block-deployment-counts) counts current assignments
+by full block hash. Before revision `20261230160800`, a deployment upsert could
+change the hash without updating either count.
+
+On a tracked database, back up the database and stop writers. Run this
+read-only check before and after `asi-chain-indexer migrate upgrade` with the
+same bounds. Choose a small height range that includes the affected blocks.
+
+```sql
+BEGIN READ ONLY;
+SET LOCAL statement_timeout = '10s';
+SELECT b.block_number, b.block_hash, b.deployment_count,
+       count(d.deploy_id) AS assigned_rows
+FROM public.blocks b
+LEFT JOIN public.deployments d ON d.block_hash = b.block_hash
+WHERE b.block_number BETWEEN 310253 AND 310452
+GROUP BY b.block_number, b.block_hash, b.deployment_count
+HAVING b.deployment_count IS DISTINCT FROM count(d.deploy_id)
+ORDER BY b.block_number, b.block_hash
+LIMIT 50;
+COMMIT;
+```
+
+The migration checks all blocks and assignments for mismatches.
+It updates only incorrect counts, including nulls and blocks that lost their
+last deployment. The trigger change and repair commit together. Both tables
+are locked against writes for the duration of the transaction. Ordinary reads
+can continue and see the repair on a new snapshot after commit.
+
+Confirm `migrate status` reports no pending migrations and the check returns
+no rows in the selected range before restarting the writer. If the migration
+times out, it rolls back. Check for active writers and allow enough time for
+the full scan with `MIGRATION_STATEMENT_TIMEOUT_SECONDS` before retrying.
 
 ## Network metrics rollup
 

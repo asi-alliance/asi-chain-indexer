@@ -200,6 +200,22 @@ Migration commands also read `MIGRATION_STATEMENT_TIMEOUT_SECONDS` (default
 Pages use `page` (from 1) and `limit` (maximum 100). Amounts and integers above
 JavaScript's safe range are serialized as strings.
 
+### Block deployment counts
+
+In the block list, search results, block detail and Hasura `blocks` queries,
+`deployment_count` counts the rows in `deployments` currently assigned to that
+exact `block_hash`. Each `deploy_id` has one row. When the writer assigns that
+row to another block, the old count decreases and the new count increases,
+even between siblings at the same height. Assigning the same hash again
+leaves the count unchanged. Historical inclusions are outside this count.
+
+`GET /api/deployments/{id}` returns the current assignment.
+`GET /api/blocks/{height}` selects the first hash in ascending order at that
+height and returns the matching `deployments` array. Use the full hash when
+comparing siblings. Separate requests can observe different commits.
+See the [upgrade and consistency check](migrations/README.md#block-deployment-counts)
+for existing databases.
+
 ### Unverified transfers
 
 When `ENABLE_ASI_TRANSFER_EXTRACTION=false`, the writer does not fetch or decode

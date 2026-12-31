@@ -82,7 +82,7 @@ jobs:
             "$INDEXER_IMAGE" migrate upgrade
           docker run --rm --network host -e "DATABASE_URL=$database_url" \
             "$INDEXER_IMAGE" migrate status | tee status.txt
-          grep -q '^current: 20261227010000$' status.txt
+          grep -q '^current: 20261230160800$' status.txt
           test "$(docker exec schema-db psql -U postgres -tAc \
             "SELECT to_regclass('public.network_peak_tps_view') IS NOT NULL")" = "t"
           set +e
@@ -140,3 +140,17 @@ jobs:
           docker compose -f docker-compose.yml -f docker-compose.hasura.yml up -d --no-build hasura
           bash scripts/full-init-hasura.sh
           bash scripts/full-init-hasura.sh
+      - name: Compare public GraphQL counts and assignments after a sibling move
+        run: |
+          docker compose exec -T postgres psql -U indexer -d asichain -v ON_ERROR_STOP=1 <<'SQL'
+          INSERT INTO blocks (block_hash, block_number, timestamp, proposer, finalization_status)
+          VALUES ('a', 1, 1000, 'validator', 'finalized'), ('b', 1, 1001, 'validator', 'finalized');
+          INSERT INTO deployments (deploy_id, block_hash, block_number, deployer, deployer_address, term, timestamp, sig)
+          VALUES ('shared', 'a', 1, 'sender', 'address', 'Nil', 1000, 'shared');
+          UPDATE deployments SET block_hash = 'b' WHERE deploy_id = 'shared';
+          SQL
+          curl -fsS --max-time 10 http://127.0.0.1:8080/v1/graphql -H 'Content-Type: application/json' \
+            -d '{"query":"{ blocks(order_by: {block_hash: asc}) { block_hash deployment_count deployments { deploy_id } } }"}' |
+            jq -e '.errors == null and
+              ([.data.blocks[] | [.block_hash, (.deployment_count | tonumber), [.deployments[].deploy_id]]]
+                == [["a", 0, []], ["b", 1, ["shared"]]])'

@@ -33,6 +33,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Block deployment counts follow the current owner of each deploy ID when
+  the writer moves it between hashes, including same-height siblings.
+  Run [`migrate upgrade`](migrations/README.md#block-deployment-counts) before
+  startup to repair existing counts and update the trigger.
 - Indexing and transfer repair decode replay reports before taking the block
   write connection or advisory lock. The `write` stage now excludes decoding.
 - `refresh_network_metrics_buckets()` recomputes every bucket in the configured

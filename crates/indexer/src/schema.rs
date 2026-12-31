@@ -93,6 +93,7 @@ WITH relations(name, kind) AS (
     UNION ALL SELECT unnest(ARRAY['native_transfer_lifecycle','block_heights_view','network_peak_tps_view']), 'view'
 ), columns(rel, col, typ) AS (
     VALUES ('blocks','token_decimals','integer'), ('blocks','block_size','bigint'),
+        ('blocks','deployment_count','integer'),
         ('transfer_replay_jobs','block_hash','text'), ('transfer_replay_jobs','block_number','bigint'),
         ('transfer_replay_jobs','deploys','jsonb'), ('transfer_replay_jobs','state','text'),
         ('transfer_replay_jobs','attempts','integer'), ('transfer_replay_jobs','failure','text'),
@@ -141,6 +142,16 @@ WITH relations(name, kind) AS (
         OR p.prorettype IS DISTINCT FROM to_regtype(e.result)
         OR p.proretset IS DISTINCT FROM e.returns_set OR p.provolatile::text IS DISTINCT FROM e.volatility
         OR p.pronargdefaults IS DISTINCT FROM 2
+    UNION ALL
+    SELECT 'trigger public.deployments.update_deployment_count (including block_hash updates)' WHERE NOT EXISTS (
+        SELECT FROM pg_catalog.pg_trigger t
+        JOIN pg_catalog.pg_attribute a ON a.attrelid=t.tgrelid AND a.attname='block_hash'
+        WHERE t.tgrelid=to_regclass('public.deployments') AND t.tgname='update_deployment_count'
+          AND t.tgfoid=to_regprocedure('public.update_block_deployment_count()')
+          AND t.tgenabled IN ('O','A')
+          AND t.tgtype=29 -- AFTER ROW (1) on INSERT (4), DELETE (8) and UPDATE (16)
+          AND (t.tgattr=''::int2vector OR a.attnum=ANY(t.tgattr))
+    )
     UNION ALL
     SELECT 'unique key on public.network_tps_seconds(second_start)' WHERE NOT EXISTS (
         SELECT FROM pg_catalog.pg_index i JOIN pg_catalog.pg_attribute a
@@ -212,6 +223,7 @@ pub(crate) mod tests {
             LANGUAGE sql STABLE AS 'SELECT 0::bigint';
             ALTER TABLE public.network_tps_seconds RENAME deployments_count TO old_count;
             ALTER TABLE public.network_tps_seconds DROP CONSTRAINT network_tps_seconds_pkey;
+            ALTER TABLE public.deployments DISABLE TRIGGER update_deployment_count;
             ALTER TABLE public.pending_deploys ALTER COLUMN phlo_price TYPE numeric(20,0);",
         )
         .execute(&mut *tx)
@@ -221,6 +233,7 @@ pub(crate) mod tests {
             "public.get_peak_tps(integer,integer)",
             "public.network_tps_seconds.deployments_count",
             "unique key on public.network_tps_seconds(second_start)",
+            "public.deployments.update_deployment_count",
             "public.pending_deploys.phlo_price",
         ] {
             ensure!(
