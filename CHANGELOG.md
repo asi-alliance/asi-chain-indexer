@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `metrics-cron` saves exact transaction tab totals in one
+  [snapshot](migrations/README.md#transaction-tab-totals) for Explorer.
 - Optional durable native transfer replay with bounded workers and retained
   response bytes, per-block recovery, separate coverage in `/status` and
   Prometheus metrics, and `requeue-transfer BLOCK_HASH` for stopped jobs.

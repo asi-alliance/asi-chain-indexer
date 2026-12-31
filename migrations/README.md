@@ -147,12 +147,13 @@ the full scan with `MIGRATION_STATEMENT_TIMEOUT_SECONDS` before retrying.
 ## Network metrics rollup
 
 `metrics-cron` runs `scripts/refresh-network-metrics-once.sh` once at container
-start and every three minutes. It refreshes:
+start and every three minutes. It refreshes three sets of data.
 
 - `network_metrics_buckets` for the last `LOOKBACK_HOURS` (default 720, thirty
-  days) with `BUCKET_SECONDS=300`;
+  days) with `BUCKET_SECONDS=300`
 - `network_tps_seconds` with `TPS_LOOKBACK_HOURS=720` and a ten-minute rebuild
-  overlap.
+  overlap
+- [Transaction tab totals](#transaction-tab-totals) across all indexed history
 
 The statistics query is fast only when `network_metrics_buckets` is populated.
 The baseline function used a `to_timestamp(timestamp / 1000)` join that could
@@ -171,6 +172,31 @@ The script uses a lock directory, `PGCONNECT_TIMEOUT=5` and an optional
 touching the database. If the rollup fails or is empty, the Explorer has no
 fresh data; check `docker compose logs metrics-cron` before investigating the
 statistics query.
+
+### Transaction tab totals
+
+The last step of `scripts/refresh-network-metrics-once.sh` counts all four
+unfiltered Explorer tabs in one PostgreSQL statement. It upserts a single
+`indexer_state` row with key `transaction_counts_v1`. Its `value` is JSON text.
+
+| Field | Meaning |
+| --- | --- |
+| `as_of_ms` | Start of the count query in Unix milliseconds |
+| `deployments` | All deployment rows |
+| `contracts` | Deployments with `deployment_type = 'smart_contract'` |
+| `other` | Deployments with a non-null type other than `smart_contract` and no transfer with the same deploy ID |
+| `transfers` | All transfer rows, including unverified events and multiple events per deploy |
+
+These are independent counts. A contract may also have transfers. Each refresh
+includes deletions, reclassifications and late transfers. A failed statement
+leaves the previous snapshot in place and the script reports failure. The
+other two rollups commit independently.
+
+Update the script mounted in `metrics-cron` to enable this on an existing
+database. No migration or writer restart is required. If the Hasura role
+filters state keys, allow only this additional key for the snapshot. Consumers
+can use the original aggregates when the row is absent or stale. Search
+filters still require their own aggregates.
 
 ### Rebuilding existing buckets
 
