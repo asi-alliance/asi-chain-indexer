@@ -19,6 +19,29 @@ async fn check_counts(db: &mut PgConnection, expected: &[(&str, i32)]) -> Result
     Ok(())
 }
 
+// The writer skips known blocks. Exercise the trigger on those blocks inside
+// the caller's transaction without re-encoding a protocol-specific deploy.
+async fn reassign_shared(db: &mut PgConnection, hash: &str) -> Result<()> {
+    let result = sqlx::query(
+        "INSERT INTO deployments (deploy_id, block_hash, block_number, deployer,
+                                  deployer_address, term, timestamp, sig)
+         SELECT d.deploy_id, b.block_hash, b.block_number, d.deployer,
+                d.deployer_address, d.term, d.timestamp, d.sig
+         FROM deployments d JOIN blocks b ON b.block_hash = $1
+         WHERE d.deploy_id = 'shared'
+         ON CONFLICT (deploy_id) DO UPDATE SET
+             block_hash = EXCLUDED.block_hash, block_number = EXCLUDED.block_number",
+    )
+    .bind(hash)
+    .execute(db)
+    .await?;
+    ensure!(
+        result.rows_affected() == 1,
+        "missing deploy or block {hash}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires a local PostgreSQL role with CREATEDB"]
 async fn deployment_counts_follow_the_writer_and_rollback() -> Result<()> {
@@ -35,19 +58,18 @@ async fn deployment_counts_follow_the_writer_and_rollback() -> Result<()> {
         store.index_block(&b, None, &allowed).await?;
         check_counts(&mut db, &[("a", 0), ("b", 2)]).await?;
         ensure!(!store.index_block(&b, None, &allowed).await?.inserted);
-        // Known blocks skip the upsert, so exercise its same-owner path directly too.
-        store_deploys(&mut db, "b", 1, 1001, items(&b, "deploys")?).await?;
+        reassign_shared(&mut db, "b").await?;
         check_counts(&mut db, &[("a", 0), ("b", 2)]).await?;
         store.index_block(&c, None, &allowed).await?;
         let committed = [("a", 0), ("b", 1), ("c", 1)];
         check_counts(&mut db, &committed).await?;
 
         let mut tx = db.begin().await?;
-        store_deploys(&mut tx, "a", 1, 1001, items(&a, "deploys")?).await?;
+        reassign_shared(&mut tx, "a").await?;
         check_counts(&mut tx, &[("a", 1), ("b", 1), ("c", 0)]).await?;
 
         // HTTP reads on a separate connection must still see the committed owner.
-        let (base, server) = serve_api(pool, None).await?;
+        let (base, server) = serve_api(&store, None).await?;
         let client = reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(5))
@@ -137,7 +159,7 @@ async fn upgrade_repairs_deployment_counts_with_an_active_reader() -> Result<()>
         ensure!(drift(&mut db).await?.is_empty());
         crate::schema::validate(&mut db).await?;
         check_counts(&mut db, &[("a", 0), ("b", 1), ("c", 0)]).await?;
-        store_deploys(&mut db, "c", 2, 1002, &[deploy("shared")]).await?;
+        reassign_shared(&mut db, "c").await?;
         check_counts(&mut db, &[("a", 0), ("b", 0), ("c", 1)]).await
     })
     .await
