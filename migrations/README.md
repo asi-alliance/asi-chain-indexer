@@ -13,6 +13,7 @@ migrate` command.
 | `20261215010000_fix_network_metrics_tail.sql` | Recomputes the rollup from the first surviving bucket in the lookback through the trailing bucket. |
 | `20261226222400_restore_network_metrics_lookback.sql` | Restores missing buckets throughout the lookback while preserving the existing grid. |
 | `20261227010000_transfer_replay_jobs.sql` | Adds durable jobs and marks pre-existing history as unverified. |
+| `20261230160800_fix_block_deployment_counts.sql` | Repairs block deployment counts and keeps them current when a deploy moves to another hash. |
 | `<timestamp>_<description>.sql` | Future forward-only revisions, applied in version order. |
 
 The replay migration does not reconstruct jobs from current deployment owners.
@@ -93,8 +94,8 @@ ownership of future migrations to the Rust runner:
    with the embedded baseline profile. A mismatch lists the affected objects and
    records nothing.
 3. Run `asi-chain-indexer migrate upgrade` to apply the forward revisions through
-   the transfer replay migration.
-4. Run `asi-chain-indexer migrate status` and confirm `current: 20261227010000`
+   the [block deployment count repair](#block-deployment-counts).
+4. Run `asi-chain-indexer migrate status` and confirm `current: 20261230160800`
    with no pending versions.
 5. Start the Rust writer. The existing `alembic_version` table may stay; it is
    ignored by the catalog comparison and never modified.
@@ -107,15 +108,52 @@ never run a bare `alembic stamp` on a database that the Rust runner tracks.
 that already contains later revisions from another tool; those databases must be
 recreated or upgraded by their owning tool first.
 
+## Block deployment counts
+
+The [read API](../README.md#block-deployment-counts) counts current assignments
+by full block hash. Before revision `20261230160800`, a deployment upsert could
+change the hash without updating either count.
+
+On a tracked database, back up the database and stop writers. Run this
+read-only check before and after `asi-chain-indexer migrate upgrade` with the
+same bounds. Choose a small height range that includes the affected blocks.
+
+```sql
+BEGIN READ ONLY;
+SET LOCAL statement_timeout = '10s';
+SELECT b.block_number, b.block_hash, b.deployment_count,
+       count(d.deploy_id) AS assigned_rows
+FROM public.blocks b
+LEFT JOIN public.deployments d ON d.block_hash = b.block_hash
+WHERE b.block_number BETWEEN 310253 AND 310452
+GROUP BY b.block_number, b.block_hash, b.deployment_count
+HAVING b.deployment_count IS DISTINCT FROM count(d.deploy_id)
+ORDER BY b.block_number, b.block_hash
+LIMIT 50;
+COMMIT;
+```
+
+The migration checks all blocks and assignments for mismatches.
+It updates only incorrect counts, including nulls and blocks that lost their
+last deployment. The trigger change and repair commit together. Both tables
+are locked against writes for the duration of the transaction. Ordinary reads
+can continue and see the repair on a new snapshot after commit.
+
+Confirm `migrate status` reports no pending migrations and the check returns
+no rows in the selected range before restarting the writer. If the migration
+times out, it rolls back. Check for active writers and allow enough time for
+the full scan with `MIGRATION_STATEMENT_TIMEOUT_SECONDS` before retrying.
+
 ## Network metrics rollup
 
 `metrics-cron` runs `scripts/refresh-network-metrics-once.sh` once at container
-start and every three minutes. It refreshes:
+start and every three minutes. It refreshes three sets of data.
 
 - `network_metrics_buckets` for the last `LOOKBACK_HOURS` (default 720, thirty
-  days) with `BUCKET_SECONDS=300`;
+  days) with `BUCKET_SECONDS=300`
 - `network_tps_seconds` with `TPS_LOOKBACK_HOURS=720` and a ten-minute rebuild
-  overlap.
+  overlap
+- [Transaction tab totals](#transaction-tab-totals) across all indexed history
 
 The statistics query is fast only when `network_metrics_buckets` is populated.
 The baseline function used a `to_timestamp(timestamp / 1000)` join that could
@@ -134,6 +172,31 @@ The script uses a lock directory, `PGCONNECT_TIMEOUT=5` and an optional
 touching the database. If the rollup fails or is empty, the Explorer has no
 fresh data; check `docker compose logs metrics-cron` before investigating the
 statistics query.
+
+### Transaction tab totals
+
+The last step of `scripts/refresh-network-metrics-once.sh` counts all four
+unfiltered Explorer tabs in one PostgreSQL statement. It upserts a single
+`indexer_state` row with key `transaction_counts_v1`. Its `value` is JSON text.
+
+| Field | Meaning |
+| --- | --- |
+| `as_of_ms` | Start of the count query in Unix milliseconds |
+| `deployments` | All deployment rows |
+| `contracts` | Deployments with `deployment_type = 'smart_contract'` |
+| `other` | Deployments with a non-null type other than `smart_contract` and no transfer with the same deploy ID |
+| `transfers` | All transfer rows, including unverified events and multiple events per deploy |
+
+These are independent counts. A contract may also have transfers. Each refresh
+includes deletions, reclassifications and late transfers. A failed statement
+leaves the previous snapshot in place and the script reports failure. The
+other two rollups commit independently.
+
+Update the script mounted in `metrics-cron` to enable this on an existing
+database. No migration or writer restart is required. If the Hasura role
+filters state keys, allow only this additional key for the snapshot. Consumers
+can use the original aggregates when the row is absent or stale. Search
+filters still require their own aggregates.
 
 ### Rebuilding existing buckets
 

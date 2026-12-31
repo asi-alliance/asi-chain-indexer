@@ -6,13 +6,43 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-31
+
+**Upgrade from v0.2.0:** Back up PostgreSQL and stop writers before running
+[`asi-chain-indexer migrate upgrade`](migrations/README.md#block-deployment-counts).
+Revision `20261230160800` scans the full history and blocks writes to `blocks`
+and `deployments` during the repair. Ordinary reads can continue.
+
+### Added
+
+- [#29](https://github.com/asi-alliance/asi-chain-indexer/pull/29) records all
+  four Explorer transaction tab totals in one [snapshot](migrations/README.md#transaction-tab-totals).
+  The counts are exact as of `as_of_ms`. Update the script mounted in
+  `metrics-cron` to refresh them at startup and every three minutes.
+
+### Fixed
+
+- [#28](https://github.com/asi-alliance/asi-chain-indexer/pull/28) updates both
+  block counts when a deploy moves between hashes, including siblings at the
+  same height. The migration repairs existing mismatches. Finalization and
+  updates to known blocks acquire the height lock before locking block rows
+  to avoid a deadlock during reassignment.
+
+### Performance
+
+- [#24](https://github.com/asi-alliance/asi-chain-indexer/pull/24) checks block
+  availability without fetching the full block. If the observer lacks the
+  endpoint, the Indexer falls back to the original request within the same
+  timeout.
+
+## [0.2.0] - 2026-12-27
+
 ### Added
 
 - Optional durable native transfer replay with bounded workers and retained
   response bytes, per-block recovery, separate coverage in `/status` and
   Prometheus metrics, and `requeue-transfer BLOCK_HASH` for stopped jobs.
   Run `migrate upgrade` before startup. Synchronous replay remains the default.
-
 - Optional pending deploy height diagnostics separate the signed lower bound
   from evidence of a height deferral at each validator holding the deploy.
 - Optional Hasura Compose service and `scripts/full-init-hasura.sh` for
@@ -121,5 +151,7 @@ at `38e6c716dbe240061a214a4497c4bb9ca9f306a2`.
 - Hasura v2.51.4 with numeric stringification enabled; metadata remains in
   `asi-chain-indexer`.
 
-[Unreleased]: https://github.com/asi-alliance/asi-chain-indexer/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/asi-alliance/asi-chain-indexer/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/asi-alliance/asi-chain-indexer/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/asi-alliance/asi-chain-indexer/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/asi-alliance/asi-chain-indexer/releases/tag/v0.1.0

@@ -200,6 +200,22 @@ Migration commands also read `MIGRATION_STATEMENT_TIMEOUT_SECONDS` (default
 Pages use `page` (from 1) and `limit` (maximum 100). Amounts and integers above
 JavaScript's safe range are serialized as strings.
 
+### Block deployment counts
+
+In the block list, search results, block detail and Hasura `blocks` queries,
+`deployment_count` counts the rows in `deployments` currently assigned to that
+exact `block_hash`. Each `deploy_id` has one row. When the writer assigns that
+row to another block, the old count decreases and the new count increases,
+even between siblings at the same height. Assigning the same hash again
+leaves the count unchanged. Historical inclusions are outside this count.
+
+`GET /api/deployments/{id}` returns the current assignment.
+`GET /api/blocks/{height}` selects the first hash in ascending order at that
+height and returns the matching `deployments` array. Use the full hash when
+comparing siblings. Separate requests can observe different commits.
+See the [upgrade and consistency check](migrations/README.md#block-deployment-counts)
+for existing databases.
+
 ### Unverified transfers
 
 When `ENABLE_ASI_TRANSFER_EXTRACTION=false`, the writer does not fetch or decode
@@ -278,7 +294,11 @@ the Rust runner without replaying SQL. See [migrations](migrations/README.md).
 ## Metrics
 
 The `metrics-cron` service refreshes the statistics rollups at startup and every
-three minutes. `network_metrics_buckets` covers thirty days by default and is
+three minutes. It also saves the [four transaction tab totals](migrations/README.md#transaction-tab-totals)
+in one `indexer_state` row for Explorer. Existing installations need the updated
+`scripts/refresh-network-metrics-once.sh` in the cron container.
+
+`network_metrics_buckets` covers thirty days by default and is
 the fast path for the Explorer's statistics query; an empty table falls back to
 a slower raw aggregation. See [migrations](migrations/README.md#network-metrics-rollup)
 for the refresh model and timeouts. After upgrading to the metrics refresh fix,
@@ -310,6 +330,14 @@ disabled.
 | Wire profiles | `uint256` and `classic`, selected at runtime |
 | Hasura | v2.51.4, with `HASURA_GRAPHQL_STRINGIFY_NUMERIC_TYPES=true` |
 | Node API | Read-only gRPC and HTTP |
+
+After a negative finality result or a failed block read, the indexer can check
+for a readable body with `GET /api/block/{hash}/availability`. A successful
+probe returns JSON `true` regardless of finality. Only HTTP 404 with
+`endpoint_not_found` triggers a single legacy `GET /api/block/{hash}` within
+the same timeout. A `block_not_found` response means the block is unknown.
+The indexer checks support on each call, so observer upgrades and rollbacks
+need no indexer restart.
 
 Monetary values stay exact: raw amounts are `uint256`-bounded and stored as
 `NUMERIC`, with per-row token precision preserved. The service never signs,
