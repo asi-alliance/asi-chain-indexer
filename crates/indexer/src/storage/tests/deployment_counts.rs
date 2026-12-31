@@ -42,6 +42,81 @@ async fn reassign_shared(db: &mut PgConnection, hash: &str) -> Result<()> {
     Ok(())
 }
 
+// Inserting the sibling takes the height lock via the blocks trigger. Wait
+// until the other session is blocked on it before moving the deploy out of A.
+async fn reassign_during_finalization(
+    finalize: impl AsyncFnOnce(&Store) -> Result<()>,
+) -> Result<()> {
+    with_database(async |pool| {
+        migrate::migrator().run(pool).await?;
+        let store = Store::new(pool.clone(), 18, 0, Arc::default()).with_transfer_extraction(false);
+        let a = block("a", 1, &[], vec![deploy("shared")]);
+        store.index_block(&a, None, &HashSet::new()).await?;
+
+        let mut tx = pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO blocks (block_hash, block_number, timestamp, proposer, finalization_status)
+             VALUES ('b', 1, 1002, 'validator', 'unfinalized')",
+        )
+        .execute(&mut *tx)
+        .await?;
+        let writer = async {
+            while !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory'
+                 AND NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+            )
+            .fetch_one(&mut *tx)
+            .await?
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            reassign_shared(&mut tx, "b").await?;
+            tx.commit().await?;
+            Ok(())
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::try_join!(finalize(&store), writer)
+        })
+        .await
+        .context("finalization and deployment reassignment did not complete")??;
+
+        let mut db = pool.acquire().await?;
+        check_counts(&mut db, &[("a", 0), ("b", 1)]).await?;
+        let height: (String, i32, i32) = sqlx::query_as(
+            "SELECT b.finalization_status, h.block_count, h.finalized_count
+             FROM blocks b JOIN block_heights h ON h.height = b.block_number
+             WHERE b.block_hash = 'a'",
+        )
+        .fetch_one(&mut *db)
+        .await?;
+        ensure!(height == ("finalized".to_owned(), 2, 1), "{height:?}");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires a local PostgreSQL role with CREATEDB"]
+async fn finality_sweep_waits_for_deployment_reassignment() -> Result<()> {
+    reassign_during_finalization(async |store| {
+        ensure!(store.set_finalized(&["a".to_owned()]).await? == 1);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires a local PostgreSQL role with CREATEDB"]
+async fn known_block_update_waits_for_deployment_reassignment() -> Result<()> {
+    reassign_during_finalization(async |store| {
+        let mut a = block("a", 1, &[], vec![deploy("shared")]);
+        a["blockInfo"]["isFinalized"] = json!(true);
+        ensure!(!store.index_block(&a, None, &HashSet::new()).await?.inserted);
+        Ok(())
+    })
+    .await
+}
+
 #[tokio::test]
 #[ignore = "requires a local PostgreSQL role with CREATEDB"]
 async fn deployment_counts_follow_the_writer_and_rollback() -> Result<()> {

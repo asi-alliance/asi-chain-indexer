@@ -156,6 +156,17 @@ async fn write_state(db: &mut PgConnection, key: &str, value: &str) -> Result<()
         .bind(key).bind(value).execute(db).await?;
     Ok(())
 }
+
+// On insert, refresh_block_height() takes this lock before a deploy can
+// move from an older block. Take it before locking that row too, or the
+// AFTER UPDATE trigger can deadlock with the move.
+async fn lock_block_heights(db: &mut PgConnection) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(982451653)")
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
 impl Store {
     pub fn new(pool: PgPool, decimals: i32, start_height: i64, metrics: Arc<Metrics>) -> Self {
         Self {
@@ -223,8 +234,11 @@ impl Store {
         )
     }
     pub async fn set_finalized(&self, hashes: &[String]) -> Result<u64> {
+        let mut tx = self.pool.begin().await?;
+        lock_block_heights(&mut tx).await?;
         let changed = sqlx::query("UPDATE blocks SET finalization_status='finalized' WHERE block_hash=ANY($1) AND finalization_status='unfinalized'")
-            .bind(hashes).execute(&self.pool).await?;
+            .bind(hashes).execute(&mut *tx).await?;
+        tx.commit().await?;
         Ok(changed.rows_affected())
     }
     pub async fn missing_parents(
@@ -286,6 +300,7 @@ impl Store {
             .fetch_one(&mut *tx)
             .await?
         {
+            lock_block_heights(&mut tx).await?;
             sqlx::query("UPDATE blocks SET finalization_status=CASE WHEN $2 THEN 'finalized' ELSE finalization_status END,block_size=coalesce(block_size,$3) WHERE block_hash=$1 AND (($2 AND finalization_status<>'finalized') OR (block_size IS NULL AND $3 IS NOT NULL))")
                 .bind(hash).bind(finalized).bind(size).execute(&mut *tx).await?;
             tx.commit().await?;
