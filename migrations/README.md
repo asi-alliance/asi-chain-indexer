@@ -153,6 +153,25 @@ does not reduce the work. The existing Hasura limit of 5,000 returned rows
 and the [statement timeout](../docs/configuration.md#hasura-timeouts) still
 apply independently.
 
+For a block detail page, query the existing one-hop relationships directly.
+This avoids a full traversal even when a block has a long history. Each
+list below returns at most 50 edges. Request further pages for wider sets.
+
+```graphql
+query Neighbors($hash: String!) {
+  blocks(where: {block_hash: {_eq: $hash}}) {
+    block_number
+    parent_links(limit: 50, order_by: {parent_index: asc}) {
+      parent_index
+      parent_hash
+    }
+    child_links(limit: 50, order_by: {block_hash: asc}) {
+      block_hash
+    }
+  }
+}
+```
+
 The queue stores one hash, depth and collision link per discovered hash,
 plus the input. A fixed array of 65,536 bucket heads indexes the queue.
 Each hash is expanded once using the existing parent or child lookup key.
@@ -248,9 +267,11 @@ and matching binary together if rollback is necessary.
 
 The writer stores parent edges before inserting a job. Its enqueue trigger
 locks outstanding parents in hash order before the writer locks deployment
-rows. Completing a replay locks its job and rechecks the actual parent jobs.
-Deletion releases each immediate child in the same transaction. A stopped
-parent continues to block its children through [requeue](../docs/configuration.md#durable-transfer-replay).
+rows. A worker locks its job, rechecks the actual parent jobs and locks queued
+children in hash order before it locks deployments. A late sibling can share
+both a child and a deployment, so both transactions lock the child first.
+Job deletion updates the children in the same transaction. A stopped parent
+continues to block its children through [requeue](../docs/configuration.md#durable-transfer-replay).
 Keep the default PostgreSQL `READ COMMITTED` isolation for these transactions.
 
 ## Network metrics rollup

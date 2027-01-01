@@ -100,8 +100,18 @@ impl Store {
         .bind(sqlx::types::Json(deploys))
         .fetch_one(&mut *tx)
         .await?;
-        let (parents, blocked): (i64, bool) = sqlx::query_as(
-            "SELECT count(*), count(j.block_hash)>0
+        // A late sibling can lock our child in its enqueue trigger, then
+        // compete for the same deployment. Lock children in the trigger's
+        // order before taking any deployment locks. New children cannot
+        // enqueue past the FOR UPDATE above until this transaction ends.
+        let (parents, blocked, _children): (i64, bool, i64) = sqlx::query_as(
+            "SELECT count(*), count(j.block_hash)>0,
+                (SELECT count(*) FROM (
+                    SELECT child.block_hash FROM block_parents edge
+                    JOIN transfer_replay_jobs child ON child.block_hash=edge.block_hash
+                    WHERE edge.parent_hash=$1
+                    ORDER BY child.block_hash FOR NO KEY UPDATE OF child
+                ) locked)
              FROM block_parents p LEFT JOIN transfer_replay_jobs j ON j.block_hash=p.parent_hash
              WHERE p.block_hash=$1",
         )

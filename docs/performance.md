@@ -132,9 +132,9 @@ round trip. Values show the control followed by revision `20270101210036`.
 
 | Jobs | Empty poll ms | Late sibling ms | Replay status ms |
 | ---: | ---: | ---: | ---: |
-| 1,000 | 1.105 → 0.632 | 1.166 → 0.357 | 1.780 → 1.152 |
-| 20,000 | 14.880 → 0.463 | 10.787 → 0.374 | 47.017 → 4.615 |
-| 100,000 | 55.605 → 0.607 | 61.979 → 0.539 | 412.002 → 18.882 |
+| 1,000 | 1.105 → 0.335 | 1.166 → 0.340 | 1.780 → 0.886 |
+| 20,000 | 14.880 → 0.458 | 10.787 → 0.491 | 47.017 → 4.617 |
+| 100,000 | 55.605 → 0.775 | 61.979 → 0.581 | 412.002 → 18.902 |
 
 At 100,000 jobs, the five status calls together read 3,605 temporary blocks
 and wrote 3,605 on the control. No other run used temporary blocks.
@@ -143,16 +143,17 @@ A separate run queues 1,024 empty blocks on four independent chains through
 `Store::index_block`, stops and requeues the four roots, then starts the real
 workers with an eight-connection pool. A loopback reader calls `GET /status`
 with a 10 ms pause until coverage reaches height 256. Throughput includes that
-last poll. Enqueue and completion measure mean SQL execution time for the job
-insert and delete, including triggers. Each cell reports the median of three runs.
+last poll and child locking during the parent recheck. The last two columns
+measure mean SQL execution time for the job insert and delete alone, including
+triggers. Each cell reports the median of three runs.
 
-| Workers | Jobs/s | Status p95 ms | Enqueue ms | Completion ms |
+| Workers | Jobs/s | Status p95 ms | Insert ms | Delete ms |
 | ---: | ---: | ---: | ---: | ---: |
-| 1 | 291.8 → 379.4 | 5.876 → 3.406 | 0.0701 → 0.2409 | 0.0328 → 0.3631 |
-| 4 | 2,303.0 → 2,466.9 | 10.915 → 15.056 | 0.0941 → 0.2962 | 0.0169 → 0.2017 |
+| 1 | 291.8 → 404.9 | 5.876 → 3.426 | 0.0701 → 0.3273 | 0.0328 → 0.2981 |
+| 4 | 2,303.0 → 2,102.1 | 10.915 → 15.756 | 0.0941 → 0.3156 | 0.0169 → 0.1879 |
 
-The index shifts work to enqueue and completion. Four-worker status p95 rose
-in these short runs with only 25–34 requests per run. Empty jobs exercise
+The index shifts work to enqueue and completion. With four workers, throughput
+fell and status p95 rose in short runs with only 25–34 requests. Empty jobs exercise
 database scheduling and ledger commits without observer or decoding costs.
 These synthetic rates do not predict live throughput.
 
