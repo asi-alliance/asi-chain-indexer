@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod deployment_counts;
+mod merge_aliases;
 mod queue;
 mod replay;
 

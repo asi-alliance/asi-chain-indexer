@@ -89,11 +89,16 @@ WITH relations(name, kind) AS (
     SELECT unnest(ARRAY['blocks','block_parents','block_validators','deployments','transfers',
         'pending_deploys','validators','validator_bonds','balance_states','epoch_transitions',
         'network_stats','indexer_state','native_transfer_calls','native_transfer_results',
+        'native_transfer_repeated_deploys','native_transfer_alias_reach',
         'native_transfer_result_aliases','block_heights','network_tps_seconds','transfer_replay_jobs']), 'table'
     UNION ALL SELECT unnest(ARRAY['native_transfer_lifecycle','block_heights_view','network_peak_tps_view']), 'view'
 ), columns(rel, col, typ) AS (
     VALUES ('blocks','token_decimals','integer'), ('blocks','block_size','bigint'),
         ('blocks','deployment_count','integer'),
+        ('native_transfer_repeated_deploys','deploy_id','text'),
+        ('native_transfer_alias_reach','target_hash','text'),
+        ('native_transfer_alias_reach','merge_hash','text'),
+        ('native_transfer_alias_reach','reached','boolean'),
         ('transfer_replay_jobs','block_hash','text'), ('transfer_replay_jobs','block_number','bigint'),
         ('transfer_replay_jobs','deploys','jsonb'), ('transfer_replay_jobs','state','text'),
         ('transfer_replay_jobs','attempts','integer'), ('transfer_replay_jobs','failure','text'),
@@ -151,6 +156,15 @@ WITH relations(name, kind) AS (
           AND t.tgenabled IN ('O','A')
           AND t.tgtype=29 -- AFTER ROW (1) on INSERT (4), DELETE (8) and UPDATE (16)
           AND (t.tgattr=''::int2vector OR a.attnum=ANY(t.tgattr))
+    )
+    UNION ALL
+    SELECT 'trigger public.native_transfer_calls.track_repeated_transfer_deploys' WHERE NOT EXISTS (
+        SELECT FROM pg_catalog.pg_trigger t
+        WHERE t.tgrelid=to_regclass('public.native_transfer_calls')
+          AND t.tgname='track_repeated_transfer_deploys'
+          AND t.tgfoid=to_regprocedure('public.track_repeated_transfer_deploys()')
+          AND t.tgenabled IN ('O','A') AND t.tgtype=4 -- AFTER INSERT, statement level
+          AND t.tgnewtable='inserted_calls'
     )
     UNION ALL
     SELECT 'unique key on public.network_tps_seconds(second_start)' WHERE NOT EXISTS (
@@ -224,6 +238,7 @@ pub(crate) mod tests {
             ALTER TABLE public.network_tps_seconds RENAME deployments_count TO old_count;
             ALTER TABLE public.network_tps_seconds DROP CONSTRAINT network_tps_seconds_pkey;
             ALTER TABLE public.deployments DISABLE TRIGGER update_deployment_count;
+            ALTER TABLE public.native_transfer_calls DISABLE TRIGGER track_repeated_transfer_deploys;
             ALTER TABLE public.pending_deploys ALTER COLUMN phlo_price TYPE numeric(20,0);",
         )
         .execute(&mut *tx)
@@ -234,6 +249,7 @@ pub(crate) mod tests {
             "public.network_tps_seconds.deployments_count",
             "unique key on public.network_tps_seconds(second_start)",
             "public.deployments.update_deployment_count",
+            "public.native_transfer_calls.track_repeated_transfer_deploys",
             "public.pending_deploys.phlo_price",
         ] {
             ensure!(

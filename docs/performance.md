@@ -180,6 +180,64 @@ The fix keeps JIT enabled for the transaction and disables it only around this
 statement. The batch profile is not part of CI; use a disposable database and
 roll back the inserts.
 
+## Transfer alias checkpoints
+
+The [merge query](../crates/indexer/src/storage/lifecycle.rs) uses
+[incremental repeat tracking](../migrations/README.md#transfer-alias-indexes).
+Each unresolved pair needs two ancestor hashes. A leaf cannot be an ancestor
+yet, so its pair can wait. For remaining pairs, one recursive union walks the
+parents for the whole batch. A previously checked merge can stop a path if it
+has an exact answer for every target. New calls or delayed results can force a
+fresh walk. There is no depth cutoff.
+
+On disposable PostgreSQL 18.6, compare the grouped query at `d395e7b` with
+the new query in the same database. Disable JIT, analyze the fixture, warm
+each query once and time five transactions from begin to rollback. Report
+median elapsed time. Take recursive rows and shared buffer hits from a
+separate `EXPLAIN (ANALYZE, BUFFERS, TIMING OFF)`. Commit the new query once
+per merge to advance the fixture. The timings exclude trace decoding, the
+rest of the block transaction and commit durability.
+
+| Fixture and merge height | Recursive rows, old → new | Shared hits, old → new | Transaction ms, old → new |
+| --- | ---: | ---: | ---: |
+| No duplicate, 20,000 | 0 → 0 | 206 → 0 | 7.13 → 3.04 |
+| Side leaf, 1,000 | 1,000 → 0 | 6,577 → 19 | 8.65 → 0.69 |
+| Side leaf, 5,000 | 5,001 → 0 | 30,978 → 19 | 21.11 → 0.69 |
+| Side leaf, 20,000 | 20,002 → 0 | 123,132 → 19 | 68.06 → 0.71 |
+| Side with child, 1,000 | 1,000 → 1,000 | 6,577 → 6,385 | 8.63 → 4.37 |
+| Side with child, 5,000 | 5,001 → 4,001 | 30,978 → 24,447 | 21.18 → 15.39 |
+| Side with child, 20,000 | 20,002 → 15,001 | 123,132 → 92,198 | 68.40 → 55.81 |
+| 100th additional merge, 20,200 | 20,302 → 3 | 125,032 → 63 | 71.54 → 1.23 |
+| Late join, 20,201 | 20,305 → 3 | 125,055 → 64 | 71.15 → 1.14 |
+| Repeat repair, 20,201 | 0 → 0 | 232 → 17 | 5.61 → 0.77 |
+| 500 new pairs, 20,000 | 20,002 → 20,002 | 135,292 → 135,517 | 74.14 → 98.82 |
+| Same pairs, 20,002 | 20,005 → 3 | 135,311 → 12,719 | 74.21 → 34.58 |
+| All 500 join, 20,201 | 21,305 → 1,300 | 146,730 → 24,510 | 105.42 → 48.87 |
+| Batch profile, 97,000 | 2 → 2 | 896 → 145 | 6.61 → 4.03 |
+
+Build a chain through 20,000 with a distinct zero-index call at each
+non-genesis height, one result at height 1, and extra siblings just before
+the three measured merges. Duplicate the first call on a branch off genesis.
+Run with the duplicate as a leaf, then give that branch a child and repeat
+the merges in order. Add 100 pairs of siblings, merging each pair immediately,
+then join the side child at 20,201. Both queries added one alias there and
+zero on retry. For the larger case add 500 independent sibling calls, each
+with its own child, and matching results on the main chain. Include all
+children in the last merge. Both queries added exactly 500 aliases. The
+separate batch profile above added one alias.
+
+The 500-pair cold walk cost more because it also wrote 1,000 checkpoints.
+At the next merge it replaced them. At the join all retired. For one pair
+with a child, two live rows remained after 100 unrelated merges. Consumed
+checkpoints and resolved targets are removed opportunistically, so concurrent
+locks can postpone cleanup. Allocated table and index space for one repeated
+ID and two checkpoints was 24 KiB each, versus 24 KiB and 8 KiB for the
+batch fixture without checkpoints. With 501 repeated IDs and 1,000 live
+checkpoints, the relations occupied 80 KiB and 832 KiB after repeated trials,
+including dead tuples. Deleting rows permits reuse, without shrinking files.
+The new trigger took 50 ms of an 886 ms bulk insert of 20,000 calls and
+18 ms of a 3,153 ms bulk insert of 75,000 calls in single instrumented loads.
+
 ## Interpretation
 
 These numbers measure a fixed backlog of successful native transfers read from a

@@ -14,6 +14,7 @@ migrate` command.
 | `20261226222400_restore_network_metrics_lookback.sql` | Restores missing buckets throughout the lookback while preserving the existing grid. |
 | `20261227010000_transfer_replay_jobs.sql` | Adds durable jobs and marks pre-existing history as unverified. |
 | `20261230160800_fix_block_deployment_counts.sql` | Repairs block deployment counts and keeps them current when a deploy moves to another hash. |
+| `20270101210033_index_transfer_aliases.sql` | Tracks repeated transfer deploys and records ancestry for unresolved aliases. |
 | `<timestamp>_<description>.sql` | Future forward-only revisions, applied in version order. |
 
 The replay migration does not reconstruct jobs from current deployment owners.
@@ -94,8 +95,8 @@ ownership of future migrations to the Rust runner:
    with the embedded baseline profile. A mismatch lists the affected objects and
    records nothing.
 3. Run `asi-chain-indexer migrate upgrade` to apply the forward revisions through
-   the [block deployment count repair](#block-deployment-counts).
-4. Run `asi-chain-indexer migrate status` and confirm `current: 20261230160800`
+   the [transfer alias indexes](#transfer-alias-indexes).
+4. Run `asi-chain-indexer migrate status` and confirm `current: 20270101210033`
    with no pending versions.
 5. Start the Rust writer. The existing `alembic_version` table may stay; it is
    ignored by the catalog comparison and never modified.
@@ -143,6 +144,28 @@ Confirm `migrate status` reports no pending migrations and the check returns
 no rows in the selected range before restarting the writer. If the migration
 times out, it rolls back. Check for active writers and allow enough time for
 the full scan with `MIGRATION_STATEMENT_TIMEOUT_SECONDS` before retrying.
+
+## Transfer alias indexes
+
+Back up the database, stop writers and run `asi-chain-indexer migrate upgrade`.
+Revision `20270101210033` locks `native_transfer_calls` against writes while
+grouping existing zero-index calls once and installing an insert trigger.
+Readers can continue. Allow time for this scan when setting
+`MIGRATION_STATEMENT_TIMEOUT_SECONDS`. The trigger and data commit together.
+Check for pending migrations before restarting writers.
+
+`native_transfer_repeated_deploys` stores one ID per deploy seen with at
+least two zero-index calls. The trigger checks new observations under the
+deployment row lock. Replaying a known observation leaves this set unchanged.
+The writer requires the table and trigger at startup.
+
+`native_transfer_alias_reach` starts empty. Merges populate it only for
+unresolved endpoints with known ancestry. The writer relies on immutable
+block hashes and parent lists. It revisits parent edges if a checkpoint
+does not cover every current target, including observations added during
+repair. Missing parents prevent the writer from caching incomplete answers.
+Both tables are internal. No transfer replay or ledger rewrite is required
+for this upgrade. See the [merge measurements](../docs/performance.md#transfer-alias-checkpoints).
 
 ## Network metrics rollup
 

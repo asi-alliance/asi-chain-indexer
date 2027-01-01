@@ -300,17 +300,86 @@ pub(super) async fn reconcile(
     }
     Ok(total)
 }
+
+// A target is a duplicate call block or its matching result block. Both
+// must be strict ancestors. A block without children cannot be one yet.
+// Walk each hash once for the whole batch. A checkpoint can stop a path
+// only if it answers every current target, including delayed observations.
+// Never remember a negative across a missing parent.
+// Retire consumed answers so a long sequence of merges on the same branch
+// stores only its latest checkpoint for each unresolved target.
+const MERGE_ALIASES: &str = r"
+    WITH RECURSIVE candidates AS MATERIALIZED (
+        SELECT pair.* FROM native_transfer_repeated_deploys d CROSS JOIN LATERAL (
+            SELECT dup.id AS call, dup.block_hash AS call_block,
+                   r.id AS result, r.block_hash AS result_block
+            FROM native_transfer_calls dup
+            JOIN native_transfer_calls c ON (dup.deploy_id,dup.event_index,dup.return_channel) =
+                                             (c.deploy_id,c.event_index,c.return_channel)
+                                         AND c.id <> dup.id
+            JOIN native_transfer_results r ON r.call_id = c.id
+            WHERE dup.deploy_id = d.deploy_id AND NOT EXISTS (
+                SELECT FROM native_transfer_result_aliases a
+                WHERE a.call_id = dup.id AND a.result_id = r.id
+            )
+            AND dup.block_hash <> $1 AND r.block_hash <> $1
+            AND EXISTS (SELECT FROM block_parents WHERE parent_hash = dup.block_hash)
+            AND EXISTS (SELECT FROM block_parents WHERE parent_hash = r.block_hash)
+            OFFSET 0
+        ) pair
+    ), targets AS MATERIALIZED (
+        SELECT call_block AS hash FROM candidates
+        UNION SELECT result_block FROM candidates
+    ), boundary AS (
+        SELECT min(b.block_number) AS floor
+        FROM targets t JOIN blocks b ON b.block_hash = t.hash
+    ), checkpoints AS MATERIALIZED (
+        SELECT m.merge_hash FROM native_transfer_alias_reach m
+        JOIN targets t ON t.hash = m.target_hash
+        GROUP BY m.merge_hash HAVING count(*) = (SELECT count(*) FROM targets)
+    ), ancestors(hash, height) AS (
+        SELECT p.parent_hash, b.block_number
+        FROM block_parents p LEFT JOIN blocks b ON b.block_hash = p.parent_hash
+        CROSS JOIN boundary WHERE p.block_hash = $1 AND floor IS NOT NULL
+        UNION
+        SELECT p.parent_hash, b.block_number
+        FROM ancestors a JOIN block_parents p ON p.block_hash = a.hash
+        LEFT JOIN blocks b ON b.block_hash = p.parent_hash
+        CROSS JOIN boundary WHERE a.height > floor
+          AND NOT EXISTS (SELECT FROM checkpoints k WHERE k.merge_hash = a.hash)
+    ), reached AS MATERIALIZED (
+        SELECT t.hash FROM targets t JOIN ancestors a ON a.hash = t.hash
+        UNION
+        SELECT m.target_hash FROM native_transfer_alias_reach m
+        JOIN ancestors a ON a.hash = m.merge_hash WHERE m.reached
+    ), pairs AS MATERIALIZED (
+        SELECT c.*, x.hash IS NOT NULL AND y.hash IS NOT NULL AS matched
+        FROM candidates c LEFT JOIN reached x ON x.hash = c.call_block
+                          LEFT JOIN reached y ON y.hash = c.result_block
+    ), waiting AS MATERIALIZED (
+        SELECT call_block AS hash FROM pairs WHERE NOT matched
+        UNION SELECT result_block FROM pairs WHERE NOT matched
+    ), remember AS (
+        INSERT INTO native_transfer_alias_reach (merge_hash, target_hash, reached)
+        SELECT $1, w.hash, r.hash IS NOT NULL
+        FROM waiting w LEFT JOIN reached r USING (hash)
+        WHERE NOT EXISTS (SELECT FROM ancestors WHERE height IS NULL)
+        ON CONFLICT DO NOTHING
+    ), retire AS (
+        DELETE FROM native_transfer_alias_reach m
+        WHERE (m.merge_hash, m.target_hash) IN (
+            SELECT r.merge_hash, r.target_hash FROM native_transfer_alias_reach r
+            WHERE (r.merge_hash <> $1 AND r.merge_hash IN (SELECT hash FROM ancestors))
+               OR r.target_hash NOT IN (SELECT hash FROM waiting)
+            FOR UPDATE OF r SKIP LOCKED
+        )
+    )
+    INSERT INTO native_transfer_result_aliases (result_id, call_id)
+    SELECT result, call FROM pairs WHERE matched ON CONFLICT DO NOTHING";
+
 pub(super) async fn merge_aliases(db: &mut PgConnection, hash: &str) -> Result<()> {
-    // A repeated deploy has at least two event_index=0 calls in different blocks.
-    // Aggregate them in one grouped pass over native_transfer_calls instead of
-    // seeking through every deploy ID and probing each one for a second zero call.
-    // The lateral lookup keeps the duplicate self-join inside each repeated deploy.
-    //
-    // The grouped plan's row estimate is deliberately conservative. On a
-    // 97k-block batch fixture it estimated 308 repeated deploys when one was
-    // present; that estimate can push this otherwise small merge over
-    // PostgreSQL's JIT threshold, and plan compilation then dominates the merge.
-    // Disable JIT for this statement and restore the transaction's setting.
+    // PostgreSQL can overestimate the size of the candidate set and spend
+    // longer compiling this statement than executing it on small merges.
     let jit: String = sqlx::query_scalar("SELECT current_setting('jit')")
         .fetch_one(&mut *db)
         .await?;
@@ -319,26 +388,7 @@ pub(super) async fn merge_aliases(db: &mut PgConnection, hash: &str) -> Result<(
             .execute(&mut *db)
             .await?;
     }
-    let result = sqlx::query(r"WITH RECURSIVE repeated AS MATERIALIZED (
-        SELECT deploy_id FROM native_transfer_calls WHERE event_index=0 GROUP BY deploy_id HAVING count(*)>1
-    ), candidates AS MATERIALIZED (
-         SELECT candidate.* FROM repeated d CROSS JOIN LATERAL (
-           SELECT dup.id AS call, dup.block_hash AS call_block, r.id AS result,
-                  r.block_hash AS result_block, least(b.block_number,rb.block_number) AS height
-           FROM native_transfer_calls dup
-           JOIN native_transfer_calls c ON (dup.deploy_id,dup.event_index,dup.return_channel)=
-                                          (c.deploy_id,c.event_index,c.return_channel) AND c.id<>dup.id
-           JOIN native_transfer_results r ON r.call_id=c.id
-           JOIN blocks b ON b.block_hash=dup.block_hash
-           JOIN blocks rb ON rb.block_hash=r.block_hash
-           WHERE dup.deploy_id=d.deploy_id AND NOT EXISTS (
-               SELECT FROM native_transfer_result_aliases a WHERE a.call_id=dup.id AND a.result_id=r.id
-           ) OFFSET 0
-         ) candidate),
-         boundary AS (SELECT min(height) floor FROM candidates),
-         ancestors(hash) AS (SELECT parent_hash FROM block_parents,boundary WHERE block_hash=$1 AND floor IS NOT NULL UNION
-         SELECT p.parent_hash FROM block_parents p JOIN ancestors a ON a.hash=p.block_hash JOIN blocks b ON b.block_hash=p.block_hash CROSS JOIN boundary WHERE b.block_number>floor)
-         INSERT INTO native_transfer_result_aliases(result_id,call_id) SELECT c.result,c.call FROM candidates c JOIN ancestors a ON a.hash=c.call_block JOIN ancestors b ON b.hash=c.result_block ON CONFLICT DO NOTHING")
+    let result = sqlx::query(MERGE_ALIASES)
         .bind(hash)
         .execute(&mut *db)
         .await;
