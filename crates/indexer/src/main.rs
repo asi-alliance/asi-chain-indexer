@@ -249,6 +249,60 @@ async fn run(command: cli::Command, alerts: alerts::Alerts) -> Result<()> {
     let task = services.clone();
     jobs.spawn(async move { task.pending(diagnostics).await });
     jobs.spawn(watch_writer(lock));
+    let pages = setting("SYNC_CATCH_UP_PAGES", 4usize)?;
+    ensure!(
+        (1..=16).contains(&pages),
+        "SYNC_CATCH_UP_PAGES must be between 1 and 16"
+    );
+    metrics.set_running(true);
+    tracing::info!(profile=%cfg.protocol,start=writer.store.start_height,configured_start=cfg.start,"standalone indexer started");
+    jobs.spawn(sync_loop(writer, services, pages, Instant::now, sleep));
+    let outcome = tokio::select! {
+        signal=shutdown()=>signal,
+        finished=jobs.join_next()=> match finished {
+            Some(Ok(Err(error)))=>Err(error),
+            Some(Err(error))=>Err(error.into()),
+            _=>Err(anyhow::anyhow!("indexer task exited unexpectedly"))
+        }
+    };
+    metrics.set_running(false);
+    jobs.abort_all();
+    while jobs.join_next().await.is_some() {}
+    outcome?;
+    pool.close().await;
+    Ok(())
+}
+
+// Count both stale dependencies and dense sibling pages. Stop probing as
+// soon as the queue exceeds one batch. A failed probe keeps the idle pace.
+async fn replay_has_capacity(db: &storage::Store, cursor: i64, batch: i64) -> bool {
+    if db.replay_wake.is_none() {
+        return true;
+    }
+    let result = sqlx::query_scalar(
+        "SELECT count(*) <= $2 AND count(*) FILTER (
+             WHERE block_number <= $1 OR state <> 'pending' OR attempts > 0) = 0
+         FROM (SELECT block_number,state,attempts FROM transfer_replay_jobs LIMIT $3) jobs",
+    )
+    .bind(cursor - batch)
+    .bind(batch)
+    .bind(batch.saturating_add(1))
+    .fetch_one(&db.pool)
+    .await;
+    result.unwrap_or_else(|error| {
+        tracing::warn!(%error, "could not check transfer backlog, keeping idle delay");
+        false
+    })
+}
+
+async fn sync_loop<F: Future<Output = ()>>(
+    mut writer: sync::Sync,
+    services: tasks::Tasks,
+    pages: usize,
+    now: impl Fn() -> Instant,
+    mut wait: impl FnMut(Duration) -> F,
+) -> Result<()> {
+    let cfg = &services.cfg;
     let stall = setting("SYNC_STALL_THRESHOLD", 3usize)?;
     let stuck = setting("CURSOR_STUCK_CYCLES", 3usize)?;
     let outage = setting("NODE_UNREACHABLE_CYCLES", 3usize)?;
@@ -264,124 +318,125 @@ async fn run(command: cli::Command, alerts: alerts::Alerts) -> Result<()> {
             && outage > 0,
         "invalid sync alert thresholds"
     );
-    metrics.set_running(true);
-    tracing::info!(profile=%cfg.protocol,start=writer.store.start_height,configured_start=cfg.start,"standalone indexer started");
-    jobs.spawn(async move {
-        let (mut epoch, mut stats, mut verified) = (0, 0, None);
-        let (mut failures, mut offline, mut stuck_cycles, mut previous) =
-            (0usize, 0usize, 0usize, None);
-        let mut lag = std::collections::VecDeque::new();
-        let maintenance_period = Duration::from_secs_f64(setting("MAINTENANCE_INTERVAL", 60.0f64)?);
-        ensure!(
-            maintenance_period.as_secs_f64() >= 1.0,
-            "MAINTENANCE_INTERVAL must be at least 1 second"
-        );
-        // Run maintenance after a cursor change, or at this cadence while idle.
-        let mut maintained: Option<(Option<i64>, Instant)> = None;
-        loop {
-            let start = Instant::now();
-            match writer.cycle().await {
-                Ok(()) => {
-                    failures = 0;
-                }
-                Err(e) if e.is::<node::ReplayHistoryGone>() => {
-                    services.metrics.replay_gone();
-                    return Err(e);
-                }
-                Err(e) if e.is::<sync::StartUnavailable>() => return Err(e),
-                Err(e) => {
-                    failures += 1;
-                    tracing::warn!(error=%format!("{e:#}"),"sync retry");
-                    if failures >= stall {
-                        services.alerts.notify_with_context(
-                            "sync_stalled",
-                            "Consecutive block sync cycles failed",
-                            vec![("consecutive_failures", failures.to_string())],
-                        );
-                    }
-                }
+    let (mut epoch, mut stats, mut verified) = (0, 0, None);
+    let (mut failures, mut offline, mut stuck_cycles, mut previous) =
+        (0usize, 0usize, 0usize, None);
+    let mut lag = std::collections::VecDeque::new();
+    let maintenance_period = Duration::from_secs_f64(setting("MAINTENANCE_INTERVAL", 60.0f64)?);
+    ensure!(
+        maintenance_period.as_secs_f64() >= 1.0,
+        "MAINTENANCE_INTERVAL must be at least 1 second"
+    );
+    // A recovery pass can return success before reaching its page end.
+    // Remember the durable boundary separately from the alert history.
+    let mut before = services.db.cursor().await.ok();
+    let mut consecutive = 0;
+    let mut maintained: Option<(Option<i64>, Instant)> = None;
+    loop {
+        let start = Instant::now();
+        match writer.cycle().await {
+            Ok(()) => {
+                failures = 0;
             }
-            let observation = services.metrics.observation();
-            let cursor_now = services.db.cursor().await.ok().flatten();
-            if observation.reachable {
-                offline = 0;
-            } else {
-                offline += 1;
-                if offline >= outage {
+            Err(e) if e.is::<node::ReplayHistoryGone>() => {
+                services.metrics.replay_gone();
+                return Err(e);
+            }
+            Err(e) if e.is::<sync::StartUnavailable>() => return Err(e),
+            Err(e) => {
+                failures += 1;
+                tracing::warn!(error=%format!("{e:#}"),"sync retry");
+                if failures >= stall {
                     services.alerts.notify_with_context(
-                        "node_unreachable",
-                        "Observer did not return its finalized block",
-                        vec![("cycles", offline.to_string())],
+                        "sync_stalled",
+                        "Consecutive block sync cycles failed",
+                        vec![("consecutive_failures", failures.to_string())],
                     );
                 }
             }
-            if observation.reachable
-                && let (Some(height), Some(tip)) = (cursor_now, observation.tip)
-            {
-                if height < tip && Some(height) == previous {
-                    stuck_cycles += 1;
-                    if stuck_cycles >= stuck {
-                        services.alerts.notify_with_context(
-                            "blocks_stuck",
-                            "Indexed height has stopped advancing",
-                            vec![
-                                ("stuck_after_block", height.to_string()),
-                                ("cycles", stuck_cycles.to_string()),
-                            ],
-                        );
-                    }
-                } else {
-                    stuck_cycles = 0;
-                }
-                previous = Some(height);
-                lag.push_back((tip - height).max(0));
-                if lag.len() > lag_cycles {
-                    lag.pop_front();
-                }
-                if lag.len() == lag_cycles
-                    && lagging(lag.make_contiguous(), lag_max, recovery_ratio)
-                {
+        }
+        let observation = services.metrics.observation();
+        let after = services.db.cursor().await.ok();
+        let cursor_now = after.flatten();
+        if observation.reachable {
+            offline = 0;
+        } else {
+            offline += 1;
+            if offline >= outage {
+                services.alerts.notify_with_context(
+                    "node_unreachable",
+                    "Observer did not return its finalized block",
+                    vec![("cycles", offline.to_string())],
+                );
+            }
+        }
+        if observation.reachable
+            && let (Some(height), Some(tip)) = (cursor_now, observation.tip)
+        {
+            if height < tip && Some(height) == previous {
+                stuck_cycles += 1;
+                if stuck_cycles >= stuck {
                     services.alerts.notify_with_context(
-                        "sync_falling_behind",
-                        "Indexer lag remains above the configured limit",
+                        "blocks_stuck",
+                        "Indexed height has stopped advancing",
                         vec![
-                            ("lag_blocks", (tip - height).to_string()),
-                            ("cycles", lag_cycles.to_string()),
+                            ("stuck_after_block", height.to_string()),
+                            ("cycles", stuck_cycles.to_string()),
                         ],
                     );
                 }
+            } else {
+                stuck_cycles = 0;
             }
-            let due = maintained.is_none_or(|(height, at)| {
-                height != cursor_now || at.elapsed() >= maintenance_period
-            });
-            if due {
-                match services
-                    .maintenance(&mut epoch, &mut stats, &mut verified, writer.observed_tip())
-                    .await
-                {
-                    Ok(()) => maintained = Some((cursor_now, Instant::now())),
-                    Err(e) => {
-                        tracing::warn!(error=%format!("{e:#}"),"maintenance retry");
-                        maintained = None;
-                    }
+            previous = Some(height);
+            lag.push_back((tip - height).max(0));
+            if lag.len() > lag_cycles {
+                lag.pop_front();
+            }
+            if lag.len() == lag_cycles && lagging(lag.make_contiguous(), lag_max, recovery_ratio) {
+                services.alerts.notify_with_context(
+                    "sync_falling_behind",
+                    "Indexer lag remains above the configured limit",
+                    vec![
+                        ("lag_blocks", (tip - height).to_string()),
+                        ("cycles", lag_cycles.to_string()),
+                    ],
+                );
+            }
+        }
+        let due = maintained.is_none_or(|(height, at)| {
+            let elapsed = now().duration_since(at);
+            elapsed >= cfg.interval && (height != cursor_now || elapsed >= maintenance_period)
+        });
+        if due {
+            match services
+                .maintenance(&mut epoch, &mut stats, &mut verified, writer.observed_tip())
+                .await
+            {
+                Ok(()) => maintained = Some((cursor_now, now())),
+                Err(e) => {
+                    tracing::warn!(error=%format!("{e:#}"),"maintenance retry");
+                    maintained = None;
                 }
             }
-            services.metrics.cycle(start.elapsed().as_secs_f64());
-            sleep(cfg.interval).await;
         }
-    });
-    let outcome = tokio::select! {
-        signal=shutdown()=>signal,
-        finished=jobs.join_next()=> match finished {
-            Some(Ok(Err(error)))=>Err(error),
-            Some(Err(error))=>Err(error.into()),
-            _=>Err(anyhow::anyhow!("indexer task exited unexpectedly"))
+        consecutive += 1;
+        let mut delay = cfg.interval;
+        if failures == 0
+            && observation.reachable
+            && maintained.is_some()
+            && consecutive < pages
+            && let (Some(old), Some(cursor), Some(tip)) = (before, cursor_now, observation.tip)
+            && cursor < tip
+            && cursor.checked_sub(old.unwrap_or(writer.store.start_height - 1)) == Some(cfg.batch)
+            && replay_has_capacity(&services.db, cursor, cfg.batch).await
+        {
+            delay = delay.min(Duration::from_millis(100));
+        } else {
+            consecutive = 0;
         }
-    };
-    metrics.set_running(false);
-    jobs.abort_all();
-    while jobs.join_next().await.is_some() {}
-    outcome?;
-    pool.close().await;
-    Ok(())
+        before = after;
+        services.metrics.cycle(start.elapsed().as_secs_f64());
+        wait(delay).await;
+    }
 }

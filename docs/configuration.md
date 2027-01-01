@@ -137,7 +137,8 @@ are counted; existing historical buckets can be rebuilt from raw tables with
 | Variable | Default | Description |
 | --- | --- | --- |
 | `START_FROM_BLOCK` | `0` | First height to index on a fresh database, or `--start-from` on the command line |
-| `SYNC_INTERVAL` | `5` | Idle pause between sync cycles |
+| `SYNC_INTERVAL` | `5` | Idle and retry pause in seconds, also used between groups of catch-up pages |
+| `SYNC_CATCH_UP_PAGES` | `4` | Maximum consecutive pages before a full pause (1–16). Set to 1 to wait after every page. |
 | `BATCH_SIZE` | `100` | Heights requested per cycle (the Compose file uses `50`) |
 | `BLOCK_PREFETCH` | `2` | Bounded block prefetch window (maximum 16) |
 | `ANCESTOR_RECOVERY_STEPS` | `64` | Maximum ancestors walked by a single recovery pass |
@@ -154,7 +155,25 @@ are counted; existing historical buckets can be rebuilt from raw tables with
 | `RETENTION_ALERT_BLOCKS` | `50` | Alert when the cursor comes this close to the observer retention floor |
 | `FAULT_TOLERANCE_THRESHOLD` | `0.67` | Consensus participation threshold for network statistics |
 
-Streaming rules:
+### Catch-up pacing
+
+After a successful full page the writer can request the next one after
+100 ms (or `SYNC_INTERVAL` if shorter). This requires the durable cursor
+to advance by exactly `BATCH_SIZE` and remain below the observed finalized
+height. An idle tip, partial page, failed request, unavailable sibling,
+unfinished ancestor walk or failed maintenance keeps the full pause.
+With the defaults a group of four pages has three short waits, then a
+five-second pause. A page counts heights, including all their siblings.
+
+Pages never overlap. Block prefetch, per-read delay, finality sweeps and
+readiness keep their own limits. During catch-up validator maintenance runs
+at most once per `SYNC_INTERVAL` after progress. Idle maintenance still uses
+`MAINTENANCE_INTERVAL`. Synchronous replay stays in the commit path. With
+workers, the writer resumes normal polling if any job predates the page,
+has failed or stopped, or more than `BATCH_SIZE` jobs remain. This limits
+acceleration under pressure while allowing independent branches to progress.
+
+### Streaming rules
 
 - The writer consumes heights through the last finalized block and keeps every
   served DAG sibling.

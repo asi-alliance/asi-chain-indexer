@@ -513,4 +513,6 @@ pub(super) mod tests {
         );
         server.abort();
     }
+
+    mod pacing;
 }

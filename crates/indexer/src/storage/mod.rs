@@ -6,7 +6,7 @@ mod lifecycle;
 mod maintenance;
 mod repair;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 pub use classify::{asi_address, valid_vault_address};
 
 use crate::{metrics::Metrics, trace::DeployEvents};

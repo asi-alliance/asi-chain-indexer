@@ -55,7 +55,7 @@ async fn postgres_atomicity_and_dag() -> Result<()> {
     with_database(exercise).await
 }
 
-async fn with_database(test: impl AsyncFnOnce(&PgPool) -> Result<()>) -> Result<()> {
+pub(crate) async fn with_database(test: impl AsyncFnOnce(&PgPool) -> Result<()>) -> Result<()> {
     static NEXT_TEST_DB: AtomicU64 = AtomicU64::new(0);
     let url = std::env::var("INDEXER_STORAGE_TEST_ADMIN_URL")?;
     let opts = PgConnectOptions::from_str(&url)?;
