@@ -91,6 +91,10 @@ The [Hasura overlay](docker-compose.hasura.yml) runs Hasura v2.51.4 against
 the same database as the Rust migrator. It waits for migrations to complete.
 The default stack still runs without Hasura.
 
+The overlay gives each Hasura SQL statement 30 seconds. PostgreSQL enforces
+the deadline independently of the HTTP client. See [Hasura timeouts](docs/configuration.md#hasura-timeouts)
+for overrides and existing deployments.
+
 Use Bash 4+, curl and jq. Export a unique `HASURA_ADMIN_SECRET` in your shell
 before running both commands. The [initialization script](scripts/full-init-hasura.sh)
 reads the process environment. Keep the secret out of the Explorer configuration.

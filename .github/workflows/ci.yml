@@ -140,6 +140,21 @@ jobs:
           docker compose -f docker-compose.yml -f docker-compose.hasura.yml up -d --no-build hasura
           bash scripts/full-init-hasura.sh
           bash scripts/full-init-hasura.sh
+
+          # Exercise the actual Hasura source pool in this disposable stack.
+          hasura_sql() {
+            jq -nc --arg sql "$1" \
+              '{type:"run_sql",args:{source:"default",read_only:true,sql:$sql}}' |
+              curl -sS --max-time 45 http://127.0.0.1:8080/v2/query \
+                -H 'Content-Type: application/json' -H "x-hasura-admin-secret: $HASURA_ADMIN_SECRET" \
+                --data-binary @-
+          }
+          hasura_sql "SELECT setting FROM pg_settings WHERE name = 'statement_timeout'" |
+            jq -e '.result[1][0] == "30000"'
+          test "$(docker compose exec -T postgres psql -X -U indexer -d asichain -Atc 'SHOW statement_timeout')" = 0
+          hasura_sql 'SELECT pg_sleep(35)' |
+            jq -e '.internal.error.status_code == "57014" and (.internal.error.message | contains("statement timeout"))'
+          hasura_sql 'SELECT 1' | jq -e '.result[1][0] == "1"'
       - name: Compare public GraphQL counts and assignments after a sibling move
         run: |
           docker compose exec -T postgres psql -U indexer -d asichain -v ON_ERROR_STOP=1 <<'SQL'
