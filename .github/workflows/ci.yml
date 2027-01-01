@@ -82,7 +82,7 @@ jobs:
             "$INDEXER_IMAGE" migrate upgrade
           docker run --rm --network host -e "DATABASE_URL=$database_url" \
             "$INDEXER_IMAGE" migrate status | tee status.txt
-          grep -q '^current: 20261230160800$' status.txt
+          grep -q '^current: 20270101210036$' status.txt
           test "$(docker exec schema-db psql -U postgres -tAc \
             "SELECT to_regclass('public.network_peak_tps_view') IS NOT NULL")" = "t"
           set +e

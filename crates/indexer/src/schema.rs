@@ -97,6 +97,7 @@ WITH relations(name, kind) AS (
         ('transfer_replay_jobs','block_hash','text'), ('transfer_replay_jobs','block_number','bigint'),
         ('transfer_replay_jobs','deploys','jsonb'), ('transfer_replay_jobs','state','text'),
         ('transfer_replay_jobs','attempts','integer'), ('transfer_replay_jobs','failure','text'),
+        ('transfer_replay_jobs','unresolved_parents','integer'),
         ('transfer_replay_jobs','queued_at','timestamp with time zone'),
         ('transfer_replay_jobs','next_attempt','timestamp with time zone'),
         ('deployments','deployment_action','text'), ('transfers','event_index','integer'),
@@ -151,6 +152,26 @@ WITH relations(name, kind) AS (
           AND t.tgenabled IN ('O','A')
           AND t.tgtype=29 -- AFTER ROW (1) on INSERT (4), DELETE (8) and UPDATE (16)
           AND (t.tgattr=''::int2vector OR a.attnum=ANY(t.tgattr))
+    )
+    UNION ALL
+    SELECT 'trigger public.transfer_replay_jobs.' || e.name
+    FROM (VALUES
+        ('count_replay_parents', 7), -- BEFORE INSERT ROW
+        ('update_replay_children', 13) -- AFTER INSERT OR DELETE ROW
+    ) AS e(name, kind)
+    WHERE NOT EXISTS (
+        SELECT FROM pg_catalog.pg_trigger t
+        WHERE t.tgrelid=to_regclass('public.transfer_replay_jobs')
+          AND t.tgname=e.name AND t.tgtype=e.kind AND t.tgenabled IN ('O','A')
+          AND t.tgfoid=to_regprocedure(format('public.%I()', e.name))
+          AND t.tgqual IS NULL
+    )
+    UNION ALL
+    SELECT 'index public.transfer_replay_ready' WHERE NOT EXISTS (
+        SELECT FROM pg_catalog.pg_index i
+        WHERE i.indrelid=to_regclass('public.transfer_replay_jobs')
+          AND i.indexrelid=to_regclass('public.transfer_replay_ready')
+          AND i.indisvalid AND i.indisready AND i.indpred IS NOT NULL
     )
     UNION ALL
     SELECT 'unique key on public.network_tps_seconds(second_start)' WHERE NOT EXISTS (
@@ -224,6 +245,9 @@ pub(crate) mod tests {
             ALTER TABLE public.network_tps_seconds RENAME deployments_count TO old_count;
             ALTER TABLE public.network_tps_seconds DROP CONSTRAINT network_tps_seconds_pkey;
             ALTER TABLE public.deployments DISABLE TRIGGER update_deployment_count;
+            ALTER TABLE public.transfer_replay_jobs DISABLE TRIGGER count_replay_parents;
+            DROP TRIGGER update_replay_children ON public.transfer_replay_jobs;
+            DROP INDEX public.transfer_replay_ready;
             ALTER TABLE public.pending_deploys ALTER COLUMN phlo_price TYPE numeric(20,0);",
         )
         .execute(&mut *tx)
@@ -234,6 +258,9 @@ pub(crate) mod tests {
             "public.network_tps_seconds.deployments_count",
             "unique key on public.network_tps_seconds(second_start)",
             "public.deployments.update_deployment_count",
+            "public.transfer_replay_jobs.count_replay_parents",
+            "public.transfer_replay_jobs.update_replay_children",
+            "index public.transfer_replay_ready",
             "public.pending_deploys.phlo_price",
         ] {
             ensure!(

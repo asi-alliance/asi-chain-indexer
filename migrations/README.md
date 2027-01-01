@@ -14,6 +14,7 @@ migrate` command.
 | `20261226222400_restore_network_metrics_lookback.sql` | Restores missing buckets throughout the lookback while preserving the existing grid. |
 | `20261227010000_transfer_replay_jobs.sql` | Adds durable jobs and marks pre-existing history as unverified. |
 | `20261230160800_fix_block_deployment_counts.sql` | Repairs block deployment counts and keeps them current when a deploy moves to another hash. |
+| `20270101210036_index_ready_replays.sql` | Counts unfinished direct parents and indexes runnable replay jobs. |
 | `<timestamp>_<description>.sql` | Future forward-only revisions, applied in version order. |
 
 The replay migration does not reconstruct jobs from current deployment owners.
@@ -94,8 +95,8 @@ ownership of future migrations to the Rust runner:
    with the embedded baseline profile. A mismatch lists the affected objects and
    records nothing.
 3. Run `asi-chain-indexer migrate upgrade` to apply the forward revisions through
-   the [block deployment count repair](#block-deployment-counts).
-4. Run `asi-chain-indexer migrate status` and confirm `current: 20261230160800`
+   the [ready replay index](#ready-replay-index).
+4. Run `asi-chain-indexer migrate status` and confirm `current: 20270101210036`
    with no pending versions.
 5. Start the Rust writer. The existing `alembic_version` table may stay; it is
    ignored by the catalog comparison and never modified.
@@ -143,6 +144,28 @@ Confirm `migrate status` reports no pending migrations and the check returns
 no rows in the selected range before restarting the writer. If the migration
 times out, it rolls back. Check for active writers and allow enough time for
 the full scan with `MIGRATION_STATEMENT_TIMEOUT_SECONDS` before retrying.
+
+## Ready replay index
+
+Back up the database, stop the writer and replay workers, and run
+`asi-chain-indexer migrate upgrade`. Revision `20270101210036` locks the
+replay queue for the transaction, including reads. It counts every outstanding
+direct parent from `block_parents` and existing jobs, preserving stored deploy
+order, retry deadlines, stopped states and gaps. Allow time and disk space for
+the backfill and indexes when the queue is large. Confirm `migrate status`
+reports no pending revisions before restarting the new binary.
+
+Use the new writer even with synchronous extraction. It validates the queue
+schema at startup. The old writer takes deployment locks before inserting a
+job and can deadlock with a worker on the upgraded schema. Restore the backup
+and matching binary together if rollback is necessary.
+
+The writer stores parent edges before inserting a job. Its enqueue trigger
+locks outstanding parents in hash order before the writer locks deployment
+rows. Completing a replay locks its job and rechecks the actual parent jobs.
+Deletion releases each immediate child in the same transaction. A stopped
+parent continues to block its children through [requeue](../docs/configuration.md#durable-transfer-replay).
+Keep the default PostgreSQL `READ COMMITTED` isolation for these transactions.
 
 ## Network metrics rollup
 

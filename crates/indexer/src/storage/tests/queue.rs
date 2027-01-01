@@ -16,7 +16,9 @@ use tokio::{
 
 type Corpus = Vec<(Value, Vec<u8>)>;
 
+mod backlog;
 mod benchmark;
+mod dependencies;
 
 #[test]
 fn worker_limit_respects_both_budgets() -> Result<()> {

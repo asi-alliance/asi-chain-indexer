@@ -105,6 +105,57 @@ report availability through finalization and proving that a descendant can
 still recover a delayed invocation. This experiment provides no such retention
 guarantee, so the queue does not add a finality gate.
 
+### Blocked replay jobs
+
+The [ready replay index](../migrations/README.md#ready-replay-index) stores the
+number of outstanding direct parents per job. Only pending jobs at zero enter
+the due index. Status still scans the queue once for exact counts, the oldest
+job and the earliest incomplete height. The same statement uses a second
+index to sample up to ten jobs, listing stopped jobs first.
+
+The [benchmark](../crates/indexer/src/storage/tests/queue/backlog.rs) uses
+disposable PostgreSQL 18.6 databases with `pg_stat_statements` preloaded.
+Set `INDEXER_STORAGE_TEST_ADMIN_URL` to a loopback role able to create
+databases and the extension. For the control, copy only the benchmark module
+into `d395e7b` and add `mod backlog;` to `storage/tests/queue.rs`.
+
+```sh
+INDEXER_BACKLOG_BENCH=1 cargo test --release --locked replay_backlog_benchmark -- --ignored --nocapture
+```
+
+The test seeds a chain of empty jobs with an exhausted root at schema
+`20261230160800`, applies pending migrations and analyzes the queue. It calls
+the actual scheduler query with four slots and no running jobs, checks status,
+then queues an independent sibling due after the blocked chain. Each number is
+the median of three runs, each using five warm calls including the database
+round trip. Values show the control followed by revision `20270101210036`.
+
+| Jobs | Empty poll ms | Late sibling ms | Replay status ms |
+| ---: | ---: | ---: | ---: |
+| 1,000 | 1.105 → 0.632 | 1.166 → 0.357 | 1.780 → 1.152 |
+| 20,000 | 14.880 → 0.463 | 10.787 → 0.374 | 47.017 → 4.615 |
+| 100,000 | 55.605 → 0.607 | 61.979 → 0.539 | 412.002 → 18.882 |
+
+At 100,000 jobs, the five status calls together read 3,605 temporary blocks
+and wrote 3,605 on the control. No other run used temporary blocks.
+
+A separate run queues 1,024 empty blocks on four independent chains through
+`Store::index_block`, stops and requeues the four roots, then starts the real
+workers with an eight-connection pool. A loopback reader calls `GET /status`
+with a 10 ms pause until coverage reaches height 256. Throughput includes that
+last poll. Enqueue and completion measure mean SQL execution time for the job
+insert and delete, including triggers. Each cell reports the median of three runs.
+
+| Workers | Jobs/s | Status p95 ms | Enqueue ms | Completion ms |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 291.8 → 379.4 | 5.876 → 3.406 | 0.0701 → 0.2409 | 0.0328 → 0.3631 |
+| 4 | 2,303.0 → 2,466.9 | 10.915 → 15.056 | 0.0941 → 0.2962 | 0.0169 → 0.2017 |
+
+The index shifts work to enqueue and completion. Four-worker status p95 rose
+in these short runs with only 25–34 requests per run. Empty jobs exercise
+database scheduling and ledger commits without observer or decoding costs.
+These synthetic rates do not predict live throughput.
+
 ## Whole-service comparison with the Python Indexer
 
 The standalone Indexer was compared with the Python Indexer on identical

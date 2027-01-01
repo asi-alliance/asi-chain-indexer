@@ -331,6 +331,11 @@ impl Store {
         }
         maintenance::block_bonds(&mut tx, hash, height, self.decimals, items(info, "bonds")?)
             .await?;
+        if height > 0 && self.replay_wake.is_some() {
+            // Enqueue locks outstanding parent jobs. Replay locks its own job
+            // before deployment rows, so the writer must use that order too.
+            deferred::enqueue(&mut tx, hash, height, deploys).await?;
+        }
         if self.replay_wake.is_some() && ids.len() > 1 {
             // Replay locks canonical owners in this order as well.
             sqlx::query("SELECT deploy_id FROM deployments WHERE deploy_id=ANY($1) ORDER BY deploy_id FOR UPDATE")
@@ -375,7 +380,7 @@ impl Store {
             )
             .await?
         } else if self.replay_wake.is_some() {
-            deferred::enqueue(&mut tx, hash, height, deploys, &ids).await?;
+            deferred::remove_stale_transfers(&mut tx, &ids).await?;
         } else if self.extract && parents.len() >= 2 {
             lifecycle::merge_aliases(&mut tx, hash).await?
         }
