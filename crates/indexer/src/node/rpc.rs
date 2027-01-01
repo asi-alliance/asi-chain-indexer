@@ -180,6 +180,8 @@ pub(super) fn missing(message: DynamicMessage) -> Result<super::MissingBlock> {
 
 #[cfg(test)]
 pub(super) mod tests {
+    mod reuse;
+
     use super::*;
     use axum::{Router, routing::post};
     use futures::{StreamExt, future, stream};
