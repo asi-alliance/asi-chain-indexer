@@ -14,6 +14,10 @@ migrate` command.
 | `20261226222400_restore_network_metrics_lookback.sql` | Restores missing buckets throughout the lookback while preserving the existing grid. |
 | `20261227010000_transfer_replay_jobs.sql` | Adds durable jobs and marks pre-existing history as unverified. |
 | `20261230160800_fix_block_deployment_counts.sql` | Repairs block deployment counts and keeps them current when a deploy moves to another hash. |
+| `20270101180000_bound_block_traversal.sql` | Visits each reachable hash once and bounds ancestor and descendant queries. |
+| `20270101210033_index_transfer_aliases.sql` | Tracks repeated transfer deploys and records ancestry for unresolved aliases. |
+| `20270101210035_batch_deployment_counts.sql` | Groups deployment count changes by affected block hash after each statement. |
+| `20270101210036_index_ready_replays.sql` | Counts unfinished direct parents and indexes runnable replay jobs. |
 | `<timestamp>_<description>.sql` | Future forward-only revisions, applied in version order. |
 
 The replay migration does not reconstruct jobs from current deployment owners.
@@ -85,6 +89,21 @@ schema.
 
 ## Existing database
 
+### Already managed by the Rust Indexer
+
+Back up PostgreSQL and verify a restore before the upgrade. Stop all writers
+and replay workers. Use the new binary to run `asi-chain-indexer migrate status`
+and check that applied versions have no missing or modified files. Run
+`asi-chain-indexer migrate upgrade`, then repeat `migrate status`. Expect
+`current: 20270101210036` and `pending: none`. Run the
+[deployment count check](#block-deployment-counts) and restart the new writer.
+
+Each revision commits separately. If one fails, leave writers stopped,
+resolve the cause and retry the upgrade. Rollback requires the previous
+binary and its matching database backup. Do not baseline a tracked database.
+
+### Adopting a legacy database
+
 A database that already has the historical 000–009 schema (including one managed
 by the Python Indexer's Alembic commands) is at the baseline level. To transfer
 ownership of future migrations to the Rust runner:
@@ -93,9 +112,11 @@ ownership of future migrations to the Rust runner:
 2. Run `asi-chain-indexer migrate baseline`. It compares the whole public catalog
    with the embedded baseline profile. A mismatch lists the affected objects and
    records nothing.
-3. Run `asi-chain-indexer migrate upgrade` to apply the forward revisions through
-   the [block deployment count repair](#block-deployment-counts).
-4. Run `asi-chain-indexer migrate status` and confirm `current: 20261230160800`
+3. Run `asi-chain-indexer migrate upgrade`. This applies the
+   [traversal limits](#block-traversal), [alias indexes](#transfer-alias-indexes),
+   [deployment count triggers](#block-deployment-counts) and
+   [ready replay index](#ready-replay-index) in order.
+4. Run `asi-chain-indexer migrate status` and confirm `current: 20270101210036`
    with no pending versions.
 5. Start the Rust writer. The existing `alembic_version` table may stay; it is
    ignored by the catalog comparison and never modified.
@@ -107,6 +128,57 @@ never run a bare `alembic stamp` on a database that the Rust runner tracks.
 `baseline` accepts only the exact baseline schema. It cannot adopt a database
 that already contains later revisions from another tool; those databases must be
 recreated or upgraded by their owning tool first.
+
+## Block traversal
+
+Revision `20270101180000` replaces `get_block_ancestors(varchar)` and
+`get_block_descendants(varchar)` in place. It keeps both result views, the
+`p_block_hash` argument and the existing Hasura permissions. The migration
+only changes functions. No block data needs to be rewritten or reindexed.
+
+The read-only helper follows parent edges in breadth-first order. It marks
+the input as seen and excludes it from the result. The first visit gives
+the minimum depth even when paths have different lengths. Siblings at one
+height keep distinct hashes. As before, only hashes with a row in `blocks`
+appear in the result.
+
+Each invocation allows up to 100,000 distinct reachable hashes excluding
+the input, 500,000 traversed edges and 2,000,000 hash comparisons in the
+visited set. Missing parent hashes count toward the budget. The separate
+edge and comparison limits bound dense graphs and long collision chains.
+Exceeding any limit raises SQLSTATE `54000` before the function emits rows.
+Public Hasura can report a generic `database query error` without the SQL
+detail. Treat a GraphQL error as a failed traversal. Reducing the page size
+does not reduce the work. The existing Hasura limit of 5,000 returned rows
+and the [statement timeout](../docs/configuration.md#hasura-timeouts) still
+apply independently.
+
+For a block detail page, query the existing one-hop relationships directly.
+This avoids a full traversal even when a block has a long history. Each
+list below returns at most 50 edges. Request further pages for wider sets.
+
+```graphql
+query Neighbors($hash: String!) {
+  blocks(where: {block_hash: {_eq: $hash}}) {
+    block_number
+    parent_links(limit: 50, order_by: {parent_index: asc}) {
+      parent_index
+      parent_hash
+    }
+    child_links(limit: 50, order_by: {block_hash: asc}) {
+      block_hash
+    }
+  }
+}
+```
+
+The queue stores one hash, depth and collision link per discovered hash,
+plus the input. A fixed array of 65,536 bucket heads indexes the queue.
+Each hash is expanded once using the existing parent or child lookup key.
+The final join and sort operate on at most one result per discovered hash.
+PostgreSQL can still use memory for query plans and temporary files for
+large results. Concurrent calls have separate budgets. See the
+[traversal measurements](../docs/performance.md#block-traversal).
 
 ## Block deployment counts
 
@@ -133,16 +205,74 @@ LIMIT 50;
 COMMIT;
 ```
 
-The migration checks all blocks and assignments for mismatches.
+Revision `20261230160800` checks all blocks and assignments for mismatches.
 It updates only incorrect counts, including nulls and blocks that lost their
 last deployment. The trigger change and repair commit together. Both tables
 are locked against writes for the duration of the transaction. Ordinary reads
 can continue and see the repair on a new snapshot after commit.
 
+Revision `20270101210035` replaces the row trigger in place with three
+`AFTER STATEMENT` triggers. Each applies the net change per block hash in
+hash order and skips zero deltas. A mixed upsert fires both the update and
+insert triggers, so the destination can change twice. Each 512-row writer
+chunk is a separate statement. This revision blocks deployment writes during
+the change and needs no second scan of existing assignments.
+
+Upgrade the writer and schema together. The writer from v0.3.0 rejects the
+new triggers at startup. The new writer rejects the old row trigger. For a
+rollback, restore the pre-upgrade backup with the matching writer. API and
+Hasura consumers keep the same `deployment_count` semantics.
+
 Confirm `migrate status` reports no pending migrations and the check returns
 no rows in the selected range before restarting the writer. If the migration
 times out, it rolls back. Check for active writers and allow enough time for
 the full scan with `MIGRATION_STATEMENT_TIMEOUT_SECONDS` before retrying.
+
+## Transfer alias indexes
+
+Back up the database, stop writers and run `asi-chain-indexer migrate upgrade`.
+Revision `20270101210033` locks `native_transfer_calls` against writes while
+grouping existing zero-index calls once and installing an insert trigger.
+Readers can continue. Allow time for this scan when setting
+`MIGRATION_STATEMENT_TIMEOUT_SECONDS`. The trigger and data commit together.
+Check for pending migrations before restarting writers.
+
+`native_transfer_repeated_deploys` stores one ID per deploy seen with at
+least two zero-index calls. The trigger checks new observations under the
+deployment row lock. Replaying a known observation leaves this set unchanged.
+The writer requires the table and trigger at startup.
+
+`native_transfer_alias_reach` starts empty. Merges populate it only for
+unresolved endpoints with known ancestry. The writer relies on immutable
+block hashes and parent lists. It revisits parent edges if a checkpoint
+does not cover every current target, including observations added during
+repair. Missing parents prevent the writer from caching incomplete answers.
+Both tables are internal. No transfer replay or ledger rewrite is required
+for this upgrade. See the [merge measurements](../docs/performance.md#transfer-alias-checkpoints).
+
+## Ready replay index
+
+Back up the database, stop the writer and replay workers, and run
+`asi-chain-indexer migrate upgrade`. Revision `20270101210036` locks the
+replay queue for the transaction, including reads. It counts every outstanding
+direct parent from `block_parents` and existing jobs, preserving stored deploy
+order, retry deadlines, stopped states and gaps. Allow time and disk space for
+the backfill and indexes when the queue is large. Confirm `migrate status`
+reports no pending revisions before restarting the new binary.
+
+Use the new writer even with synchronous extraction. It validates the queue
+schema at startup. The old writer takes deployment locks before inserting a
+job and can deadlock with a worker on the upgraded schema. Restore the backup
+and matching binary together if rollback is necessary.
+
+The writer stores parent edges before inserting a job. Its enqueue trigger
+locks outstanding parents in hash order before the writer locks deployment
+rows. A worker locks its job, rechecks the actual parent jobs and locks queued
+children in hash order before it locks deployments. A late sibling can share
+both a child and a deployment, so both transactions lock the child first.
+Job deletion updates the children in the same transaction. A stopped parent
+continues to block its children through [requeue](../docs/configuration.md#durable-transfer-replay).
+Keep the default PostgreSQL `READ COMMITTED` isolation for these transactions.
 
 ## Network metrics rollup
 

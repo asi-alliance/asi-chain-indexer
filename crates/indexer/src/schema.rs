@@ -89,14 +89,20 @@ WITH relations(name, kind) AS (
     SELECT unnest(ARRAY['blocks','block_parents','block_validators','deployments','transfers',
         'pending_deploys','validators','validator_bonds','balance_states','epoch_transitions',
         'network_stats','indexer_state','native_transfer_calls','native_transfer_results',
+        'native_transfer_repeated_deploys','native_transfer_alias_reach',
         'native_transfer_result_aliases','block_heights','network_tps_seconds','transfer_replay_jobs']), 'table'
     UNION ALL SELECT unnest(ARRAY['native_transfer_lifecycle','block_heights_view','network_peak_tps_view']), 'view'
 ), columns(rel, col, typ) AS (
     VALUES ('blocks','token_decimals','integer'), ('blocks','block_size','bigint'),
         ('blocks','deployment_count','integer'),
+        ('native_transfer_repeated_deploys','deploy_id','text'),
+        ('native_transfer_alias_reach','target_hash','text'),
+        ('native_transfer_alias_reach','merge_hash','text'),
+        ('native_transfer_alias_reach','reached','boolean'),
         ('transfer_replay_jobs','block_hash','text'), ('transfer_replay_jobs','block_number','bigint'),
         ('transfer_replay_jobs','deploys','jsonb'), ('transfer_replay_jobs','state','text'),
         ('transfer_replay_jobs','attempts','integer'), ('transfer_replay_jobs','failure','text'),
+        ('transfer_replay_jobs','unresolved_parents','integer'),
         ('transfer_replay_jobs','queued_at','timestamp with time zone'),
         ('transfer_replay_jobs','next_attempt','timestamp with time zone'),
         ('deployments','deployment_action','text'), ('transfers','event_index','integer'),
@@ -143,14 +149,49 @@ WITH relations(name, kind) AS (
         OR p.proretset IS DISTINCT FROM e.returns_set OR p.provolatile::text IS DISTINCT FROM e.volatility
         OR p.pronargdefaults IS DISTINCT FROM 2
     UNION ALL
-    SELECT 'trigger public.deployments.update_deployment_count (including block_hash updates)' WHERE NOT EXISTS (
+    -- AFTER STATEMENT triggers have only the INSERT (4), DELETE (8) or UPDATE (16) bit.
+    SELECT 'trigger public.deployments.' || e.name
+    FROM (VALUES
+        ('update_deployment_count', 4, NULL, 'changed_deployments'),
+        ('update_deployment_count_on_delete', 8, 'changed_deployments', NULL),
+        ('update_deployment_count_on_update', 16, 'old_deployments', 'new_deployments')
+    ) AS e(name, event, old_table, new_table)
+    WHERE NOT EXISTS (
         SELECT FROM pg_catalog.pg_trigger t
-        JOIN pg_catalog.pg_attribute a ON a.attrelid=t.tgrelid AND a.attname='block_hash'
-        WHERE t.tgrelid=to_regclass('public.deployments') AND t.tgname='update_deployment_count'
+        WHERE t.tgrelid=to_regclass('public.deployments') AND t.tgname=e.name
           AND t.tgfoid=to_regprocedure('public.update_block_deployment_count()')
-          AND t.tgenabled IN ('O','A')
-          AND t.tgtype=29 -- AFTER ROW (1) on INSERT (4), DELETE (8) and UPDATE (16)
-          AND (t.tgattr=''::int2vector OR a.attnum=ANY(t.tgattr))
+          AND t.tgenabled IN ('O','A') AND t.tgtype=e.event
+          AND t.tgoldtable::text IS NOT DISTINCT FROM e.old_table
+          AND t.tgnewtable::text IS NOT DISTINCT FROM e.new_table
+    )
+    UNION ALL
+    SELECT 'trigger public.native_transfer_calls.track_repeated_transfer_deploys' WHERE NOT EXISTS (
+        SELECT FROM pg_catalog.pg_trigger t
+        WHERE t.tgrelid=to_regclass('public.native_transfer_calls')
+          AND t.tgname='track_repeated_transfer_deploys'
+          AND t.tgfoid=to_regprocedure('public.track_repeated_transfer_deploys()')
+          AND t.tgenabled IN ('O','A') AND t.tgtype=4 -- AFTER INSERT, statement level
+          AND t.tgnewtable='inserted_calls'
+    )
+    UNION ALL
+    SELECT 'trigger public.transfer_replay_jobs.' || e.name
+    FROM (VALUES
+        ('count_replay_parents', 7), -- BEFORE INSERT ROW
+        ('update_replay_children', 13) -- AFTER INSERT OR DELETE ROW
+    ) AS e(name, kind)
+    WHERE NOT EXISTS (
+        SELECT FROM pg_catalog.pg_trigger t
+        WHERE t.tgrelid=to_regclass('public.transfer_replay_jobs')
+          AND t.tgname=e.name AND t.tgtype=e.kind AND t.tgenabled IN ('O','A')
+          AND t.tgfoid=to_regprocedure(format('public.%I()', e.name))
+          AND t.tgqual IS NULL
+    )
+    UNION ALL
+    SELECT 'index public.transfer_replay_ready' WHERE NOT EXISTS (
+        SELECT FROM pg_catalog.pg_index i
+        WHERE i.indrelid=to_regclass('public.transfer_replay_jobs')
+          AND i.indexrelid=to_regclass('public.transfer_replay_ready')
+          AND i.indisvalid AND i.indisready AND i.indpred IS NOT NULL
     )
     UNION ALL
     SELECT 'unique key on public.network_tps_seconds(second_start)' WHERE NOT EXISTS (
@@ -224,6 +265,15 @@ pub(crate) mod tests {
             ALTER TABLE public.network_tps_seconds RENAME deployments_count TO old_count;
             ALTER TABLE public.network_tps_seconds DROP CONSTRAINT network_tps_seconds_pkey;
             ALTER TABLE public.deployments DISABLE TRIGGER update_deployment_count;
+            ALTER TABLE public.native_transfer_calls DISABLE TRIGGER track_repeated_transfer_deploys;
+            DROP TRIGGER update_deployment_count_on_delete ON public.deployments;
+            CREATE OR REPLACE TRIGGER update_deployment_count_on_update
+            AFTER UPDATE ON public.deployments
+            REFERENCING OLD TABLE AS wrong_name NEW TABLE AS new_deployments
+            FOR EACH STATEMENT EXECUTE FUNCTION public.update_block_deployment_count();
+            ALTER TABLE public.transfer_replay_jobs DISABLE TRIGGER count_replay_parents;
+            DROP TRIGGER update_replay_children ON public.transfer_replay_jobs;
+            DROP INDEX public.transfer_replay_ready;
             ALTER TABLE public.pending_deploys ALTER COLUMN phlo_price TYPE numeric(20,0);",
         )
         .execute(&mut *tx)
@@ -234,6 +284,12 @@ pub(crate) mod tests {
             "public.network_tps_seconds.deployments_count",
             "unique key on public.network_tps_seconds(second_start)",
             "public.deployments.update_deployment_count",
+            "public.native_transfer_calls.track_repeated_transfer_deploys",
+            "public.deployments.update_deployment_count_on_delete",
+            "public.deployments.update_deployment_count_on_update",
+            "public.transfer_replay_jobs.count_replay_parents",
+            "public.transfer_replay_jobs.update_replay_children",
+            "index public.transfer_replay_ready",
             "public.pending_deploys.phlo_price",
         ] {
             ensure!(
