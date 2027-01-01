@@ -162,9 +162,11 @@ and matching binary together if rollback is necessary.
 
 The writer stores parent edges before inserting a job. Its enqueue trigger
 locks outstanding parents in hash order before the writer locks deployment
-rows. Completing a replay locks its job and rechecks the actual parent jobs.
-Deletion releases each immediate child in the same transaction. A stopped
-parent continues to block its children through [requeue](../docs/configuration.md#durable-transfer-replay).
+rows. A worker locks its job, rechecks the actual parent jobs and locks queued
+children in hash order before it locks deployments. A late sibling can share
+both a child and a deployment, so both transactions lock the child first.
+Job deletion updates the children in the same transaction. A stopped parent
+continues to block its children through [requeue](../docs/configuration.md#durable-transfer-replay).
 Keep the default PostgreSQL `READ COMMITTED` isolation for these transactions.
 
 ## Network metrics rollup

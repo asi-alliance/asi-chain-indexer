@@ -75,7 +75,7 @@ async fn upgrade_indexes_existing_dependencies_and_preserves_coverage() -> Resul
         sqlx::query("DELETE FROM transfer_replay_jobs WHERE block_hash='a'")
             .execute(&mut *tx)
             .await?;
-        // The second parent's trigger waits for the same merge row.
+        // The second parent waits for the same merge row before publication.
         let first = async {
             wait_for_blocked_session(&mut tx).await?;
             tx.commit().await?;
@@ -192,6 +192,77 @@ async fn late_parent_blocks_an_already_queued_child() -> Result<()> {
         ensure!(db.publish_replay("child", &[], vec![]).await.is_err());
         db.publish_replay("parent", &[], vec![]).await?;
         ensure!(db.ready_replays(&[], 1).await? == ["child"]);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn late_sibling_sharing_a_deploy_and_child_cannot_deadlock_replay() -> Result<()> {
+    with_database(async |pool| {
+        migrate::migrator().run(pool).await?;
+        let db = Store::new(pool.clone(), 18, 0, Arc::default()).with_replay_queue(true);
+        let allowed = HashSet::from(["b".into()]);
+        let sibling = |id| block(id, 1, &[], vec![deploy("shared")]);
+        db.index_block(&sibling("a"), None, &allowed).await?;
+        db.index_block(&block("child", 2, &["a", "b"], vec![]), None, &allowed)
+            .await?;
+
+        // Pause the worker after it locks the shared deployment, just before
+        // the DELETE trigger decrements the child's parent count.
+        sqlx::raw_sql(
+            "CREATE FUNCTION pause_ack() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN PERFORM pg_advisory_xact_lock(14852,10001); RETURN OLD; END $$;
+             CREATE TRIGGER pause_ack BEFORE DELETE ON transfer_replay_jobs
+             FOR EACH ROW WHEN (OLD.block_hash='a') EXECUTE FUNCTION pause_ack()",
+        )
+        .execute(pool)
+        .await?;
+        let mut gate = pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(14852,10001)")
+            .execute(&mut *gate)
+            .await?;
+        let deploys = db.replay_deploys("a").await?;
+        let wire = report("a", "shared", vec![call(), response(true)]);
+        let events = db.decode_trace(wire, "a", &["shared"])?;
+        let (start, go) = tokio::sync::oneshot::channel();
+        let writer = async {
+            go.await?;
+            db.index_block(&sibling("b"), None, &allowed).await
+        };
+        let release = async {
+            wait_for_blocked_session(&mut gate).await?;
+            start.send(()).unwrap();
+            // The late sibling now waits on the worker. Before the fix it
+            // held the child and waited on the deployment in reverse order.
+            while !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT FROM pg_locks worker, pg_locks writer
+                 WHERE NOT worker.granted AND NOT writer.granted
+                   AND pg_backend_pid()=ANY(pg_blocking_pids(worker.pid))
+                   AND worker.pid=ANY(pg_blocking_pids(writer.pid)))",
+            )
+            .fetch_one(&mut *gate)
+            .await?
+            {
+                sleep(Duration::from_millis(5)).await;
+            }
+            gate.commit().await?;
+            Ok(())
+        };
+        timeout(Duration::from_secs(10), async {
+            tokio::try_join!(release, db.publish_replay("a", &deploys, events), writer)
+        })
+        .await??;
+        ensure!(unresolved(pool, "child").await? == 1);
+        ensure!(db.ready_replays(&[], 1).await? == ["b"]);
+        let deploys = db.replay_deploys("b").await?;
+        let wire = report("b", "shared", vec![call()]);
+        let events = db.decode_trace(wire, "b", &["shared"])?;
+        db.publish_replay("b", &deploys, events).await?;
+        ensure!(db.ready_replays(&[], 1).await? == ["child"]);
+        db.publish_replay("child", &[], vec![]).await?;
+        ensure!(aliased_calls(pool).await? == [("shared".into(), "b".into(), "a".into())]);
         Ok(())
     })
     .await
