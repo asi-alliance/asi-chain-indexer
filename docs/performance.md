@@ -156,6 +156,43 @@ Fixture digests:
 | 500 × 10 | `6369162e7bf61e60a25c226fb64d6aa66f890234d3510e52ad44bd0ab42f8139` |
 | 1,000 × 50 | `56a891aa7cd8e3753ecf97913f64f034d5d2f943cbe6371b2957cabed497343b` |
 
+## Transfer bucket reconciliation
+
+The [writer](../crates/indexer/src/storage/intents.rs) aggregates each batch
+of timestamps into an integer multirange. On PostgreSQL 18.6 the aggregate ran
+once as an InitPlan. A single scan of 8,640 buckets selected 1, 3 or 500 rows
+for an index-only recount on `idx_transfers_timestamp_id`. The previous join
+rejected 4,319,500 pairs on the clustered input and scanned the buckets again
+to update the matches.
+
+The fixture starts with a maximum block timestamp of 40,000,000 ms and
+20,000 transfers at one-second intervals from 1,000 ms. Refresh 720 hours
+with 300-second buckets. For each data condition run these cases in order on
+the same database, retaining writes. Supply one timestamp at 1,000 ms,
+the first 500 one-second points, then 500 sparse points at
+`40000000 - i * 5100000` ms for `i` from 1 to 500. Use default JIT settings,
+disable autovacuum on the two measured tables, and either analyze after
+loading or additionally vacuum and analyze both before each case.
+
+| Data | Input | Lock window, ms | Backfill, ms | Replay, transfers/s |
+| --- | --- | ---: | ---: | ---: |
+| Fresh | 1 | 128.67 → 5.85 | 160.49 → 9.73 | 6.1 → 66.4 |
+| Fresh | 500 clustered | 1,707.82 → 6.84 | 1,791.12 → 87.39 | 1,877 → 3,536 |
+| Fresh | 500 sparse | 1,350.53 → 10.86 | 1,504.09 → 172.53 | — |
+| Vacuumed | 1 | 7.05 → 5.55 | 21.02 → 8.32 | 18.5 → 71.4 |
+| Vacuumed | 500 clustered | 1,755.04 → 6.72 | 1,757.31 → 77.81 | 1,839 → 3,584 |
+| Vacuumed | 500 sparse | 1,336.62 → 10.82 | 1,453.42 → 97.09 | — |
+
+Arrows compare the previous join with the multirange query on disposable
+databases. After one warm-up, measure the elapsed time from return of the
+advisory lock statement through commit of the prepared update (median of
+five), then run `EXPLAIN (ANALYZE, BUFFERS, TIMING OFF)`. Backfill measures
+the complete `backfill_transfer_intents` call with one or 500 valid stored
+terms (median of three). Replay measures `publish_replay` with predecoded
+successful calls (median of five). All transfers in a replayed block share
+one timestamp, so a sparse replay column would duplicate that case. These
+single-worker measurements exclude network fetches and competing writers.
+
 ## Merge aliases batch profile
 
 `merge_aliases` runs for every DAG merge and is separate from catch-up. This
