@@ -4,7 +4,9 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.3.0] - Unreleased
+## [Unreleased]
+
+## [0.3.0] - 2027-01-01
 
 **Upgrade from v0.2.0.** Stop the writer and replay workers, back up
 PostgreSQL and verify a restore. Run the [five forward migrations](migrations/README.md#existing-database)
@@ -186,6 +188,7 @@ at `38e6c716dbe240061a214a4497c4bb9ca9f306a2`.
 - Hasura v2.51.4 with numeric stringification enabled; metadata remains in
   `asi-chain-indexer`.
 
-[0.3.0]: https://github.com/asi-alliance/asi-chain-indexer/compare/v0.2.0...6e0c05fd772a326c98d57df2c77a1a2dfff48a2a
+[Unreleased]: https://github.com/asi-alliance/asi-chain-indexer/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/asi-alliance/asi-chain-indexer/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/asi-alliance/asi-chain-indexer/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/asi-alliance/asi-chain-indexer/releases/tag/v0.1.0
