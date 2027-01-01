@@ -25,6 +25,9 @@ versions. Restore the backup and previous binary together for rollback.
   only the transfer buckets covered by a batch of timestamps.
 - [#44](https://github.com/asi-alliance/asi-chain-indexer/pull/44) indexes
   ready replay jobs and tracks outstanding parent jobs as they change.
+- [#48](https://github.com/asi-alliance/asi-chain-indexer/pull/48) lets
+  concurrent `/status` requests share the same count query after a cache
+  invalidation. Each request still reads the current cursor and replay state.
 - [#42](https://github.com/asi-alliance/asi-chain-indexer/pull/42) shortens
   waits between full pages during [catch-up](docs/configuration.md#catch-up-pacing).
   Set `SYNC_CATCH_UP_PAGES=1` for the previous pacing.

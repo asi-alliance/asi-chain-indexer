@@ -1,5 +1,7 @@
 mod reads;
 mod status;
+#[cfg(test)]
+mod tests;
 
 use crate::{
     config::{self, Config},
@@ -21,15 +23,15 @@ use sqlx::PgPool;
 use std::{
     collections::{HashMap, VecDeque},
     future::Future,
-    sync::{Arc, Mutex, atomic::Ordering},
+    sync::{Arc, Mutex, Weak, atomic::Ordering},
     time::{Duration, Instant},
 };
-use tokio::sync::watch;
+use tokio::sync::{OnceCell, watch};
 
 type HttpResult = Result<Response, ApiError>;
 type BalanceReceiver = watch::Receiver<Option<(StatusCode, Value)>>;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct ApiError(StatusCode, &'static str);
 impl From<sqlx::Error> for ApiError {
     fn from(err: sqlx::Error) -> Self {
@@ -57,10 +59,28 @@ impl CacheKey {
         }
     }
 }
+type CountsLoad = OnceCell<Result<Arc<Value>, ApiError>>;
+
 #[derive(Default)]
 struct Cache {
     generation: u64,
     entries: VecDeque<(CacheKey, Arc<Value>)>,
+    loading_counts: Weak<CountsLoad>,
+}
+
+impl Cache {
+    // Only the callers own the load. Dropping every request cancels it,
+    // and a completed error or evicted value never acts as a cache hit.
+    fn counts_load(&mut self) -> Arc<CountsLoad> {
+        if let Some(load) = self.loading_counts.upgrade()
+            && !load.initialized()
+        {
+            return load;
+        }
+        let load = Arc::new(CountsLoad::new());
+        self.loading_counts = Arc::downgrade(&load);
+        load
+    }
 }
 
 struct App {
@@ -84,7 +104,7 @@ impl App {
             return Ok(Arc::new(load.await?));
         }
         let endpoint = key.endpoint();
-        let generation = {
+        let (generation, counts) = {
             let mut cache = self.cache.lock().expect("cache lock");
             let generation = self.metrics.generation.load(Ordering::Acquire);
             if cache.generation != generation {
@@ -93,6 +113,7 @@ impl App {
                     .with_label_values(&["invalidate"])
                     .inc_by(cache.entries.len() as u64);
                 cache.entries.clear();
+                cache.loading_counts = Weak::new();
                 cache.generation = generation;
             }
             if let Some(pos) = cache.entries.iter().position(|(k, _)| k == &key) {
@@ -102,12 +123,26 @@ impl App {
                 self.metrics.cache_hits.with_label_values(&[endpoint]).inc();
                 return Ok(value);
             }
-            generation
+            let counts = (key == CacheKey::Counts).then(|| cache.counts_load());
+            (generation, counts)
         };
         self.metrics
             .cache_misses
             .with_label_values(&[endpoint])
             .inc();
+        let fill = || self.fill_cache(generation, key, load);
+        match counts {
+            Some(cell) => cell.get_or_init(fill).await.clone(),
+            None => fill().await,
+        }
+    }
+
+    async fn fill_cache(
+        &self,
+        generation: u64,
+        key: CacheKey,
+        load: impl Future<Output = Result<Value, ApiError>>,
+    ) -> Result<Arc<Value>, ApiError> {
         let value = Arc::new(load.await?);
         let mut cache = self.cache.lock().expect("cache lock");
         if generation == self.metrics.generation.load(Ordering::Acquire) {
