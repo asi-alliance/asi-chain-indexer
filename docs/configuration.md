@@ -90,6 +90,27 @@ writer on the same database is rejected, including one started for
 `reindex-transfers` or `backfill-transfer-intents`. Neither `backfill-finality`
 nor `requeue-transfer` takes the writer lock.
 
+### Hasura timeouts
+
+The [Hasura overlay](../docker-compose.hasura.yml) sets
+`HASURA_STATEMENT_TIMEOUT_MS` to 30000 milliseconds by default. It passes
+the value to PostgreSQL through [`PGOPTIONS`](https://www.postgresql.org/docs/18/libpq-envars.html)
+on new Hasura connections. This includes metadata operations made by Hasura.
+The writer, migrations and metrics refresh keep their own settings.
+
+PostgreSQL [cancels the statement](https://www.postgresql.org/docs/18/runtime-config-client.html#GUC-STATEMENT-TIMEOUT)
+even if the HTTP client has already disconnected. A row limit alone can leave
+PostgreSQL walking and sorting a large block history. The timeout applies to
+each statement separately and does not cap memory or concurrent requests.
+
+Use a positive integer in milliseconds. Zero disables the deadline. Recreate
+only Hasura to replace its connection pool after changing the value.
+For a separate deployment, set `PGOPTIONS=-c statement_timeout=30000` on
+the Hasura service. An explicit `options` parameter in the database URL
+takes precedence, so include the timeout there if that parameter is present.
+Verify `SHOW statement_timeout` through the Hasura source, since a separate
+`psql` session can have a different value.
+
 ## Network metrics rollup
 
 These variables configure the `metrics-cron` service. They are not read by the
