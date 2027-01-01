@@ -1,10 +1,16 @@
 use super::*;
-use crate::trace::{DeployEvents, Event, ascii_json};
+use crate::node::Profile;
+use crate::trace::{DeployEvents, Event, NativeChannel, ascii_json};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
 
+// A reply can arrive in a later block, long after the call was decoded.
+// Vault keys are canonical JSON objects and cannot start with this prefix.
+const WALLET_PREFIX: &str = "wallet:";
+
 struct Call {
     id: String,
+    kind: NativeChannel,
     block: String,
     deploy: String,
     index: i32,
@@ -58,8 +64,14 @@ async fn load_history(
         .bind(hash).bind(channels).fetch_all(db).await?;
     let mut groups = HashMap::<(String, i32, String), Vec<(Call, bool)>>::new();
     for row in rows {
+        let key: &str = row.try_get("return_channel")?;
+        let (kind, channel) = match key.strip_prefix(WALLET_PREFIX) {
+            Some(raw) => (NativeChannel::Wallet, raw),
+            None => (NativeChannel::Vault, key),
+        };
         let c = Call {
             id: row.try_get("id")?,
+            kind,
             block: row.try_get("block_hash")?,
             deploy: row.try_get("deploy_id")?,
             index: row.try_get("event_index")?,
@@ -70,7 +82,7 @@ async fn load_history(
             aliases: vec![],
         };
         groups
-            .entry((c.deploy.clone(), c.index, row.try_get("return_channel")?))
+            .entry((c.deploy.clone(), c.index, channel.to_owned()))
             .or_default()
             .push((c, row.try_get("completed")?));
     }
@@ -84,7 +96,10 @@ async fn load_history(
         let mut first = group.next().expect("nonempty invocation group");
         for alias in group {
             ensure!(
-                first.from == alias.from && first.to == alias.to && first.amount == alias.amount,
+                first.kind == alias.kind
+                    && first.from == alias.from
+                    && first.to == alias.to
+                    && first.amount == alias.amount,
                 "conflicting duplicate native invocations"
             );
             first.aliases.push(alias.id);
@@ -149,6 +164,7 @@ pub(super) async fn reconcile(
     deploys: &[Value],
     reports: Vec<DeployEvents>,
     owned: Option<&HashSet<String>>,
+    profile: Profile,
 ) -> Result<u64> {
     let BlockRef {
         hash,
@@ -156,12 +172,23 @@ pub(super) async fn reconcile(
         time,
         decimals,
     } = block;
-    let channels = reports
+    let mut channels = reports
         .iter()
         .flat_map(|d| d.events.iter().map(Event::channel))
         .collect::<HashSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
+    // Both protocols can use the same return channel. Match the channel first,
+    // then validate the reply against the original invocation.
+    let wallet_keys: Vec<_> = if profile == Profile::CaCanary {
+        channels
+            .iter()
+            .map(|ch| format!("{WALLET_PREFIX}{ch}"))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    channels.extend(wallet_keys.iter().map(String::as_str));
     let mut tracks = load_history(db, hash, &channels).await?;
     if owned.is_some() {
         repair::prepare_movements(db).await?;
@@ -198,6 +225,7 @@ pub(super) async fn reconcile(
                 }
                 Event::Call {
                     channel,
+                    kind,
                     from,
                     to,
                     amount,
@@ -210,10 +238,15 @@ pub(super) async fn reconcile(
                         "concurrent native calls share a result channel"
                     );
                     let id = observation_id(hash, &deploy, index);
+                    let channel = match kind {
+                        NativeChannel::Wallet => format!("{WALLET_PREFIX}{channel}"),
+                        NativeChannel::Vault => channel,
+                    };
                     writes.calls.push(json!({"id":id,"deploy":deploy,"idx":index,"ch":channel,"src":from,"dst":to,"raw":amount,"dec":decimals}));
                     t.seen = true;
                     t.waiting.push(Call {
                         id,
+                        kind,
                         block: hash.to_owned(),
                         deploy: deploy.clone(),
                         index,
@@ -226,7 +259,7 @@ pub(super) async fn reconcile(
                 }
                 Event::Response {
                     channel,
-                    success,
+                    reply,
                     phase,
                     index,
                 } => {
@@ -245,7 +278,9 @@ pub(super) async fn reconcile(
                         "missing or ambiguous native transfer result"
                     );
                     let call = t.waiting.pop().unwrap();
-                    let success = success.context("malformed native transfer result")?;
+                    let success = reply
+                        .and_then(|r| r.outcome(call.kind))
+                        .context("malformed native transfer result")?;
                     results += 1;
                     let id = observation_id(hash, &deploy, index);
                     writes.results.push(json!({"id":id,"call":call.id,"deploy":deploy,"idx":index,"phase":phase,"success":success}));
@@ -260,6 +295,10 @@ pub(super) async fn reconcile(
                         ensure!(
                             valid(&call.from) && valid(&call.to),
                             "malformed successful native transfer identity"
+                        );
+                        ensure!(
+                            !call.amount.is_empty(),
+                            "successful transfer without a numeric amount"
                         );
                         ensure!(call.amount != "0", "successful transfer of zero");
                         let scaled = human(&call.amount, call.decimals)?;

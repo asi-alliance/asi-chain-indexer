@@ -163,7 +163,8 @@ async fn run(command: cli::Command, alerts: alerts::Alerts) -> Result<()> {
         metrics.clone(),
     )
     .with_transfer_extraction(cfg.transfers)
-    .with_replay_queue(queued);
+    .with_replay_queue(queued)
+    .with_profile(cfg.protocol);
     if command == cli::Command::BackfillIntents {
         let result = tokio::select! {
             result = db.backfill_transfer_intents() => result.map(|transfers| {
@@ -188,7 +189,7 @@ async fn run(command: cli::Command, alerts: alerts::Alerts) -> Result<()> {
         &cfg.host,
         cfg.grpc,
         cfg.http,
-        &cfg.protocol,
+        cfg.protocol,
         cfg.timeout,
         cfg.grpc_limit,
     )?
@@ -212,6 +213,9 @@ async fn run(command: cli::Command, alerts: alerts::Alerts) -> Result<()> {
         return services.backfill(from, to, batch, dry_run).await;
     }
     let mut writer = sync::Sync::new(db, node.clone(), metrics.clone(), cfg.clone()).await?;
+    if command == cli::Command::BackfillCaCanary {
+        return tokio::select! {result=writer.backfill_ca_canary()=>result, lost=watch_writer(lock)=>lost};
+    }
     if command == cli::Command::Repair {
         return tokio::select! {result=writer.repair_history()=>result, lost=watch_writer(lock)=>lost};
     }

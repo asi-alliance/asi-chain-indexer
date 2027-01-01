@@ -120,7 +120,7 @@ changes to refresh metadata.
 
 ## Build from source
 
-The pinned toolchain is Rust 1.97.0. Building needs `protoc` because both wire
+The pinned toolchain is Rust 1.97.0. Building needs `protoc` because all four wire
 profiles are compiled into the binary.
 
 ```sh
@@ -139,6 +139,7 @@ asi-chain-indexer --start-from 100                 # fresh database, first heigh
 asi-chain-indexer migrate status                   # schema version and pending work
 asi-chain-indexer migrate upgrade                  # apply pending migrations
 asi-chain-indexer migrate baseline                 # adopt the baseline schema
+asi-chain-indexer backfill-ca-canary               # repair Protocol 7 genesis and unknown costs
 asi-chain-indexer reindex-transfers                # repair native transfer history
 asi-chain-indexer requeue-transfer BLOCK_HASH      # retry a stopped transfer job
 asi-chain-indexer backfill-transfer-intents        # fill unverified source-derived transfers locally
@@ -170,12 +171,25 @@ and constraint. The settings operators change first:
 | --- | --- | --- |
 | `DATABASE_URL` | local `asichain` database | PostgreSQL connection string |
 | `NODE_HOST` / `GRPC_PORT` / `HTTP_PORT` | `localhost` / `40452` / `40453` | Observer endpoints |
-| `NODE_PROTOCOL_PROFILE` | `uint256` | `uint256` or `classic` wire profile |
+| `NODE_PROTOCOL_PROFILE` | `uint256` | [Observer wire profile](protos/README.md) (`uint256`, `classic`, `ca-canary` or `cost-accounted-rho`) |
 | `NATIVE_TOKEN_DECIMALS` | `18` | Checked against the observer at startup |
 | `START_FROM_BLOCK` | `0` | First height on a fresh database |
 | `ENABLE_ASI_TRANSFER_EXTRACTION` | `true` | Derive confirmed native transfers from replay reports; when `false`, store source-derived `unverified` transfers instead |
 | `TRANSFER_REPLAY_WORKERS` | `0` | Keep synchronous extraction or use 1–8 workers for [durable replay](docs/configuration.md#durable-transfer-replay) |
 | `MONITORING_PORT` | `9090` | Read API and metrics listener |
+
+For Protocol 7 cost accounting, use `NODE_PROTOCOL_PROFILE=ca-canary`.
+The earlier `cost-accounted-rho` profile targets funded offers with a separate
+deploy ID. Both use the standard [migrations](migrations/README.md).
+The canary observer can return HTTP 501 for required non-genesis reports.
+Set `ENABLE_ASI_TRANSFER_EXTRACTION=false` and `TRANSFER_REPLAY_WORKERS=0`
+for block, deploy, validator and genesis indexing on such an observer.
+Keep extraction off until the reporting source supplies settled outcomes.
+A current block cursor and successful wallet replies alone cannot confirm
+wallet history. Unknown ordering costs are stored as SQL `NULL` in
+`deployments.phlo_cost`.
+See [Protocol 7 setup and upgrades](docs/configuration.md#protocol-7-setup-and-upgrades)
+and [wire details](protos/README.md#ca-canary).
 
 Migration commands also read `MIGRATION_STATEMENT_TIMEOUT_SECONDS` (default
 `300`, range 1–86400) and require an explicit `DATABASE_URL`.
@@ -228,7 +242,9 @@ the Rust client and Wallet SDK (Rust profile, up to 8 KiB) using the block's
 recorded precision (18 decimals on Rust nodes) and stores matching requests in
 the existing `transfers` table with `status='unverified'` and exact amounts. The
 sender must match the deployer; errored deploys and malformed or unsupported
-terms are skipped. This needs no extra node requests.
+terms are skipped. This needs no extra node requests. The fallback covers
+legacy ASIVault templates only. [Protocol 7 wallet calls](protos/README.md#ca-canary)
+require replay reports and produce no unverified rows.
 
 Unverified rows are immediately available through the existing `/api/transfers`
 endpoint and Hasura `transfers` queries (including Explorer), which should show
@@ -331,7 +347,7 @@ disabled.
 | --- | --- |
 | Rust | 1.97.0 |
 | PostgreSQL | 18.6, schema baseline `20261212000000` plus forward migrations |
-| Wire profiles | `uint256` and `classic`, selected at runtime |
+| Wire profiles | `uint256`, `classic`, `ca-canary` and `cost-accounted-rho`, selected at runtime |
 | Hasura | v2.51.4, with `HASURA_GRAPHQL_STRINGIFY_NUMERIC_TYPES=true` |
 | Node API | Read-only gRPC and HTTP |
 
@@ -351,7 +367,7 @@ funds, transfers or mutates node state.
 
 ```text
 crates/indexer/        Rust service, Dockerfile and service guide
-protos/                Vendored node protocol definitions (both profiles)
+protos/                Vendored node protocol definitions and source revisions
 migrations/            Baseline and forward-only revisions, embedded by the runner
 scripts/               Network metrics, peak-TPS refresh and Hasura metadata
 docs/                  Configuration and performance references

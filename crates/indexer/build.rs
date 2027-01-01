@@ -10,6 +10,8 @@ fn main() {
     for (profile, source) in [
         ("classic", protos.clone()),
         ("uint256", protos.join("uint256")),
+        ("cost-accounted-rho", protos.join("cost-accounted-rho")),
+        ("ca-canary", protos.join("ca-canary")),
     ] {
         // The packages have the same names but different field numbers and wire
         // types. Compile each closure separately, including imported descriptors.

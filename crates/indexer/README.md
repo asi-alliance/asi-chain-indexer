@@ -16,9 +16,8 @@ cargo test --release --locked --package asi-chain-indexer
 target/release/asi-chain-indexer --help
 ```
 
-`build.rs` compiles `protos/` and `protos/uint256/` into descriptor sets with
-`protoc`. Both wire profiles are embedded; `NODE_PROTOCOL_PROFILE` selects one at
-runtime.
+`build.rs` compiles each [wire profile](../../protos/README.md) into a separate
+descriptor set with `protoc`. `NODE_PROTOCOL_PROFILE` selects one at runtime.
 
 ## Module map
 

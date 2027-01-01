@@ -8,23 +8,48 @@ use serde_json::{Map, Number, Value};
 use std::{str::FromStr, sync::OnceLock};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Profile {
+pub enum Profile {
     Classic,
     Uint256,
+    CostAccountedRho,
+    CaCanary,
 }
 
-impl Profile {
-    pub fn parse(name: &str) -> Result<Self> {
+impl FromStr for Profile {
+    type Err = anyhow::Error;
+
+    fn from_str(name: &str) -> Result<Self> {
         match name {
             "classic" => Ok(Self::Classic),
             "uint256" => Ok(Self::Uint256),
+            "cost-accounted-rho" => Ok(Self::CostAccountedRho),
+            "ca-canary" => Ok(Self::CaCanary),
             _ => bail!("unsupported NODE_PROTOCOL_PROFILE {name}"),
         }
+    }
+}
+
+impl std::fmt::Display for Profile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Classic => "classic",
+            Self::Uint256 => "uint256",
+            Self::CostAccountedRho => "cost-accounted-rho",
+            Self::CaCanary => "ca-canary",
+        })
+    }
+}
+
+impl Profile {
+    pub(super) fn uses_uint256(self) -> bool {
+        matches!(self, Self::Uint256 | Self::CaCanary)
     }
 
     pub fn pool(self) -> &'static DescriptorPool {
         static CLASSIC: OnceLock<DescriptorPool> = OnceLock::new();
         static UINT256: OnceLock<DescriptorPool> = OnceLock::new();
+        static COST_ACCOUNTED_RHO: OnceLock<DescriptorPool> = OnceLock::new();
+        static CA_CANARY: OnceLock<DescriptorPool> = OnceLock::new();
         let (cache, bytes): (_, &[u8]) = match self {
             Self::Classic => (
                 &CLASSIC,
@@ -33,6 +58,14 @@ impl Profile {
             Self::Uint256 => (
                 &UINT256,
                 include_bytes!(concat!(env!("OUT_DIR"), "/uint256.pb")),
+            ),
+            Self::CostAccountedRho => (
+                &COST_ACCOUNTED_RHO,
+                include_bytes!(concat!(env!("OUT_DIR"), "/cost-accounted-rho.pb")),
+            ),
+            Self::CaCanary => (
+                &CA_CANARY,
+                include_bytes!(concat!(env!("OUT_DIR"), "/ca-canary.pb")),
             ),
         };
         cache.get_or_init(|| DescriptorPool::decode(bytes).expect("compiled Indexer descriptors"))
@@ -57,10 +90,14 @@ impl Profile {
         );
         let mut object = Map::with_capacity(desc.fields().len());
         for field in desc.fields() {
-            let value = message
-                .take_field(&field)
-                .unwrap_or_else(|| Wire::default_value_for_field(&field));
-            let json = self.normalize_field(&field, value)?;
+            // Synthesizing an absent child would recurse forever on SigCompound.whynot.
+            let json = match message.take_field(&field) {
+                None if field.supports_presence() => Value::Null,
+                value => self.normalize_field(
+                    &field,
+                    value.unwrap_or_else(|| Wire::default_value_for_field(&field)),
+                )?,
+            };
             object.insert(field.json_name().to_owned(), json);
         }
         if desc.full_name() == "casper.TransferInfo" {
@@ -70,7 +107,7 @@ impl Profile {
                 .unwrap_or_default();
             let amount = if !raw.is_empty() {
                 canonical_signed(raw).then(|| raw.to_owned())
-            } else if self == Self::Classic {
+            } else if !self.uses_uint256() {
                 object
                     .get("amount")
                     .and_then(Value::as_i64)
@@ -85,7 +122,7 @@ impl Profile {
     }
 
     fn normalize_field(self, field: &FieldDescriptor, value: Wire) -> Result<Value> {
-        if self == Self::Uint256 {
+        if self.uses_uint256() {
             match (field.parent_message().name(), field.name()) {
                 ("BondInfo", "stake")
                 | ("DeployInfo", "phloPrice")
@@ -120,9 +157,11 @@ impl Profile {
             ),
             Wire::Map(_) => bail!("unexpected map in node message: {}", field.full_name()),
             Wire::Bytes(b) => {
-                if field.parent_message().full_name() == "casper.DeployDataProto"
-                    && matches!(field.name(), "sig" | "deployer")
-                {
+                if matches!(
+                    (field.parent_message().full_name(), field.name()),
+                    ("casper.DeployDataProto", "sig" | "deployer" | "deployId")
+                        | ("casper.PrincipalV61", "publicKey")
+                ) {
                     hex::encode(b).into()
                 } else {
                     STANDARD.encode(b).into()

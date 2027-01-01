@@ -10,7 +10,8 @@ use anyhow::{Context, Result, bail, ensure};
 use prost_reflect::Value as Wire;
 use reqwest::{Client, Url};
 use rpc::{Rpc, payload, take_value};
-use schema::{Profile, amount_number};
+pub use schema::Profile;
+use schema::amount_number;
 use serde_json::{Value, json};
 use std::{
     fmt,
@@ -53,6 +54,19 @@ impl fmt::Display for ReplayHistoryGone {
     }
 }
 impl std::error::Error for ReplayHistoryGone {}
+
+#[derive(Debug)]
+pub struct ReplayUnsupported(pub String);
+impl fmt::Display for ReplayUnsupported {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "observer does not support replay for {} (HTTP 501). A compatible reporting source is required",
+            self.0
+        )
+    }
+}
+impl std::error::Error for ReplayUnsupported {}
 
 #[derive(Debug)]
 pub struct ReplayTooLarge {
@@ -100,7 +114,7 @@ impl NodeClient {
         host: &str,
         grpc_port: u16,
         http_port: u16,
-        profile: &str,
+        profile: Profile,
         timeout: Duration,
         max_grpc_bytes: usize,
     ) -> Result<Self> {
@@ -129,7 +143,7 @@ impl NodeClient {
             .build()?;
         Ok(Self {
             rpc: Rpc {
-                profile: Profile::parse(profile)?,
+                profile,
                 channel,
                 timeout,
                 max_bytes: max_grpc_bytes,
@@ -252,7 +266,6 @@ impl NodeClient {
                     &[
                         ("startBlockNumber", Wire::I64(start)),
                         ("endBlockNumber", Wire::I64(end)),
-                        ("include_missing", Wire::Bool(true)),
                     ],
                 )
                 .await?;
@@ -396,6 +409,9 @@ impl NodeClient {
         if response.status().as_u16() == 410 {
             return Err(ReplayHistoryGone(hash.to_owned()).into());
         }
+        if response.status().as_u16() == 501 {
+            return Err(ReplayUnsupported(hash.to_owned()).into());
+        }
         ensure!(
             response.status().is_success(),
             "observer trace failed (HTTP {})",
@@ -447,18 +463,24 @@ impl NodeClient {
             .precision
             .get()
             .context("native token precision has not been verified")?;
-        let response = self
-            .http
-            .get(self.url(&["api", "balance", address]))
-            .timeout(self.short_timeout())
-            .send()
-            .await?;
-        ensure!(
-            response.status().as_u16() == 200,
-            "observer balance failed (HTTP {})",
-            response.status()
-        );
-        let data: Value = response.json().await?;
+        let data: Value = if self.rpc.profile == Profile::CaCanary {
+            tokio::time::timeout(self.short_timeout(), self.canary_balance(address))
+                .await
+                .context("native balance deadline exceeded")??
+        } else {
+            let response = self
+                .http
+                .get(self.url(&["api", "balance", address]))
+                .timeout(self.short_timeout())
+                .send()
+                .await?;
+            ensure!(
+                response.status().as_u16() == 200,
+                "observer balance failed (HTTP {})",
+                response.status()
+            );
+            response.json().await?
+        };
         ensure!(
             data["address"].as_str() == Some(address),
             "observer returned a different address"
@@ -476,6 +498,37 @@ impl NodeClient {
         Ok(
             json!({"address":address,"balance":balance,"token_decimals":decimals,"block_hash":hash,"block_number":height}),
         )
+    }
+
+    async fn canary_balance(&self, address: &str) -> Result<Value> {
+        ensure!(
+            crate::storage::valid_vault_address(address),
+            "invalid wallet address"
+        );
+        let block = self.last_finalized_block().await?;
+        let hash = block["blockHash"]
+            .as_str()
+            .filter(|h| valid_hash(h))
+            .context("missing finalized hash")?;
+        let height = block["blockNumber"]
+            .as_i64()
+            .filter(|h| *h >= 0)
+            .context("missing finalized height")?;
+        // Only a checksum-validated base58 address can enter this fixed read.
+        let term = format!(
+            r#"new wallet(`rho:rev:wallet`), ret in {{ wallet!("balance", "{address}", *ret) }}"#
+        );
+        let reply: Value = self
+            .http
+            .post(self.url(&["api", "explore-deploy-by-block-hash"]))
+            .json(&json!({"term":term,"blockHash":hash,"usePreStateHash":false}))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let balance = wallet_balance(&reply, hash, height)?;
+        Ok(json!({"address":address,"balance":balance,"blockHash":hash,"blockNumber":height}))
     }
 
     pub async fn pending_deploys(
@@ -500,12 +553,25 @@ impl NodeClient {
             )
             .await?;
         let (metadata, message, _) = response.into_parts();
-        let data = self.rpc.profile.normalize(payload(message, "payload")?)?;
+        let mut data = self.rpc.profile.normalize(payload(message, "payload")?)?;
+        normalize_pending(self.rpc.profile, &mut data)?;
         crate::pending::Snapshot::new(data, diagnostics.then_some(&metadata))
     }
 
     pub async fn active_validators(&self) -> Result<Vec<Value>> {
         let _timer = self.timer("active_validators");
+        if self.rpc.profile == Profile::CaCanary {
+            let data = self
+                .http
+                .post(self.url(&["api", "explore-deploy"]))
+                .json(&json!({"term":CANARY_VALIDATORS_QUERY}))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            return canary_validators(&data);
+        }
         let data = self.get_json(self.url(&["api", "validators"])).await?;
         let validators = data["validators"]
             .as_array()
@@ -514,12 +580,7 @@ impl NodeClient {
             .iter()
             .map(|v| {
                 let key = v["publicKey"].as_str().context("invalid validator key")?;
-                let stake = match &v["stake"] {
-                    Value::Number(n) => amount_number(&n.to_string())?,
-                    Value::String(s) => amount_number(s)?,
-                    _ => bail!("invalid validator stake"),
-                };
-                Ok(json!({"validator":key,"stake":stake}))
+                validator(key, &v["stake"])
             })
             .collect()
     }
@@ -538,6 +599,124 @@ impl NodeClient {
             "last_finalized_block_number":data["lastFinalizedBlockNumber"],"block_hash":data["blockHash"]}),
         )
     }
+}
+
+fn normalize_pending(profile: Profile, payload: &mut Value) -> Result<()> {
+    let entries = payload["deploys"]
+        .as_array_mut()
+        .context("pending deploy list missing")?;
+    for entry in entries {
+        let deploy = &mut entry["deploy"];
+        ensure!(deploy.is_object(), "missing pending deploy");
+        if profile == Profile::CostAccountedRho
+            && deploy["deployId"].as_str().is_some_and(|id| !id.is_empty())
+        {
+            deploy["sig"] = deploy["deployId"].clone();
+            // A threshold policy has no distinguished first signer.
+            deploy["deployer"] = deploy
+                .pointer("/authorizationV61/policy/allOf/members/0/publicKey")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .into();
+        }
+    }
+    Ok(())
+}
+
+fn validator(key: &str, stake: &Value) -> Result<Value> {
+    let stake = match stake {
+        Value::Number(n) => amount_number(&n.to_string())?,
+        Value::String(s) => amount_number(s)?,
+        _ => bail!("invalid validator stake"),
+    };
+    Ok(json!({"validator":key,"stake":stake}))
+}
+
+// The canary PoS contract lacks the delegation getter used by /api/validators.
+// Read bonds and membership together against the same finalized state.
+const CANARY_VALIDATORS_QUERY: &str = r#"new ret, rl(`rho:registry:lookup`), posCh in {
+  rl!(`rho:system:pos`, *posCh) |
+  for (@(_, pos) <- posCh) {
+    new bondsCh, activeCh in {
+      @pos!("getBonds", *bondsCh) |
+      @pos!("getActiveValidators", *activeCh) |
+      for (@bonds <- bondsCh & @active <- activeCh) {
+        ret!((bonds, active))
+      }
+    }
+  }
+}"#;
+
+fn canary_validators(data: &Value) -> Result<Vec<Value>> {
+    let [snapshot] = data["expr"]
+        .as_array()
+        .context("missing PoS snapshot")?
+        .as_slice()
+    else {
+        bail!("expected a single PoS snapshot")
+    };
+    let [bonds, active] = snapshot["ExprTuple"]["data"]
+        .as_array()
+        .context("missing PoS tuple")?
+        .as_slice()
+    else {
+        bail!("expected bonds and active validators")
+    };
+    let bonds = bonds["ExprMap"]["data"]
+        .as_object()
+        .context("invalid PoS bonds")?;
+    let active = active["ExprSet"]["data"]
+        .as_array()
+        .context("invalid PoS membership")?;
+    let mut seen = std::collections::HashSet::new();
+    active
+        .iter()
+        .map(|member| {
+            let key = member["ExprBytes"]["data"]
+                .as_str()
+                .context("invalid active validator")?;
+            ensure!(
+                !key.is_empty() && seen.insert(key),
+                "empty or duplicate active validator"
+            );
+            let bond = bonds.get(key).context("active validator without a bond")?;
+            validator(key, &bond["ExprBigInt"]["data"])
+        })
+        .collect()
+}
+
+fn wallet_balance(reply: &Value, hash: &str, height: i64) -> Result<String> {
+    let block = reply["block"].get("blockInfo").unwrap_or(&reply["block"]);
+    ensure!(
+        block["blockHash"] == hash && block["blockNumber"].as_i64() == Some(height),
+        "wallet response differs from finalized block"
+    );
+    let [result] = reply["expr"]
+        .as_array()
+        .context("missing wallet response")?
+        .as_slice()
+    else {
+        bail!("expected a single wallet response")
+    };
+    let [flag, amount] = result["ExprTuple"]["data"]
+        .as_array()
+        .context("missing wallet tuple")?
+        .as_slice()
+    else {
+        bail!("invalid wallet tuple")
+    };
+    ensure!(flag["ExprBool"]["data"] == true, "wallet balance refused");
+    let value = match (amount.get("ExprInt"), amount.get("ExprBigInt")) {
+        (Some(v), None) | (None, Some(v)) => &v["data"],
+        _ => bail!("expected a single wallet amount"),
+    };
+    let raw = match value {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        _ => bail!("invalid wallet amount"),
+    };
+    amount_number(&raw)?;
+    Ok(raw)
 }
 
 fn valid_hash(s: &str) -> bool {

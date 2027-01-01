@@ -1,4 +1,5 @@
 use super::*;
+use crate::node::Profile;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -45,14 +46,200 @@ fn call() -> Value {
     let name = json!({"unforgeables":[{"unf_instance":{"GPrivateBody":{"id":hex::decode("72d0f333c719323406901bca34c2935e4d92c31402fa80a2c273422e923af550").unwrap()}}}]});
     json!({"Comm":{"consume":{"channels":[name]},"produces":[{"data":{"pars":[expr("GString",json!("sender")),{},expr("GString",json!("target")),expr("GInt",MAX_UINT.parse().unwrap()),{},{"channel":"result"}]}}]}})
 }
+fn result_tuple(success: bool, payload: Value) -> Value {
+    json!({"Produce":{"channel":{"channel":"result"},"data":{"pars":[expr("ETupleBody",json!({"ps":[expr("GBool",json!(success)),payload]}))]}}})
+}
+
 fn response(success: bool) -> Value {
-    json!({"Produce":{"channel":{"channel":"result"},"data":{"pars":[expr("ETupleBody",json!({"ps":[expr("GBool",json!(success)),{}]}))]}}})
+    result_tuple(success, json!({}))
+}
+
+fn refusal() -> Value {
+    result_tuple(false, expr("GString", json!("Insufficient funds")))
+}
+
+fn bare_nil() -> Value {
+    json!({"Produce":{"channel":{"channel":"result"},"data":{"pars":[{}]}}})
+}
+
+fn wallet_call() -> Value {
+    let channel = json!({"unforgeables":[{"unf_instance":{"GPrivateBody":{"id":[69]}}}]});
+    let payer = json!({"unforgeables":[{"unf_instance":{"GDeployerIdBody":{"public_key":hex::decode(PK).unwrap()}}}]});
+    let slot = json!({"unforgeables":[{"unf_instance":{"GPrivateBody":{"id":vec![0xab;32]}}}]});
+    let tuple = expr(
+        "ETupleBody",
+        json!({"ps":[payer,slot,expr("GInt",MAX_UINT.parse().unwrap())]}),
+    );
+    json!({"Comm":{"consume":{"channels":[channel]},"produces":[{"data":{"pars":[expr("GString",json!("transfer")),tuple,{"channel":"result"}]}}]}})
+}
+
+#[test]
+fn wallet_calls_require_canary_user_execution() -> Result<()> {
+    use crate::trace::{Event, decode};
+    let wire = report("h", "d", vec![wallet_call()]);
+    for profile in [
+        Profile::Classic,
+        Profile::Uint256,
+        Profile::CostAccountedRho,
+    ] {
+        assert!(decode(profile, &wire, "h", &["d"])?[0].events.is_empty());
+    }
+    let parse = |value: &Value| decode(Profile::CaCanary, &serde_json::to_vec(value)?, "h", &["d"]);
+    let mut trace: Value = serde_json::from_slice(&wire)?;
+    let deploy = "/report/deploys/0";
+    trace.pointer_mut(deploy).unwrap()["deployInfo"]["errored"] = json!(true);
+    assert!(parse(&trace)?[0].events.is_empty());
+    trace.pointer_mut(deploy).unwrap()["deployInfo"]["errored"] = json!(false);
+    let phase = "/report/deploys/0/report/0/phase";
+    *trace.pointer_mut(phase).unwrap() = json!("REPORT_PHASE_PRECHARGE");
+    assert!(matches!(
+        parse(&trace)?[0].events.as_slice(),
+        [Event::Fee { .. }]
+    ));
+    *trace.pointer_mut(phase).unwrap() = json!("REPORT_PHASE_UNSPECIFIED");
+    assert!(parse(&trace).is_err());
+    let mut other = wallet_call();
+    let pars = "/Comm/produces/0/data/pars";
+    other.pointer_mut(pars).unwrap()[0] = expr("GString", json!("balance"));
+    let other = report("h", "d", vec![other]);
+    assert!(
+        decode(Profile::CaCanary, &other, "h", &["d"])?[0]
+            .events
+            .is_empty()
+    );
+    let mut broken = wallet_call();
+    broken
+        .pointer_mut(pars)
+        .unwrap()
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    assert!(
+        decode(
+            Profile::CaCanary,
+            &report("h", "d", vec![broken]),
+            "h",
+            &["d"]
+        )
+        .is_err()
+    );
+    let receipt = json!({"type":"block-traces-report","report":{"blockInfo":{"blockHash":"h"},"deploys":[{"deployInfo":{"sig":"d"},"offered":{"settlement":{"amount":42}}}]}});
+    assert!(
+        decode(
+            Profile::CostAccountedRho,
+            &serde_json::to_vec(&receipt)?,
+            "h",
+            &["d"]
+        )
+        .is_err()
+    );
+    Ok(())
 }
 
 #[tokio::test]
 #[ignore = "requires INDEXER_STORAGE_TEST_ADMIN_URL for a local PostgreSQL role with CREATEDB"]
 async fn postgres_atomicity_and_dag() -> Result<()> {
     with_database(exercise).await
+}
+
+#[tokio::test]
+#[ignore = "requires INDEXER_STORAGE_TEST_ADMIN_URL for a local PostgreSQL role with CREATEDB"]
+async fn postgres_native_genesis() -> Result<()> {
+    with_database(genesis::check_native_genesis).await
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn canary_backfill_preserves_coverage_and_reported_costs() -> Result<()> {
+    with_database(check_canary_backfill).await
+}
+
+async fn check_canary_backfill(pool: &PgPool) -> Result<()> {
+    crate::migrate::migrator().run(pool).await?;
+    let db = Store::new(pool.clone(), 18, 0, Arc::default())
+        .with_profile(Profile::CaCanary)
+        .with_transfer_extraction(false);
+    let allowed = HashSet::new();
+    let mut mint = deploy("mint");
+    let term = format!(
+        r#"new revGenesis(`rho:rev:genesis`), ret in {{ revGenesis!("mint", [("{ADDR}", 10)], *ret) }}"#
+    );
+    mint["term"] = json!(term);
+    mint["timestamp"] = json!(1000);
+    let mut root = block("root", 0, &[], vec![mint]);
+    root["blockInfo"]["version"] = json!(7);
+    db.index_block(&root, None, &allowed).await?;
+    let mut first = block("a", 1, &["root"], vec![deploy("unknown"), deploy("known")]);
+    first["blockInfo"]["version"] = json!(7);
+    first["deploys"][0]["cost"] = json!(0);
+    first["deploys"][1]["cost"] = json!(42);
+    db.index_block(&first, None, &allowed).await?;
+    let mut second = block("b", 2, &["a"], vec![deploy("legacy")]);
+    second["blockInfo"]["version"] = json!(6);
+    db.index_block(&second, None, &allowed).await?;
+    db.advance_cursor(2).await?;
+    let costs = async || {
+        sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT phlo_cost FROM deployments WHERE block_number>0 ORDER BY deploy_id",
+        )
+        .fetch_all(pool)
+        .await
+    };
+    ensure!(costs().await? == [Some(42), Some(0), None]);
+    let mints = async || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM transfers WHERE status='genesis_mint' AND amount_dust=10",
+        )
+        .fetch_one(pool)
+        .await
+    };
+    ensure!(mints().await? == 1);
+
+    // Simulate the old ledger, then interrupt the final write. Allocation
+    // repair and placeholder removal must either both commit or neither.
+    sqlx::raw_sql(
+        "DELETE FROM transfers WHERE status='genesis_mint';
+         DELETE FROM deployments WHERE deployment_type='genesis_mint';
+         UPDATE deployments SET phlo_cost=0 WHERE deploy_id='unknown';
+         INSERT INTO network_metrics_buckets(bucket_start,bucket_end,deployments_count,transfers_count)
+             VALUES(to_timestamp(1),to_timestamp(2),1,0),(to_timestamp(2),to_timestamp(3),9,7);
+         INSERT INTO network_tps_seconds(second_start,deployments_count)
+             VALUES(to_timestamp(1),1),(to_timestamp(2),9);
+         ALTER TABLE deployments ADD CONSTRAINT stop_backfill CHECK (phlo_cost IS NOT NULL);",
+    )
+    .execute(pool)
+    .await?;
+    let rollups = async || {
+        sqlx::query_as::<_, (i64, i64, i64)>(
+            "SELECT b.deployments_count,b.transfers_count,s.deployments_count
+         FROM network_metrics_buckets b JOIN network_tps_seconds s ON s.second_start=b.bucket_start
+         ORDER BY b.bucket_start",
+        )
+        .fetch_all(pool)
+        .await
+    };
+    ensure!(db.backfill_ca_canary(&root).await.is_err());
+    ensure!(rollups().await? == [(1, 0, 1), (9, 7, 9)]);
+    ensure!(mints().await? == 0 && costs().await? == [Some(42), Some(0), Some(0)]);
+    sqlx::query("ALTER TABLE deployments DROP CONSTRAINT stop_backfill")
+        .execute(pool)
+        .await?;
+    ensure!(
+        db.clone()
+            .with_profile(Profile::Uint256)
+            .backfill_ca_canary(&root)
+            .await
+            .is_err()
+    );
+    ensure!(db.backfill_ca_canary(&first).await.is_err());
+    for _ in 0..2 {
+        db.backfill_ca_canary(&root).await?;
+        ensure!(mints().await? == 1 && costs().await? == [Some(42), Some(0), None]);
+        ensure!(rollups().await? == [(2, 1, 2), (9, 7, 9)]);
+        ensure!(db.cursor().await? == Some(2));
+        ensure!(db.state("transfer_unverified_from").await?.as_deref() == Some("1"));
+    }
+    Ok(())
 }
 
 async fn with_database(test: impl AsyncFnOnce(&PgPool) -> Result<()>) -> Result<()> {
@@ -122,7 +309,14 @@ async fn serve_api(
 
     let app = api::router(
         store.pool.clone(),
-        NodeClient::new("127.0.0.1", 1, 1, "classic", Duration::from_secs(1), 1024)?,
+        NodeClient::new(
+            "127.0.0.1",
+            1,
+            1,
+            Profile::Classic,
+            Duration::from_secs(1),
+            1024,
+        )?,
         Arc::new(Metrics::default()),
         &Config::from_env()?,
         diagnostics,
@@ -466,6 +660,161 @@ async fn exercise(pool: &PgPool) -> Result<()> {
     ensure!(decimals == 18);
     check_repair_projection(pool, &store, &repair).await?;
     check_unverified_transfers(pool, &store, PK, ADDR).await?;
+    check_wallet_transfers(pool, store.with_profile(Profile::CaCanary)).await?;
+    Ok(())
+}
+
+async fn check_wallet_transfers(pool: &PgPool, store: Store) -> Result<()> {
+    let allowed = HashSet::new();
+    let first = block("wallet", 1, &["root"], vec![deploy("wallet-start")]);
+    let second = block("answer", 2, &["wallet"], vec![deploy("wallet-end")]);
+    let calls = report("wallet", "wallet-start", vec![wallet_call()]);
+    let result = report("answer", "wallet-end", vec![response(true)]);
+    ensure!(store.index_block(&first, None, &allowed).await.is_err());
+    // Both native contracts return a tuple. Wallet replies must also match
+    // the payload for their success flag, including in a later block.
+    for events in [
+        vec![call(), bare_nil()],
+        vec![wallet_call(), bare_nil()],
+        vec![wallet_call(), response(false)],
+        vec![
+            wallet_call(),
+            result_tuple(true, expr("GString", json!("bad"))),
+        ],
+    ] {
+        let bad = report("wallet", "wallet-start", events);
+        let error = store
+            .index_block(&first, Some(bad), &allowed)
+            .await
+            .unwrap_err();
+        ensure!(
+            error
+                .to_string()
+                .contains("malformed native transfer result")
+        );
+    }
+    ensure!(
+        store
+            .index_block(&first, Some(calls.clone()), &allowed)
+            .await?
+            .transfers
+            == 0
+    );
+    let bad = report("answer", "wallet-end", vec![bare_nil()]);
+    ensure!(
+        store
+            .index_block(&second, Some(bad), &allowed)
+            .await
+            .is_err()
+    );
+    ensure!(
+        store
+            .index_block(&second, Some(result.clone()), &allowed)
+            .await?
+            .transfers
+            == 1
+    );
+    store.repair_block(&first, Some(calls), &allowed).await?;
+    store.repair_block(&second, Some(result), &allowed).await?;
+    let rows: Vec<(String,String,String)> = sqlx::query_as(
+        "SELECT from_address,to_address,amount_dust::text FROM transfers WHERE deploy_id IN ('wallet-start','wallet-end') AND status='success'"
+    ).fetch_all(pool).await?;
+    let slot = "wallet:a43312cddfa714a0f1d9288c573ecccf75772d0bc558dffbe65acc77bd44547e";
+    ensure!(
+        rows == [(ADDR.to_owned(), slot.to_owned(), MAX_UINT.to_owned())],
+        "unexpected wallet history: {rows:?}"
+    );
+    let immediate = block("immediate", 3, &["answer"], vec![deploy("wallet-now")]);
+    let both = report(
+        "immediate",
+        "wallet-now",
+        vec![wallet_call(), response(true)],
+    );
+    ensure!(
+        store
+            .index_block(&immediate, Some(both.clone()), &allowed)
+            .await?
+            .transfers
+            == 1
+    );
+    store.repair_block(&immediate, Some(both), &allowed).await?;
+
+    let rejected = block("refused", 4, &["immediate"], vec![deploy("wallet-refused")]);
+    let denied = report("refused", "wallet-refused", vec![wallet_call(), refusal()]);
+    ensure!(
+        store
+            .index_block(&rejected, Some(denied.clone()), &allowed)
+            .await?
+            .transfers
+            == 0
+    );
+    store
+        .repair_block(&rejected, Some(denied), &allowed)
+        .await?;
+    let refused: bool = sqlx::query_scalar(
+        "SELECT NOT r.success AND NOT EXISTS(SELECT FROM transfers t WHERE t.deploy_id=r.deploy_id)
+         FROM native_transfer_results r WHERE r.deploy_id='wallet-refused'",
+    )
+    .fetch_one(pool)
+    .await?;
+    ensure!(refused);
+    check_wallet_refusals(pool, &store).await
+}
+
+async fn check_wallet_refusals(pool: &PgPool, store: &Store) -> Result<()> {
+    let allowed = HashSet::new();
+    let mut invalid_args = wallet_call();
+    invalid_args["Comm"]["produces"][0]["data"]["pars"][1] = expr("GString", json!("bad args"));
+    let mut invalid_amount = wallet_call();
+    invalid_amount["Comm"]["produces"][0]["data"]["pars"][1]["exprs"][0]["expr_instance"]["ETupleBody"]
+        ["ps"][2] = expr("GString", json!("bad amount"));
+    for (id, call) in [("not-tuple", invalid_args), ("not-amount", invalid_amount)] {
+        let start = block(id, 5, &["refused"], vec![deploy(id)]);
+        let invalid = report(id, id, vec![call.clone(), response(true)]);
+        ensure!(
+            store
+                .index_block(&start, Some(invalid), &allowed)
+                .await
+                .is_err()
+        );
+        let request = report(id, id, vec![call]);
+        ensure!(
+            store
+                .index_block(&start, Some(request.clone()), &allowed)
+                .await?
+                .transfers
+                == 0
+        );
+        let end = format!("{id}-reply");
+        let later = block(&end, 6, &[id], vec![deploy(&end)]);
+        let forged = report(&end, &end, vec![response(true)]);
+        ensure!(
+            store
+                .index_block(&later, Some(forged), &allowed)
+                .await
+                .is_err()
+        );
+        let rejected = report(&end, &end, vec![refusal()]);
+        ensure!(
+            store
+                .index_block(&later, Some(rejected.clone()), &allowed)
+                .await?
+                .transfers
+                == 0
+        );
+        store.repair_block(&start, Some(request), &allowed).await?;
+        store.repair_block(&later, Some(rejected), &allowed).await?;
+        let valid: bool = sqlx::query_scalar(
+            "SELECT c.requested_amount='' AND NOT r.success AND
+                NOT EXISTS(SELECT FROM transfers t WHERE t.deploy_id IN (r.deploy_id,c.deploy_id))
+             FROM native_transfer_calls c JOIN native_transfer_results r ON r.call_id=c.id
+             WHERE c.deploy_id=$1",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await?;
+        ensure!(valid);
+    }
     Ok(())
 }
 

@@ -166,6 +166,8 @@ impl Reader {
             "observer returned the wrong hash for {id}"
         );
         height(&block["blockInfo"])?;
+        self.store
+            .require_profile(block["blockInfo"]["version"].as_i64())?;
         let deploys = block["deploys"].as_array().context("missing deploy list")?;
         if let Some(count) = block["blockInfo"].get("deployCount") {
             ensure!(
@@ -201,6 +203,7 @@ impl Sync {
         metrics: Arc<Metrics>,
         cfg: Config,
     ) -> Result<Self> {
+        store.check_stored_profile().await?;
         let coverage = Coverage::load(&store).await?;
         let saved = saved_boundary(&store, &coverage).await?;
         if let Some(height) = saved {
@@ -365,6 +368,23 @@ impl Sync {
         })
         .await
     }
+    /// Reconcile an earlier canary database without claiming trace coverage.
+    pub async fn backfill_ca_canary(&self) -> Result<()> {
+        ensure!(
+            self.cfg.protocol == crate::node::Profile::CaCanary,
+            "backfill-ca-canary requires NODE_PROTOCOL_PROFILE=ca-canary"
+        );
+        let hashes: Vec<String> =
+            sqlx::query_scalar("SELECT block_hash FROM blocks WHERE block_number=0 LIMIT 2")
+                .fetch_all(&self.store.pool)
+                .await?;
+        let [genesis] = hashes.as_slice() else {
+            bail!("backfill-ca-canary requires exactly one indexed genesis block");
+        };
+        let block = self.reader().details(genesis).await?;
+        self.store.backfill_ca_canary(&block).await
+    }
+
     pub async fn repair_history(&mut self) -> Result<()> {
         let reader = self.reader();
         let mut cursor = (-1i64, String::new());
@@ -421,6 +441,7 @@ impl Sync {
                 return Err(e);
             }
         };
+        self.store.require_profile(last["version"].as_i64())?;
         let tip = height(&last)?;
         self.observed_tip = Some(last);
         self.metrics.set_sync(tip, cursor);
@@ -443,6 +464,7 @@ impl Sync {
             .inspect_err(|_| self.metrics.set_unreachable())?;
         let mut rows: BTreeMap<i64, BTreeSet<String>> = BTreeMap::new();
         for info in &page.blocks {
+            self.store.require_profile(info["version"].as_i64())?;
             let h = height(info)?;
             ensure!((start..=end).contains(&h), "out-of-range observer response");
             rows.entry(h).or_default().insert(hash(info)?.to_owned());

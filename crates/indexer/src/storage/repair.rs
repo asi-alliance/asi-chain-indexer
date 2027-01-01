@@ -76,6 +76,38 @@ pub(super) async fn apply_movements(
     Ok(())
 }
 
+// A repaired allocation adds a synthetic deployment as well as a transfer.
+// Both can predate the normal metrics lookback. Recount only existing rows.
+async fn refresh_genesis_rollups(db: &mut PgConnection, time: i64) -> Result<()> {
+    intents::reconcile_buckets(db, &[json!({"ts":time})]).await?;
+    sqlx::query(
+        "UPDATE network_metrics_buckets b SET deployments_count=(
+            SELECT count(*) FROM deployments d
+            WHERE d.timestamp >= floor(extract(epoch FROM b.bucket_start)*1000)::bigint
+              AND d.timestamp < floor(extract(epoch FROM b.bucket_end)*1000)::bigint
+        ) WHERE $1 >= floor(extract(epoch FROM b.bucket_start)*1000)::bigint
+            AND $1 < floor(extract(epoch FROM b.bucket_end)*1000)::bigint",
+    )
+    .bind(time)
+    .execute(&mut *db)
+    .await?;
+    // The TPS refresh deletes and reinserts rows without a session lock.
+    sqlx::query("LOCK TABLE network_tps_seconds IN SHARE ROW EXCLUSIVE MODE")
+        .execute(&mut *db)
+        .await?;
+    sqlx::query(
+        "UPDATE network_tps_seconds s SET deployments_count=(
+            SELECT count(*) FROM deployments d
+            WHERE d.timestamp >= floor(extract(epoch FROM s.second_start)*1000)::bigint
+              AND d.timestamp < floor(extract(epoch FROM s.second_start)*1000)::bigint+1000
+        ) WHERE s.second_start=date_trunc('second',to_timestamp($1::bigint / 1000.0))",
+    )
+    .bind(time)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 // The preflight read releases its connection before parsing. Only the repeated
 // check after the advisory lock can authorize a write.
 async fn repair_identity<'e>(
@@ -86,13 +118,13 @@ async fn repair_identity<'e>(
 ) -> Result<(i64, i64, i32, Vec<String>)> {
     let mut query = String::from(
         "SELECT block_number, timestamp, token_decimals,
-            ARRAY(SELECT parent_hash FROM block_parents WHERE block_hash=$1 ORDER BY parent_index)
+            ARRAY(SELECT parent_hash FROM block_parents WHERE block_hash=$1 ORDER BY parent_index), version
          FROM blocks WHERE block_hash=$1",
     );
     if lock {
         query.push_str(" FOR UPDATE");
     }
-    let row: (i64, i64, i32, Vec<String>) = sqlx::query_as(&query)
+    let row: (i64, i64, i32, Vec<String>, Option<i32>) = sqlx::query_as(&query)
         .bind(hash)
         .fetch_optional(db)
         .await?
@@ -101,13 +133,17 @@ async fn repair_identity<'e>(
         Some(row.0) == number(&info["blockNumber"]) && Some(row.1) == number(&info["timestamp"]),
         "replay block identity differs from stored block"
     );
-    if row.0 != 0 {
+    ensure!(
+        (row.4 == Some(7)) == (number(&info["version"]) == Some(7)),
+        "replay Protocol 7 version differs from stored block"
+    );
+    if row.0 != 0 || row.4 == Some(7) {
         ensure!(
             row.3 == parent_list(info)?,
             "replay DAG parent edges differ from stored block"
         );
     }
-    Ok(row)
+    Ok((row.0, row.1, row.2, row.3))
 }
 
 impl Store {
@@ -119,7 +155,30 @@ impl Store {
         trace: Option<Vec<u8>>,
         allowed: &HashSet<String>,
     ) -> Result<()> {
+        self.repair_inner(block, trace, allowed, false).await
+    }
+
+    pub async fn backfill_ca_canary(&self, genesis: &Value) -> Result<()> {
+        let info = &genesis["blockInfo"];
+        ensure!(
+            self.profile == crate::node::Profile::CaCanary
+                && number(&info["blockNumber"]) == Some(0)
+                && number(&info["version"]) == Some(7),
+            "expected ca-canary Protocol 7 genesis"
+        );
+        self.repair_inner(genesis, None, &HashSet::new(), true)
+            .await
+    }
+
+    async fn repair_inner(
+        &self,
+        block: &Value,
+        trace: Option<Vec<u8>>,
+        allowed: &HashSet<String>,
+        backfill_canary: bool,
+    ) -> Result<()> {
         let info = &block["blockInfo"];
+        self.require_profile(number(&info["version"]))?;
         let hash = required(info, "blockHash")?;
         let reported_height = number(&info["blockNumber"]).context("missing block height")?;
         let deploys = items(block, "deploys")?;
@@ -153,16 +212,19 @@ impl Store {
             .bind(hash).bind(&ids).fetch_one(&mut *tx).await?;
         ensure!(!omitted, "stored deployment missing from repair block");
         if height == 0 {
-            genesis::store(
-                &mut tx,
-                hash,
-                time,
-                decimals,
-                deploys,
-                items(info, "bonds")?,
-                true,
-            )
-            .await?;
+            genesis::store(&mut tx, hash, time, decimals, deploys, info, true).await?;
+            if backfill_canary {
+                sqlx::query(
+                    "UPDATE deployments d SET phlo_cost=NULL FROM blocks b
+                    WHERE d.block_hash=b.block_hash AND d.block_number=b.block_number
+                    AND b.block_number>0 AND b.version=7 AND d.phlo_cost=0",
+                )
+                .execute(&mut *tx)
+                .await?;
+            }
+            if number(&info["version"]) == Some(7) {
+                refresh_genesis_rollups(&mut tx, time).await?;
+            }
         } else {
             ensure!(
                 find_missing(&mut tx, &parents, height, self.start_height, allowed)
@@ -197,11 +259,20 @@ impl Store {
                     deploys,
                     reports,
                     Some(&owned),
+                    self.profile,
                 )
                 .await?;
             } else {
                 let recorded:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM native_transfer_calls WHERE block_hash=$1) OR EXISTS(SELECT FROM native_transfer_results WHERE block_hash=$1)").bind(hash).fetch_one(&mut *tx).await?;
                 ensure!(!recorded, "empty block has existing native observations");
+            }
+            if number(&info["version"]) == Some(7) {
+                sqlx::query(
+                    "UPDATE deployments SET phlo_cost=NULL WHERE block_hash=$1 AND phlo_cost=0",
+                )
+                .bind(hash)
+                .execute(&mut *tx)
+                .await?;
             }
             if parents.len() >= 2 {
                 lifecycle::merge_aliases(&mut tx, hash).await?

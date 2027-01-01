@@ -1,7 +1,7 @@
 use crate::migrate::Action;
 use anyhow::{Context, Result, bail, ensure};
 
-pub const USAGE: &str = "asi-chain-indexer [--start-from HEIGHT] | --healthcheck | migrate status|upgrade|baseline | reindex-transfers | requeue-transfer BLOCK_HASH | backfill-transfer-intents | backfill-finality [--from-height H] [--to-height H] [--batch-size N] [--dry-run]";
+pub const USAGE: &str = "asi-chain-indexer [--start-from HEIGHT] | --healthcheck | migrate status|upgrade|baseline | backfill-ca-canary | reindex-transfers | requeue-transfer BLOCK_HASH | backfill-transfer-intents | backfill-finality [--from-height H] [--to-height H] [--batch-size N] [--dry-run]";
 
 #[derive(Debug, PartialEq)]
 pub enum Command {
@@ -10,6 +10,7 @@ pub enum Command {
     Help,
     Migrate(Action),
     Repair,
+    BackfillCaCanary,
     Requeue(String),
     BackfillIntents,
     Finality {
@@ -48,6 +49,7 @@ pub fn command(mut args: impl Iterator<Item = String>) -> Result<Command> {
             };
             Command::Migrate(action)
         }
+        "backfill-ca-canary" => Command::BackfillCaCanary,
         "reindex-transfers" => Command::Repair,
         "requeue-transfer" => {
             let hash = args
@@ -119,6 +121,11 @@ mod tests {
             parse("backfill-transfer-intents").unwrap(),
             Command::BackfillIntents
         );
+        assert_eq!(
+            parse("backfill-ca-canary").unwrap(),
+            Command::BackfillCaCanary
+        );
+        assert!(parse("backfill-ca-canary extra").is_err());
         assert!(parse("migrate").is_err());
         assert!(parse("migrate rollback").is_err());
     }

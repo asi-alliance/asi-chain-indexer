@@ -128,13 +128,14 @@ async fn check_oversized_sync(pool: &PgPool) -> Result<()> {
     let limit = wire.len();
     let cfg = Config {
         start: 1,
+        protocol: Profile::Classic,
         transfers: true,
         trace_limit: limit,
         delay: Duration::ZERO,
         ..Config::from_env()?
     };
     let store = Store::new(pool.clone(), 18, cfg.start, metrics.clone());
-    let (grpc, observer) = node::sync_mock().await;
+    let (grpc, observer) = node::sync_mock(Profile::Classic).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let requests = Arc::new(AtomicU64::new(0));
@@ -143,10 +144,15 @@ async fn check_oversized_sync(pool: &PgPool) -> Result<()> {
         "/reporting/trace",
         get(move || {
             let mut response = wire.clone();
-            if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
-                response.push(b' ');
-            }
-            async move { response }
+            let status = match attempts.fetch_add(1, Ordering::Relaxed) {
+                0 => axum::http::StatusCode::NOT_IMPLEMENTED,
+                1 => {
+                    response.push(b' ');
+                    axum::http::StatusCode::OK
+                }
+                _ => axum::http::StatusCode::OK,
+            };
+            async move { (status, response) }
         }),
     );
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
@@ -164,12 +170,15 @@ async fn check_oversized_sync(pool: &PgPool) -> Result<()> {
         "127.0.0.1",
         grpc,
         addr.port(),
-        "classic",
+        Profile::Classic,
         Duration::from_secs(5),
         1024 * 1024,
     )?
     .with_metrics(metrics.clone());
     let mut sync = Sync::new(store, node, metrics, cfg).await?;
+    let unsupported = sync.cycle().await.unwrap_err();
+    ensure!(unsupported.is::<node::ReplayUnsupported>(), "{unsupported}");
+    ensure!(sync.store.cursor().await?.is_none() && !sync.store.has_block("h1").await?);
     let error = sync.cycle().await.unwrap_err();
     ensure!(
         error.to_string().contains("TRACE_MAX_RESPONSE_BYTES"),
@@ -178,12 +187,14 @@ async fn check_oversized_sync(pool: &PgPool) -> Result<()> {
     ensure!(sync.store.cursor().await?.is_none() && !sync.store.has_block("h1").await?);
     let rejected = status().await?;
     ensure!(rejected["indexer"]["last_indexed_block"] == -1);
+    ensure!(rejected["config"]["node_protocol_profile"] == "classic");
+    ensure!(rejected["transfer_replay"]["enabled"] == true);
     ensure!(rejected["replay"]["oversized"] == true);
     ensure!(rejected["replay"]["trace_bytes"] == limit + 1);
     ensure!(rejected["replay"]["trace_decode_seconds"].is_null());
 
     sync.cycle().await?;
-    ensure!(requests.load(Ordering::Relaxed) == 2);
+    ensure!(requests.load(Ordering::Relaxed) == 3);
     ensure!(sync.store.cursor().await? == Some(1) && sync.store.has_block("h1").await?);
     let retried = status().await?;
     ensure!(retried["indexer"]["last_indexed_block"] == 1);

@@ -15,16 +15,69 @@ Booleans accept `true`, `false`, `1`, `0`, `yes`, `no`, `on` and `off`
 | `NODE_HOST` | `localhost` | Observer host name or address |
 | `GRPC_PORT` | `40452` | Observer gRPC port used for blocks and deployments |
 | `HTTP_PORT` | `40453` | Observer HTTP port used for validators, replay reports and status |
-| `NODE_PROTOCOL_PROFILE` | `uint256` | Wire profile: `uint256` or `classic`. Must match the observer |
+| `NODE_PROTOCOL_PROFILE` | `uint256` | Match the observer and pending nodes with `uint256`, `classic`, `ca-canary` or `cost-accounted-rho` |
 | `NODE_TIMEOUT` | `30` | Per-request timeout |
 | `GRPC_MAX_RECEIVE_MESSAGE_BYTES` | `67108864` | gRPC message limit (64 MiB) |
 | `TRACE_MAX_RESPONSE_BYTES` | `67108864` | HTTP replay body limit per report (64 MiB). Range 1–2147483647 bytes |
 | `NATIVE_TOKEN_DECIMALS` | `18` | Native amount precision. Checked against the observer at startup; use `8` for a legacy chain |
 | `DELAY_BEFORE_NODE` | `0.02` | Pause before each replayed height |
 
-The binary compiles both protobuf closures into the image. The profile is a
-runtime choice, but the configured native precision must agree with the observer
-or startup fails.
+The binary embeds all four [wire profiles](../protos/README.md). Select one at
+runtime for sync, pending deploys and transfer repair. Startup checks the native
+precision separately. Use `ca-canary` for protocol 7 and allow read-only
+`POST /api/explore-deploy` for validator membership. Other profiles use
+`GET /api/validators`. Use `cost-accounted-rho` only with the earlier funded-offer
+API. Apply all standard [migrations](../migrations/README.md) for this binary.
+
+## Protocol 7 setup and upgrades
+
+With `ca-canary`, `GET /api/address/{address}` reads the native wallet at
+the Observer's last finalized block. The Indexer checks the returned hash,
+height and success flag and returns the atomic amount as a decimal string.
+This read works with transfer extraction disabled. The balance can change
+even when indexed transfer history is incomplete.
+
+The default `uint256` wire profile cannot interpret Protocol 7 wallet calls.
+The writer checks the stored tip at startup and rejects Protocol 7 blocks
+under any other profile than `ca-canary` during indexing, repair and queued
+replay.
+
+Keep extraction disabled when the observer returns HTTP 501 from
+`/reporting/trace` on non-genesis blocks or exposes only execution results.
+Wallet acknowledgements alone cannot establish settlement. A compatible
+observer must supply phase-marked reports for admitted transfers retained
+after merging.
+
+```sh
+export NODE_PROTOCOL_PROFILE=ca-canary
+export ENABLE_ASI_TRANSFER_EXTRACTION=false
+export TRANSFER_REPLAY_WORKERS=0
+```
+
+This still indexes deploys, pending snapshots when configured, validator bonds
+and successful native genesis mint batches. Later wallet transfers remain
+unconfirmed. Source-derived hints only match legacy ASIVault templates.
+The observer can report zero cost in a Protocol 7 ordering block before
+settlement. The Indexer stores missing and zero costs on those deployments
+as SQL `NULL`. Preserve this distinction in downstream fee displays.
+See [upstream #1556](https://github.com/F1R3FLY-io/f1r3node-rust/issues/1556)
+for the remaining reporting requirements.
+
+On an existing canary database, drain any replay jobs and stop the writer.
+Run `asi-chain-indexer migrate upgrade` before using the new binary.
+If an earlier version indexed Protocol 7 genesis, run
+`asi-chain-indexer backfill-ca-canary` with the original observer and precision
+settings. This requires exactly one indexed genesis block. The command checks
+its identity, parents, deployment signatures, terms, outcomes and bond data.
+One transaction restores genesis projections, recounts existing deployment,
+transfer and TPS aggregates for the genesis timestamp, and converts
+post-genesis Protocol 7 cost placeholders to `NULL`. Repeating it preserves existing
+transfer IDs and nonzero costs. It leaves the block cursor, coverage gaps
+and transfer repair marker unchanged.
+
+A fresh database indexes these fields during normal sync. To verify subsequent
+wallet movements, use `reindex-transfers` once an observer supplies the
+[required reports](../protos/README.md#ca-canary) for the full indexed history.
 
 ### Replay limits and timings
 
@@ -87,7 +140,7 @@ Migration commands (`migrate status|upgrade|baseline`) require an explicit
 
 The writer takes a PostgreSQL session advisory lock (`14852,703`). A second
 writer on the same database is rejected, including one started for
-`reindex-transfers` or `backfill-transfer-intents`. Neither `backfill-finality`
+`reindex-transfers`, `backfill-ca-canary` or `backfill-transfer-intents`. Neither `backfill-finality`
 nor `requeue-transfer` takes the writer lock.
 
 ### Hasura timeouts
@@ -189,8 +242,10 @@ rounded down. With workers enabled, `GET /status` reports that limit in
 bodies. Allow extra memory for transport buffers, decoding and database rows.
 Monitor disk usage separately as job metadata grows during an outage.
 
-Read `transfer_replay` in `GET /status`. `pending` includes active, blocked and
-retrying work. `stopped` counts exhausted and gone jobs. `sample` lists up to
+Read `config.node_protocol_profile` and `transfer_replay` in `GET /status`.
+Within `transfer_replay`, `enabled` indicates whether extraction is on.
+`pending` includes active, blocked and retrying work. `stopped` counts
+exhausted and gone jobs. `sample` lists up to
 ten outstanding hashes, prioritizing stopped jobs. `lag_blocks` counts cursor
 heights from the earliest unfinished job. A drained queue can still have
 `partial=1` due to a skipped prefix, pruned body or unverified history.
@@ -201,8 +256,10 @@ extraction disabled. Monitor `indexer_transfer_replay_jobs`,
 `indexer_transfer_replay_oldest_seconds` together.
 
 Retry delays start at one second, double and cap at 60 seconds. HTTP 410 stops
-the hash immediately as `gone`. Other failures stop at the attempt limit as
-`exhausted`. After restoring the report, selecting a suitable observer or
+the hash immediately as `gone`. HTTP 501 stops it as `exhausted` with
+`failure='unsupported'` on the first attempt. The `unsupported` count in
+`transfer_replay` is a subset of `stopped`. Other failures stop at the attempt
+limit as `exhausted`. After restoring the report, selecting a suitable observer or
 adjusting the response budget, run `asi-chain-indexer requeue-transfer BLOCK_HASH`.
 This resets a stopped job and can run alongside the writer. Discover all stopped
 hashes with the following read-only query.
@@ -215,8 +272,8 @@ ORDER BY block_number, block_hash;
 
 The ledger update and job deletion commit together. Restart with workers
 enabled after interruption. Drain all jobs before switching to synchronous
-mode, disabling extraction, running `backfill-transfer-intents` or running
-`reindex-transfers`. The latter two commands also require a stopped writer.
+mode or disabling extraction. Drain jobs and stop the writer before running
+`backfill-transfer-intents`, `backfill-ca-canary` or `reindex-transfers`.
 Use `reindex-transfers` with an observer that serves the required reports to
 verify previously indexed blocks. Repair preserves known missing history.
 If repair changes transfers outside the scheduled metrics lookback, run the
@@ -238,9 +295,11 @@ before relying on aggregated counts.
 ### Pending height diagnostics
 
 Set `PENDING_DEPLOYS_DIAGNOSTICS=true` and configure `PENDING_DEPLOYS_NODES`.
-Use `GET /api/pending-deploys/{sig}/height` with the lowercase hex signature
-from `pending_deploys.sig`. The endpoint returns 404 when disabled, when the
-signature is absent, or as soon as the indexer has recorded its inclusion.
+Use `GET /api/pending-deploys/{sig}/height` with the lowercase hex identifier
+from `pending_deploys.sig`. For funded offers in `cost-accounted-rho`, use the
+canonical deploy ID in the path and the optional observation header. Other
+entries use the signature. The endpoint returns 404 when disabled, when the
+identifier is absent, or as soon as the indexer has recorded its inclusion.
 An included deploy can still appear in a validator's buffer. When enabled,
 the endpoint sends `Cache-Control: no-store` on both 200 and 404 responses.
 

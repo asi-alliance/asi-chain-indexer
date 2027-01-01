@@ -1,4 +1,6 @@
 //! Decode observer replay reports into the compact observations used by durable reconciliation.
+mod wallet;
+use crate::node::Profile;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use num_bigint::BigInt;
 use serde::Deserialize;
@@ -21,6 +23,7 @@ pub enum Event {
     },
     Call {
         channel: String,
+        kind: NativeChannel,
         from: Option<String>,
         to: Option<String>,
         amount: String,
@@ -28,7 +31,7 @@ pub enum Event {
     },
     Response {
         channel: String,
-        success: Option<bool>,
+        reply: Option<Reply>,
         phase: &'static str,
         index: i32,
     },
@@ -63,7 +66,12 @@ struct BlockInfo {
     hash: String,
 }
 
-pub fn decode(body: &[u8], hash: &str, ids: &[&str]) -> Result<Vec<DeployEvents>> {
+pub fn decode(
+    profile: Profile,
+    body: &[u8],
+    hash: &str,
+    ids: &[&str],
+) -> Result<Vec<DeployEvents>> {
     // Keep the worker available to HTTP and finality tasks while decoding large reports.
     // block_in_place borrows the wire buffer, avoiding a second copy of the HTTP body.
     if body.len() >= 256 * 1024
@@ -74,12 +82,17 @@ pub fn decode(body: &[u8], hash: &str, ids: &[&str]) -> Result<Vec<DeployEvents>
             )
         })
     {
-        return tokio::task::block_in_place(|| decode_report(body, hash, ids));
+        return tokio::task::block_in_place(|| decode_report(profile, body, hash, ids));
     }
-    decode_report(body, hash, ids)
+    decode_report(profile, body, hash, ids)
 }
 
-fn decode_report(body: &[u8], hash: &str, ids: &[&str]) -> Result<Vec<DeployEvents>> {
+fn decode_report(
+    profile: Profile,
+    body: &[u8],
+    hash: &str,
+    ids: &[&str],
+) -> Result<Vec<DeployEvents>> {
     let wire: Envelope = serde_json::from_slice(body).context("invalid replay envelope")?;
     ensure!(
         wire.kind == "block-traces-report",
@@ -104,7 +117,7 @@ fn decode_report(body: &[u8], hash: &str, ids: &[&str]) -> Result<Vec<DeployEven
             );
             Ok(DeployEvents {
                 id: id.to_owned(),
-                events: deploy_events(&d)?,
+                events: deploy_events(profile, &d)?,
             })
         })
         .collect()
@@ -226,20 +239,75 @@ fn bytes(v: &Value) -> Result<Vec<u8>> {
         })
         .collect()
 }
-fn vault(par: &Value) -> Result<bool> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeChannel {
+    Vault,
+    Wallet,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Payload {
+    Nil,
+    Message,
+    Other,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Reply {
+    success: bool,
+    payload: Payload,
+}
+
+impl Reply {
+    // Vault and wallet replies both use a boolean tuple. Only the original
+    // call (possibly in another block) identifies the expected payload.
+    pub fn outcome(self, kind: NativeChannel) -> Option<bool> {
+        match (kind, self.success, self.payload) {
+            (NativeChannel::Vault, success, _) => Some(success),
+            (NativeChannel::Wallet, true, Payload::Nil) => Some(true),
+            (NativeChannel::Wallet, false, Payload::Message) => Some(false),
+            _ => None,
+        }
+    }
+}
+
+fn native_reply(send: &Value) -> Option<Reply> {
+    let [one] = send.pointer("/data/pars")?.as_array()?.as_slice() else {
+        return None;
+    };
+    let [flag, value] = wallet::tuple(one)? else {
+        return None;
+    };
+    let success = expr(flag)?.get("GBool")?.as_bool()?;
+    let payload = if !wallet::plain_par(one, 1) || !wallet::plain_par(flag, 1) {
+        Payload::Other
+    } else if wallet::plain_par(value, 0) {
+        Payload::Nil
+    } else if wallet::plain_par(value, 1) && expr(value).is_some_and(|v| v["GString"].is_string()) {
+        Payload::Message
+    } else {
+        Payload::Other
+    };
+    Some(Reply { success, payload })
+}
+
+fn native_channel(profile: Profile, par: &Value) -> Result<Option<NativeChannel>> {
     if !par.is_object() || truth(par.get("exprs")) || truth(par.get("bundles")) {
-        return Ok(false);
+        return Ok(None);
     }
     let [name] = array(par, "unforgeables")? else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(id) = name.pointer("/unf_instance/GPrivateBody/id") else {
-        return Ok(false);
+        return Ok(None);
     };
-    if id.as_array().is_none_or(|a| a.len() != 32) {
-        return Ok(false);
+    match id.as_array().map(Vec::len) {
+        Some(1) if profile == Profile::CaCanary && bytes(id)? == [69] => {
+            Ok(Some(NativeChannel::Wallet))
+        }
+        Some(32) if hex::encode(bytes(id)?) == TRANSFER => Ok(Some(NativeChannel::Vault)),
+        _ => Ok(None),
     }
-    Ok(hex::encode(bytes(id)?) == TRANSFER)
 }
 fn signed_amount(par: &Value) -> Result<String> {
     let x = expr(par).context("unsupported native amount")?;
@@ -259,7 +327,85 @@ fn signed_amount(par: &Value) -> Result<String> {
     .to_string())
 }
 
-fn deploy_events(d: &Value) -> Result<Vec<Event>> {
+fn native_event(
+    kind: NativeChannel,
+    pars: &[Value],
+    phase: &str,
+    index: i32,
+) -> Result<Option<Event>> {
+    let (request, ret) = match (kind, pars) {
+        (NativeChannel::Vault, [from, _, to, raw, _, ret]) => (Some((from, to, raw)), ret),
+        (NativeChannel::Wallet, [method, args, ret]) => {
+            ensure!(ret.is_object(), "invalid wallet return channel");
+            let method = expr(method)
+                .and_then(|v| v["GString"].as_str())
+                .context("invalid wallet method")?;
+            if method != "transfer" {
+                return Ok(None);
+            }
+            // A well-formed wallet invocation can still pass a value the
+            // contract refuses. Keep its channel so a later refusal can close it.
+            ensure!(args.is_object(), "invalid wallet argument Par");
+            let request = match wallet::tuple(args) {
+                Some([from, to, raw]) => {
+                    ensure!(
+                        from.is_object() && to.is_object() && raw.is_object(),
+                        "invalid wallet transfer Par"
+                    );
+                    Some((from, to, raw))
+                }
+                Some(_) => None,
+                None => {
+                    ensure!(
+                        !expr(args).is_some_and(|x| x.get("ETupleBody").is_some()),
+                        "invalid wallet tuple encoding"
+                    );
+                    None
+                }
+            };
+            (request, ret)
+        }
+        _ => bail!("unsupported native transfer arguments"),
+    };
+    let channel = channel_key(ret)?;
+    if phase != USER {
+        return Ok(Some(Event::Fee { channel }));
+    }
+    let address = |par: &Value| -> Result<Option<String>> {
+        if matches!(kind, NativeChannel::Wallet) {
+            return wallet::owner(par);
+        }
+        match expr(par).and_then(|x| x.get("GString")) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s.clone())),
+            _ => bail!("invalid native transfer address type"),
+        }
+    };
+    // requested_amount is non-null text. An empty value records that no
+    // numeric amount was supplied, and can never confirm a movement.
+    let (from, to, amount) = if let Some((from, to, raw)) = request {
+        let amount = if kind == NativeChannel::Wallet
+            && !expr(raw).is_some_and(|x| x.get("GInt").is_some() || x.get("GBigInt").is_some())
+        {
+            String::new()
+        } else {
+            signed_amount(raw)?
+        };
+        (address(from)?, address(to)?, amount)
+    } else {
+        (None, None, String::new())
+    };
+    Ok(Some(Event::Call {
+        channel,
+        kind,
+        from,
+        to,
+        amount,
+        index,
+    }))
+}
+
+fn deploy_events(profile: Profile, d: &Value) -> Result<Vec<Event>> {
     let info = d.get("deployInfo").context("missing deployInfo")?;
     let failed = truth(info.get("errored")) || truth(info.get("systemDeployError"));
     let mut out = Vec::new();
@@ -288,14 +434,11 @@ fn deploy_events(d: &Value) -> Result<Vec<Event>> {
                     Some(c) => array(c, "channels")?,
                     None => &[],
                 };
-                let mut native = false;
-                for ch in channels {
-                    if vault(ch)? {
-                        native = true;
-                        break;
-                    }
-                }
-                if native {
+                let native = channels
+                    .iter()
+                    .find_map(|ch| native_channel(profile, ch).transpose())
+                    .transpose()?;
+                if let Some(kind) = native {
                     ensure!(
                         phase != UNSPECIFIED && channels.len() == 1,
                         "unmarked or malformed native transfer COMM"
@@ -303,28 +446,11 @@ fn deploy_events(d: &Value) -> Result<Vec<Event>> {
                     let [send] = array(comm, "produces")? else {
                         bail!("malformed native transfer COMM")
                     };
-                    let [from, _, to, raw, _, ret] = array(&send["data"], "pars")? else {
-                        bail!("unsupported native transfer arguments")
-                    };
-                    let channel = channel_key(ret)?;
-                    if phase == USER {
-                        let address = |par: &Value| -> Result<Option<String>> {
-                            match expr(par).and_then(|x| x.get("GString")) {
-                                None | Some(Value::Null) => Ok(None),
-                                Some(Value::String(s)) => Ok(Some(s.clone())),
-                                _ => bail!("invalid native transfer address type"),
-                            }
-                        };
-                        out.push(Event::Call {
-                            channel,
-                            from: address(from)?,
-                            to: address(to)?,
-                            amount: signed_amount(raw)?,
-                            index: calls,
-                        });
-                        calls += 1;
-                    } else {
-                        out.push(Event::Fee { channel });
+                    if let Some(event) =
+                        native_event(kind, array(&send["data"], "pars")?, phase, calls)?
+                    {
+                        calls += i32::from(matches!(event, Event::Call { .. }));
+                        out.push(event);
                     }
                 }
             }
@@ -334,21 +460,9 @@ fn deploy_events(d: &Value) -> Result<Vec<Event>> {
             if let Some(send) = e.get("Produce").filter(|v| truth(Some(v))) {
                 ensure!(send.is_object(), "malformed produce");
                 if let Some(channel) = send.get("channel").filter(|v| v.is_object()) {
-                    let success = send
-                        .pointer("/data/pars")
-                        .and_then(Value::as_array)
-                        .and_then(|a| {
-                            let [one] = a.as_slice() else { return None };
-                            let [b, _] =
-                                expr(one)?.pointer("/ETupleBody/ps")?.as_array()?.as_slice()
-                            else {
-                                return None;
-                            };
-                            expr(b)?.get("GBool")?.as_bool()
-                        });
                     out.push(Event::Response {
                         channel: channel_key(channel)?,
-                        success,
+                        reply: native_reply(send),
                         phase,
                         index: responses,
                     });
@@ -369,6 +483,53 @@ fn deploy_events(d: &Value) -> Result<Vec<Event>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn wallet_acknowledgement_requires_boolean_tuple_and_matching_payload() {
+        let reply = |pars: Value| native_reply(&json!({"data":{"pars":pars}}));
+        let tuple = |success: bool, value: Value| {
+            let flag = json!({"exprs":[{"expr_instance":{"GBool":success}}]});
+            json!([{"exprs":[{"expr_instance":{"ETupleBody":{"ps":[flag,value]}}}]}])
+        };
+        let wallet = |pars| reply(pars).and_then(|r| r.outcome(NativeChannel::Wallet));
+        let message = json!({"exprs":[{"expr_instance":{"GString":"Insufficient funds"}}]});
+        assert_eq!(wallet(tuple(true, json!({}))), Some(true));
+        assert_eq!(wallet(tuple(false, message.clone())), Some(false));
+        assert_eq!(wallet(tuple(true, message)), None);
+        assert_eq!(wallet(tuple(false, json!({}))), None);
+        assert_eq!(
+            reply(tuple(false, json!({})))
+                .unwrap()
+                .outcome(NativeChannel::Vault),
+            Some(false)
+        );
+        let explicit = json!({
+            "sends": [], "receives": [], "news": [], "exprs": [], "matches": [],
+            "unforgeables": [], "bundles": [], "connectives": [], "conditionals": [],
+            "locally_free": [], "connective_used": false, "cost_signed_terms": [],
+            "cost_stacks": []
+        });
+        assert_eq!(wallet(tuple(true, explicit.clone())), Some(true));
+        for pars in [
+            json!([]),
+            json!([{}, {}]),
+            json!([{}]),
+            json!([explicit]),
+            json!([null]),
+        ] {
+            assert_eq!(reply(pars), None);
+        }
+        for malformed in [
+            json!(null),
+            json!({"exprs":[{}]}),
+            json!({"connective_used":true}),
+            json!({"unexpected":[]}),
+        ] {
+            assert_eq!(wallet(tuple(true, malformed.clone())), None);
+            assert_eq!(wallet(tuple(false, malformed)), None);
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     #[ignore = "large signed-wire and scheduler stress test, run in release mode"]
     async fn two_million_digit_rejection_keeps_scheduler_responsive() -> Result<()> {
@@ -384,7 +545,7 @@ mod tests {
         let (start_tx, start_rx) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
             let _ = start_tx.send(());
-            decode(&wire, "large", &["d"])
+            decode(Profile::Uint256, &wire, "large", &["d"])
         });
         start_rx.await?;
         let mut ticks = 0;
@@ -431,10 +592,13 @@ mod tests {
     }
     #[test]
     fn missing_or_unmarked_report_rejected() {
-        assert!(decode(br#"{"type":"block-traces-report","report":{"blockInfo":{"blockHash":"h"},"deploys":[]}}"#,"h",&["d"]).is_err());
+        assert!(decode(Profile::Uint256, br#"{"type":"block-traces-report","report":{"blockInfo":{"blockHash":"h"},"deploys":[]}}"#,"h",&["d"]).is_err());
         assert!(
-            deploy_events(&json!({"deployInfo":{},"report":[{"phase":UNSPECIFIED,"events":[]}]}))
-                .is_err()
+            deploy_events(
+                Profile::Uint256,
+                &json!({"deployInfo":{},"report":[{"phase":UNSPECIFIED,"events":[]}]})
+            )
+            .is_err()
         );
     }
     #[test]

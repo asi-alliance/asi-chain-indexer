@@ -25,6 +25,7 @@ pub struct Store {
     pub decimals: i32,
     pub start_height: i64,
     extract: bool,
+    profile: crate::node::Profile,
     pub(crate) replay_wake: Option<std::sync::Arc<tokio::sync::Notify>>,
     metrics: Arc<Metrics>,
 }
@@ -174,10 +175,37 @@ impl Store {
             decimals,
             start_height,
             extract: true,
+            profile: crate::node::Profile::Uint256,
             replay_wake: None,
             metrics,
         }
     }
+    pub fn with_profile(mut self, profile: crate::node::Profile) -> Self {
+        self.profile = profile;
+        self
+    }
+    // The uint256 and canary wire formats overlap. Decoding a Protocol 7
+    // block under uint256 would silently discard wallet events.
+    pub(crate) fn require_profile(&self, version: Option<i64>) -> Result<()> {
+        ensure!(
+            version != Some(7) || self.profile == crate::node::Profile::CaCanary,
+            "Protocol 7 requires NODE_PROTOCOL_PROFILE=ca-canary"
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn check_stored_profile(&self) -> Result<()> {
+        if self.profile != crate::node::Profile::CaCanary {
+            let last: Option<i32> =
+                sqlx::query_scalar("SELECT version FROM blocks ORDER BY block_number DESC LIMIT 1")
+                    .fetch_optional(&self.pool)
+                    .await?
+                    .flatten();
+            self.require_profile(last.map(i64::from))?;
+        }
+        Ok(())
+    }
+
     // Consume the response so only compact observations survive into the pool wait.
     pub(crate) fn decode_trace(
         &self,
@@ -186,7 +214,7 @@ impl Store {
         ids: &[&str],
     ) -> Result<Vec<DeployEvents>> {
         let start = Instant::now();
-        let events = crate::trace::decode(&trace, hash, ids);
+        let events = crate::trace::decode(self.profile, &trace, hash, ids);
         self.metrics
             .trace_decode(start.elapsed().as_secs_f64(), events.is_err());
         events
@@ -264,6 +292,7 @@ impl Store {
     ) -> Result<IndexOutcome> {
         let info = &block["blockInfo"];
         let hash = required(info, "blockHash")?;
+        self.require_profile(number(&info["version"]))?;
         let height = number(&info["blockNumber"]).context("missing block height")?;
         ensure!(
             height >= 0 && (0..=77).contains(&self.decimals),
@@ -346,7 +375,8 @@ impl Store {
         if !self.extract && height > 0 && (!ids.is_empty() || parents.len() >= 2) {
             crate::replay::mark_gap(&mut *tx, "transfer_unverified_from", height).await?;
         }
-        store_deploys(&mut tx, hash, height, timestamp, deploys).await?;
+        let ordering_only = height > 0 && number(&info["version"]) == Some(7);
+        store_deploys(&mut tx, hash, height, timestamp, deploys, ordering_only).await?;
         let mut transfers = 0;
         if let Some(events) = events {
             transfers = lifecycle::reconcile(
@@ -360,6 +390,7 @@ impl Store {
                 deploys,
                 events,
                 None,
+                self.profile,
             )
             .await?;
         }
@@ -370,7 +401,7 @@ impl Store {
                 timestamp,
                 self.decimals,
                 deploys,
-                items(info, "bonds")?,
+                info,
                 false,
             )
             .await?
@@ -404,6 +435,7 @@ async fn store_deploys(
     height: i64,
     time: i64,
     deploys: &[Value],
+    ordering_only: bool,
 ) -> Result<()> {
     let mut addresses = HashMap::<&str, String>::new();
     for chunk in deploys.chunks(512) {
@@ -417,7 +449,11 @@ async fn store_deploys(
                 .unwrap_or("");
             let address = addresses.entry(pk).or_insert_with(|| asi_address(pk));
             let price = raw_amount(d.get("phloPrice").unwrap_or(&json!(1)))?;
-            rows.push(json!({"sig":required(d,"sig")?,"pk":pk,"address":address,"term":term,"ts":number(&d["timestamp"]).unwrap_or(time),"alg":d["sigAlgorithm"].as_str().unwrap_or("secp256k1"),"price":price,"lim":number(&d["phloLimit"]).unwrap_or(1000000),"cost":number(&d["cost"]).unwrap_or(0),"after":number(&d["validAfterBlockNumber"]),"error":d["systemDeployError"].as_str().filter(|s|!s.is_empty()),"errored":d["errored"].as_bool().unwrap_or(false),"family":family,"action":action,"status":d["status"].as_str().unwrap_or("included")}));
+            // A Protocol 7 ordering block can contain a placeholder zero.
+            // Neither phloLimit nor an execution receipt establishes the final charge.
+            let reported = number(&d["cost"]).unwrap_or(0);
+            let cost = (!ordering_only || reported != 0).then_some(reported);
+            rows.push(json!({"sig":required(d,"sig")?,"pk":pk,"address":address,"term":term,"ts":number(&d["timestamp"]).unwrap_or(time),"alg":d["sigAlgorithm"].as_str().unwrap_or("secp256k1"),"price":price,"lim":number(&d["phloLimit"]).unwrap_or(1000000),"cost":cost,"after":number(&d["validAfterBlockNumber"]),"error":d["systemDeployError"].as_str().filter(|s|!s.is_empty()),"errored":d["errored"].as_bool().unwrap_or(false),"family":family,"action":action,"status":d["status"].as_str().unwrap_or("included")}));
         }
         sqlx::query(r#"INSERT INTO deployments(deploy_id,block_hash,block_number,deployer,deployer_address,term,timestamp,sig,sig_algorithm,phlo_price,phlo_limit,phlo_cost,valid_after_block_number,errored,error_message,deployment_type,deployment_action,status)
             SELECT sig,$2,$3,pk,address,term,ts,sig,alg,price,lim,cost,"after",errored OR error IS NOT NULL,error,family,action,status FROM jsonb_to_recordset($1) AS r(sig text,pk text,address text,term text,ts bigint,alg text,price numeric,lim bigint,cost bigint,"after" bigint,error text,errored bool,family text,action text,status text)

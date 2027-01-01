@@ -208,7 +208,7 @@ async fn bench(pool: &PgPool) -> Result<()> {
         let hash = required(&body["blockInfo"], "blockHash")?;
         let id = required(&body["deploys"][0], "sig")?;
         let started = Instant::now();
-        std::hint::black_box(crate::trace::decode(wire, hash, &[id])?);
+        std::hint::black_box(crate::trace::decode(Profile::Uint256, wire, hash, &[id])?);
         decode_us.push(started.elapsed().as_secs_f64() * 1e6);
     }
     decode_us.sort_by(f64::total_cmp);

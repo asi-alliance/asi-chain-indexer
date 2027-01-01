@@ -181,6 +181,7 @@ async fn status_data(s: &Shared) -> Result<Value, ApiError> {
     } else {
         initial_height.unwrap_or(cfg.start) == 0
     };
+    replay["enabled"] = json!(cfg.transfers);
     replay["workers"] = json!(cfg.replay.workers);
     if cfg.replay.workers > 0 {
         replay["worker_response_limit_bytes"] = json!(cfg.replay.response_limit);
@@ -203,7 +204,7 @@ async fn status_data(s: &Shared) -> Result<Value, ApiError> {
             "recent": decode("block_finality_status"), "history": decode("block_finality_history_status")
         },
         "observer_identity": decode("observer_identity"), "database": database,
-        "config": {"sync_interval": cfg.interval.as_secs_f64(), "batch_size": cfg.batch,
+        "config": {"node_protocol_profile":cfg.protocol.to_string(), "sync_interval": cfg.interval.as_secs_f64(), "batch_size": cfg.batch,
             "trace_max_response_bytes": cfg.trace_limit,
             "start_from_block": cfg.start, "initial_history_height": initial_height},
         "client": {"node_host": cfg.host, "grpc_port": cfg.grpc, "http_port": cfg.http},
