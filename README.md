@@ -95,6 +95,11 @@ The overlay gives each Hasura SQL statement 30 seconds. PostgreSQL enforces
 the deadline independently of the HTTP client. See [Hasura timeouts](docs/configuration.md#hasura-timeouts)
 for overrides and existing deployments.
 
+`get_block_ancestors` and `get_block_descendants` return one row per reachable
+block hash with the shortest distance in edges. A traversal that exceeds its
+[work limits](migrations/README.md#block-traversal) fails even if the caller
+requests a single row. Check GraphQL `errors` before using the result.
+
 Use Bash 4+, curl and jq. Export a unique `HASURA_ADMIN_SECRET` in your shell
 before running both commands. The [initialization script](scripts/full-init-hasura.sh)
 reads the process environment. Keep the secret out of the Explorer configuration.

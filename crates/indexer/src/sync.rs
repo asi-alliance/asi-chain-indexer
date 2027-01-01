@@ -2,14 +2,14 @@ use crate::{
     config::Config,
     coverage::Coverage,
     metrics::Metrics,
-    node::{Availability, HeightPage, NodeClient},
+    node::{Availability, FinalizedDeploys, HeightPage, NodeClient, valid_hash},
     storage::Store,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use futures::{StreamExt, stream};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
     time::Instant,
 };
@@ -140,6 +140,127 @@ fn hash(info: &Value) -> Result<&str> {
         .filter(|s| !s.is_empty())
         .context("missing blockHash")
 }
+fn validate_details(id: &str, block: &Value) -> Result<()> {
+    let info = &block["blockInfo"];
+    ensure!(
+        hash(info)? == id,
+        "observer returned the wrong hash for {id}"
+    );
+    height(info)?;
+    let deploys = block["deploys"].as_array().context("missing deploy list")?;
+    if let Some(count) = info.get("deployCount") {
+        ensure!(
+            count.as_u64() == Some(deploys.len() as u64),
+            "incomplete deployment list for {id}"
+        );
+    }
+    Ok(())
+}
+
+// Only an operator-verified observer contract can disambiguate proto3
+// defaults. Shape checks alone cannot prove a zero count or finality.
+fn complete_header(info: &Value) -> bool {
+    let text = |s: &Value| s.as_str().is_some_and(|s| !s.is_empty());
+    let digest = |v: &Value| v.as_str().is_some_and(valid_hash);
+    let populated = |key: &str, valid: fn(&Value) -> bool| {
+        info[key]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty() && rows.iter().all(valid))
+    };
+    info["blockNumber"].as_i64().is_some_and(|h| h > 0)
+        && ["blockHash", "preStateHash", "postStateHash"]
+            .iter()
+            .all(|k| digest(&info[*k]))
+        && ["sender", "sig", "sigAlgorithm", "shardId"]
+            .iter()
+            .all(|k| text(&info[*k]))
+        && info["timestamp"].as_i64().is_some_and(|t| t > 0)
+        && info["version"].as_i64().is_some_and(|v| v > 0)
+        && info["seqNum"].as_i64().is_some_and(|v| v >= 0)
+        && info["blockSize"]
+            .as_str()
+            .and_then(|v| v.parse::<i64>().ok())
+            .is_some_and(|n| n > 0)
+        && info["isFinalized"].is_boolean()
+        && info["faultTolerance"].as_f64().is_some_and(f64::is_finite)
+        && info["parentsHashList"].as_array().is_some_and(|parents| {
+            !parents.is_empty()
+                && !parents.contains(&info["blockHash"])
+                && parents.iter().all(digest)
+        })
+        && populated("bonds", |b| {
+            b["validator"].as_str().is_some_and(|s| !s.is_empty()) && b["stake"].is_number()
+        })
+        && populated("justifications", |j| {
+            j["validator"].as_str().is_some_and(|s| !s.is_empty())
+                && j["latestBlockHash"].as_str().is_some_and(valid_hash)
+        })
+}
+
+fn cached_block(
+    info: Value,
+    head: &Value,
+    finalized: &mut Option<FinalizedDeploys>,
+    trust_empty: bool,
+) -> Option<Value> {
+    if info["blockHash"] == head["blockHash"] {
+        // Even mutable finality and fault tolerance may differ across
+        // snapshots. Prefer a fresh full read on any discrepancy.
+        if info != *head {
+            return None;
+        }
+        if let Some(deploys) = finalized.take() {
+            if !complete_header(head) {
+                return None;
+            }
+            let block = deploys.into_block(head).ok()?;
+            validate_details(hash(head).ok()?, &block).ok()?;
+            let mut ids = HashSet::new();
+            for deploy in block["deploys"].as_array()? {
+                let id = deploy["sig"].as_str()?;
+                if id.is_empty()
+                    || !ids.insert(id)
+                    || deploy["deployer"].as_str()?.is_empty()
+                    || deploy["phloPrice"].as_i64().is_some_and(|price| price < 0)
+                {
+                    return None;
+                }
+            }
+            return Some(block);
+        }
+    }
+    if trust_empty && info["deployCount"].as_i64() == Some(0) && complete_header(&info) {
+        let mut block = serde_json::json!({"deploys":[]});
+        block["blockInfo"] = info;
+        return Some(block);
+    }
+    None
+}
+
+fn check_identities(page: &HeightPage, head: &Value) -> Result<()> {
+    let mut seen = HashMap::new();
+    for info in &page.blocks {
+        let id = hash(info)?;
+        if head["blockHash"].as_str() == Some(id) {
+            ensure!(
+                height(info)? == height(head)?,
+                "finalized height mismatch for {id}"
+            );
+        }
+        if let Some(previous) = seen.insert(id, info) {
+            ensure!(previous == info, "conflicting summaries for {id}");
+        }
+    }
+    let mut missing = HashSet::new();
+    for entry in page.pruned.iter().chain(&page.unavailable) {
+        let id = entry.block_hash.as_str();
+        ensure!(
+            !seen.contains_key(id) && missing.insert(id),
+            "conflicting body classifications for {id}"
+        );
+    }
+    Ok(())
+}
 struct Body {
     block: Value,
     trace: Option<Vec<u8>>,
@@ -161,18 +282,7 @@ impl Reader {
         let start = Instant::now();
         let block = self.node.block_details(id).await?;
         self.metrics.stage("details", start.elapsed().as_secs_f64());
-        ensure!(
-            hash(&block["blockInfo"])? == id,
-            "observer returned the wrong hash for {id}"
-        );
-        height(&block["blockInfo"])?;
-        let deploys = block["deploys"].as_array().context("missing deploy list")?;
-        if let Some(count) = block["blockInfo"].get("deployCount") {
-            ensure!(
-                count.as_u64() == Some(deploys.len() as u64),
-                "incomplete deployment list for {id}"
-            );
-        }
+        validate_details(id, &block)?;
         Ok(block)
     }
     async fn with_trace(&self, block: Value, force: bool) -> Result<Body> {
@@ -190,8 +300,14 @@ impl Reader {
         };
         Ok(Body { block, trace })
     }
-    async fn read(&self, id: &str) -> Result<Body> {
-        self.with_trace(self.details(id).await?, false).await
+    async fn read(&self, id: &str, cached: Option<Value>) -> Result<Body> {
+        let block = if let Some(block) = cached {
+            validate_details(id, &block)?;
+            block
+        } else {
+            self.details(id).await?
+        };
+        self.with_trace(block, false).await
     }
 }
 impl Sync {
@@ -414,7 +530,7 @@ impl Sync {
     pub async fn cycle(&mut self) -> Result<()> {
         let mut cursor = self.store.cursor().await?.unwrap_or(-1);
         self.observed_tip = None;
-        let last = match self.node.last_finalized_block().await {
+        let (last, deploys) = match self.node.finalized_for_sync().await {
             Ok(v) => v,
             Err(e) => {
                 self.metrics.set_unreachable();
@@ -422,6 +538,10 @@ impl Sync {
             }
         };
         let tip = height(&last)?;
+        let mut finalized = deploys.filter(|_| {
+            next_height(self.store.start_height, cursor, tip)
+                .is_some_and(|start| tip - start < self.cfg.batch)
+        });
         self.observed_tip = Some(last);
         self.metrics.set_sync(tip, cursor);
         let mut budget = self.cfg.recovery_steps;
@@ -441,11 +561,15 @@ impl Sync {
             .blocks_by_height(start, end)
             .await
             .inspect_err(|_| self.metrics.set_unreachable())?;
-        let mut rows: BTreeMap<i64, BTreeSet<String>> = BTreeMap::new();
-        for info in &page.blocks {
-            let h = height(info)?;
+        let head = self.observed_tip.as_ref().expect("current cycle header");
+        check_identities(&page, head)?;
+        let mut rows: BTreeMap<i64, BTreeMap<String, Value>> = BTreeMap::new();
+        for info in page.blocks {
+            let h = height(&info)?;
             ensure!((start..=end).contains(&h), "out-of-range observer response");
-            rows.entry(h).or_default().insert(hash(info)?.to_owned());
+            rows.entry(h)
+                .or_default()
+                .insert(hash(&info)?.to_owned(), info);
         }
         let pruned: HashSet<_> = page.pruned.iter().map(|v| v.block_height).collect();
         let unavailable: HashSet<_> = page.unavailable.iter().map(|v| v.block_height).collect();
@@ -491,7 +615,10 @@ impl Sync {
         self.coverage.save(&self.store).await?;
         // A restart can revisit committed siblings. Read their heights before
         // trusting the summary, and refetch bodies for rows that still need a size.
-        let ids: Vec<&str> = rows.values().flatten().map(String::as_str).collect();
+        let ids: Vec<&str> = rows
+            .values()
+            .flat_map(|group| group.keys().map(String::as_str))
+            .collect();
         let mut stored = HashMap::new();
         if !ids.is_empty() {
             let records = sqlx::query_as::<_, (String, i64, bool)>(
@@ -511,9 +638,9 @@ impl Sync {
             if !rows.contains_key(&h) && !pruned.contains(&h) && !unavailable.contains(&h) {
                 break;
             }
-            if let Some(ids) = rows.get(&h) {
-                for id in ids {
-                    if let Some(&(stored_height, has_size)) = stored.get(id) {
+            if let Some(group) = rows.remove(&h) {
+                for (id, info) in group {
+                    if let Some(&(stored_height, has_size)) = stored.get(&id) {
                         ensure!(
                             h == stored_height,
                             "summary height {h} disagrees with stored height {stored_height} for {id}"
@@ -522,7 +649,9 @@ impl Sync {
                             continue;
                         }
                     }
-                    jobs.push((h, Some(id.clone())));
+                    let cached =
+                        cached_block(info, head, &mut finalized, self.cfg.trust_empty_summaries);
+                    jobs.push((h, Some((id, cached))));
                 }
             }
             jobs.push((h, None));
@@ -530,6 +659,8 @@ impl Sync {
                 break;
             }
         }
+        drop(finalized);
+        drop(rows);
         let width = self.cfg.prefetch + 1;
         let reader = self.reader();
         let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
@@ -539,7 +670,9 @@ impl Sync {
                     let reader = reader.clone();
                     async move {
                         let body = match id {
-                            Some(id) => reader.read(&id).await.map(|body| Some((id, body))),
+                            Some((id, cached)) => {
+                                reader.read(&id, cached).await.map(|body| Some((id, body)))
+                            }
                             None => Ok(None),
                         };
                         (h, body)
@@ -599,6 +732,83 @@ mod tests {
     use super::*;
     use crate::node::MissingBlock;
     use serde_json::json;
+
+    #[test]
+    fn conflicting_block_identities_cannot_enter_the_prefetch_queue() {
+        let info = json!({"blockNumber":1,"blockHash":"a"});
+        let mut page = HeightPage {
+            blocks: vec![info.clone()],
+            ..Default::default()
+        };
+        assert!(check_identities(&page, &json!({"blockNumber":2,"blockHash":"a"})).is_err());
+        page.blocks.push(json!({"blockNumber":2,"blockHash":"a"}));
+        assert!(check_identities(&page, &Value::Null).is_err());
+        page.blocks.pop();
+        page.unavailable.push(MissingBlock {
+            block_hash: "a".into(),
+            block_height: 1,
+            prune_floor: 0,
+        });
+        assert!(check_identities(&page, &info).is_err());
+    }
+
+    #[tokio::test]
+    async fn only_complete_matching_payloads_can_replace_a_detail_read() -> Result<()> {
+        let id = "11".repeat(32);
+        let parent = "22".repeat(32);
+        let other = "33".repeat(32);
+        let info = json!({
+            "blockNumber":2,"blockHash":id,"preStateHash":parent,"postStateHash":id,
+            "timestamp":1,"sig":"sig","sender":"sender","sigAlgorithm":"secp256k1",
+            "version":1,"seqNum":1,"shardId":"shard","blockSize":"700",
+            "isFinalized":false,"faultTolerance":-1.0,"deployCount":0,
+            "parentsHashList":[parent,other],"bonds":[{"validator":"v","stake":1}],
+            "justifications":[{"validator":"v","latestBlockHash":parent}]
+        });
+        assert!(cached_block(info.clone(), &Value::Null, &mut None, false).is_none());
+        assert!(cached_block(info.clone(), &Value::Null, &mut None, true).is_some());
+        for field in [
+            "blockSize",
+            "preStateHash",
+            "parentsHashList",
+            "justifications",
+            "bonds",
+            "deployCount",
+        ] {
+            let mut missing = info.clone();
+            missing[field] = Value::Null;
+            assert!(cached_block(missing, &Value::Null, &mut None, true).is_none());
+        }
+        let (port, server) = crate::node::sync_mock().await;
+        let client = NodeClient::new(
+            "127.0.0.1",
+            port,
+            port,
+            "classic",
+            std::time::Duration::from_secs(5),
+            1024,
+        )?;
+        let mut head = info.clone();
+        head["deployCount"] = json!(1);
+        for (field, different) in [
+            ("deployCount", json!(2)),
+            ("parentsHashList", json!([other, parent])),
+            ("faultTolerance", json!(0.5)),
+            ("isFinalized", json!(true)),
+        ] {
+            let mut row = head.clone();
+            row[field] = different;
+            let (_, mut deploys) = client.finalized_for_sync().await?;
+            assert!(cached_block(row, &head, &mut deploys, false).is_none());
+        }
+        let (_, mut deploys) = client.finalized_for_sync().await?;
+        assert!(cached_block(info.clone(), &info, &mut deploys, true).is_none());
+        let (_, mut deploys) = client.finalized_for_sync().await?;
+        assert!(cached_block(head.clone(), &head, &mut deploys, false).is_some());
+        assert!(deploys.is_none());
+        server.abort();
+        Ok(())
+    }
 
     #[test]
     fn configured_start_applies_to_a_fresh_cursor_only() {

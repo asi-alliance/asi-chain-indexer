@@ -200,6 +200,9 @@ pub(super) async fn reconcile_buckets(db: &mut PgConnection, rows: &[Value]) -> 
         .execute(&mut *db)
         .await?;
     for batch in rows.chunks(512) {
+        // Build one multirange of integer millisecond points per batch. A
+        // bucket can overlap it only once, even with duplicate inputs. An
+        // unbounded upper limit represents the last bigint without overflow.
         sqlx::query(
             r#"UPDATE network_metrics_buckets b
             SET transfers_count = (
@@ -207,12 +210,12 @@ pub(super) async fn reconcile_buckets(db: &mut PgConnection, rows: &[Value]) -> 
                 WHERE t.timestamp >= floor(extract(epoch FROM b.bucket_start) * 1000)::bigint
                   AND t.timestamp < floor(extract(epoch FROM b.bucket_end) * 1000)::bigint
             )
-            WHERE b.bucket_start IN (
-                SELECT DISTINCT b2.bucket_start
-                FROM jsonb_to_recordset($1) r(ts bigint)
-                JOIN network_metrics_buckets b2
-                  ON r.ts >= floor(extract(epoch FROM b2.bucket_start) * 1000)::bigint
-                 AND r.ts < floor(extract(epoch FROM b2.bucket_end) * 1000)::bigint
+            WHERE CASE WHEN b.bucket_end > b.bucket_start THEN int8range(
+                floor(extract(epoch FROM b.bucket_start) * 1000)::bigint,
+                floor(extract(epoch FROM b.bucket_end) * 1000)::bigint, '[)')
+            END && (
+                SELECT range_agg(int8range(ts, CASE WHEN ts < 9223372036854775807 THEN ts + 1 END, '[)'))
+                FROM jsonb_to_recordset($1) r(ts bigint) WHERE ts IS NOT NULL
             )"#,
         )
         .bind(sqlx::types::Json(batch))

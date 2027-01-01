@@ -2,6 +2,12 @@ use super::*;
 use crate::migrate;
 use std::time::Duration;
 
+mod benchmark;
+
+fn batch(n: usize) -> Vec<Value> {
+    (0..n).map(|i| deploy(&format!("deploy-{i}"))).collect()
+}
+
 async fn check_counts(db: &mut PgConnection, expected: &[(&str, i32)]) -> Result<()> {
     let rows: Vec<(String, i32, i32)> = sqlx::query_as(
         "SELECT b.block_hash, b.deployment_count, count(d.deploy_id)::integer
@@ -42,15 +48,34 @@ async fn reassign_shared(db: &mut PgConnection, hash: &str) -> Result<()> {
     Ok(())
 }
 
+async fn upsert_range(db: &mut PgConnection, hash: &str, first: i32, last: i32) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO deployments (deploy_id, block_hash, block_number, deployer,
+                                  deployer_address, term, timestamp, sig)
+         SELECT 'deploy-' || i, b.block_hash, b.block_number, 'sender',
+                'address', 'Nil', 7, 'deploy-' || i
+         FROM blocks b CROSS JOIN generate_series($2::integer,$3::integer) i
+         WHERE b.block_hash=$1
+         ON CONFLICT (deploy_id) DO UPDATE SET
+             block_hash = EXCLUDED.block_hash, block_number = EXCLUDED.block_number",
+    )
+    .bind(hash)
+    .bind(first)
+    .bind(last)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 // Inserting the sibling takes the height lock via the blocks trigger. Wait
-// until the other session is blocked on it before moving the deploy out of A.
+// until the other session is blocked on it before moving the deployments out of A.
 async fn reassign_during_finalization(
     finalize: impl AsyncFnOnce(&Store) -> Result<()>,
 ) -> Result<()> {
     with_database(async |pool| {
         migrate::migrator().run(pool).await?;
         let store = Store::new(pool.clone(), 18, 0, Arc::default()).with_transfer_extraction(false);
-        let a = block("a", 1, &[], vec![deploy("shared")]);
+        let a = block("a", 1, &[], batch(513));
         store.index_block(&a, None, &HashSet::new()).await?;
 
         let mut tx = pool.begin().await?;
@@ -70,7 +95,8 @@ async fn reassign_during_finalization(
             {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            reassign_shared(&mut tx, "b").await?;
+            upsert_range(&mut tx, "b", 0, 511).await?;
+            upsert_range(&mut tx, "b", 512, 512).await?;
             tx.commit().await?;
             Ok(())
         };
@@ -81,7 +107,7 @@ async fn reassign_during_finalization(
         .context("finalization and deployment reassignment did not complete")??;
 
         let mut db = pool.acquire().await?;
-        check_counts(&mut db, &[("a", 0), ("b", 1)]).await?;
+        check_counts(&mut db, &[("a", 0), ("b", 513)]).await?;
         let height: (String, i32, i32) = sqlx::query_as(
             "SELECT b.finalization_status, h.block_count, h.finalized_count
              FROM blocks b JOIN block_heights h ON h.height = b.block_number
@@ -109,7 +135,7 @@ async fn finality_sweep_waits_for_deployment_reassignment() -> Result<()> {
 #[ignore = "requires a local PostgreSQL role with CREATEDB"]
 async fn known_block_update_waits_for_deployment_reassignment() -> Result<()> {
     reassign_during_finalization(async |store| {
-        let mut a = block("a", 1, &[], vec![deploy("shared")]);
+        let mut a = block("a", 1, &[], batch(513));
         a["blockInfo"]["isFinalized"] = json!(true);
         ensure!(!store.index_block(&a, None, &HashSet::new()).await?.inserted);
         Ok(())
@@ -236,6 +262,79 @@ async fn upgrade_repairs_deployment_counts_with_an_active_reader() -> Result<()>
         check_counts(&mut db, &[("a", 0), ("b", 1), ("c", 0)]).await?;
         reassign_shared(&mut db, "c").await?;
         check_counts(&mut db, &[("a", 0), ("b", 0), ("c", 1)]).await
+    })
+    .await
+}
+
+async fn block_updates(db: &mut PgConnection) -> Result<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT n_tup_upd FROM pg_stat_xact_user_tables WHERE relid='blocks'::regclass",
+    )
+    .fetch_one(db)
+    .await?)
+}
+
+#[tokio::test]
+#[ignore = "requires a local PostgreSQL role with CREATEDB"]
+async fn batch_counts_follow_statement_deltas_across_the_writer_chunk_boundary() -> Result<()> {
+    with_database(async |pool| {
+        migrate::migrator_through(migrate::BLOCK_DEPLOYMENT_COUNTS_VERSION)
+            .run(pool)
+            .await?;
+        let mut db = pool.acquire().await?;
+        let error = crate::schema::validate(&mut db).await.unwrap_err();
+        ensure!(
+            error
+                .to_string()
+                .contains("update_deployment_count_on_update")
+        );
+
+        let store = Store::new(pool.clone(), 18, 0, Arc::default()).with_transfer_extraction(false);
+        store
+            .index_block(&block("a", 1, &[], batch(513)), None, &HashSet::new())
+            .await?;
+        migrate::migrator().run(&mut *db).await?;
+        crate::schema::validate(&mut db).await?;
+        check_counts(&mut db, &[("a", 513)]).await?;
+        for body in [
+            block("b", 1, &[], batch(513)),
+            block("c", 2, &["a", "b"], vec![]),
+        ] {
+            store.index_block(&body, None, &HashSet::new()).await?;
+        }
+        let committed = [("a", 0), ("b", 513), ("c", 0)];
+        check_counts(&mut db, &committed).await?;
+
+        let mut tx = db.begin().await?;
+        upsert_range(&mut tx, "a", 0, 511).await?;
+        ensure!(block_updates(&mut tx).await? == 2);
+        check_counts(&mut tx, &[("a", 512), ("b", 1), ("c", 0)]).await?;
+        upsert_range(&mut tx, "b", 0, 511).await?;
+        upsert_range(&mut tx, "b", 0, 511).await?;
+        ensure!(block_updates(&mut tx).await? == 4);
+        check_counts(&mut tx, &committed).await?;
+
+        // A single upsert moves 256 existing rows and inserts 256 new ones.
+        upsert_range(&mut tx, "c", 257, 768).await?;
+        ensure!(block_updates(&mut tx).await? == 7);
+        let counts = [("a", 0), ("b", 257), ("c", 512)];
+        check_counts(&mut tx, &counts).await?;
+        sqlx::query(
+            "UPDATE deployments SET block_hash=CASE block_hash WHEN 'b' THEN 'c' ELSE 'b' END,
+                                    block_number=3-block_number
+             WHERE deploy_id IN ('deploy-256','deploy-513')",
+        )
+        .execute(&mut *tx)
+        .await?;
+        ensure!(block_updates(&mut tx).await? == 7);
+        check_counts(&mut tx, &counts).await?;
+        sqlx::query("DELETE FROM deployments")
+            .execute(&mut *tx)
+            .await?;
+        ensure!(block_updates(&mut tx).await? == 9);
+        check_counts(&mut tx, &[("a", 0), ("b", 0), ("c", 0)]).await?;
+        tx.rollback().await?;
+        check_counts(&mut db, &committed).await
     })
     .await
 }
