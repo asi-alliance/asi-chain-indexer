@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     metrics::Metrics,
     node::NodeClient,
-    replay::{self, Settings},
+    replay::{self, PublishOutcome::Published, Settings},
 };
 use axum::{Router, extract::Query, http::StatusCode, routing::get};
 use std::{
@@ -30,14 +30,15 @@ fn worker_limit_respects_both_budgets() -> Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL database"]
+#[ignore = "uses a disposable PostgreSQL database and a loopback observer"]
 async fn replay_rollback_owner_changes_and_history_gaps() -> Result<()> {
     with_database(check_replay_recovery).await
 }
 
 async fn check_replay_recovery(pool: &PgPool) -> Result<()> {
     crate::migrate::migrator().run(pool).await?;
-    let db = Store::new(pool.clone(), 18, 0, Arc::new(Metrics::default())).with_replay_queue(true);
+    let metrics = Arc::new(Metrics::default());
+    let db = Store::new(pool.clone(), 18, 0, metrics.clone()).with_replay_queue(true);
     let allowed = HashSet::new();
     let first = block("first", 1, &[], vec![deploy("d")]);
     let second = block("second", 1, &[], vec![deploy("d")]);
@@ -71,7 +72,20 @@ async fn check_replay_recovery(pool: &PgPool) -> Result<()> {
     )
     .execute(pool)
     .await?;
-    ensure!(complete("first").await.is_err());
+    let rows = vec![(first, report("first", "d", vec![call(), response(true)]))];
+    let (node, server) = observer(source(&rows, Duration::ZERO)).await?;
+    let settings = Settings::new(1, 65536, 1, 1 << 20)?;
+    replay::attempt(&db, &node, &metrics, "first", settings).await?;
+    server.abort();
+    let status = replay::status(pool).await?;
+    let stopped = &status["sample"][0];
+    ensure!(
+        stopped["state"] == "exhausted"
+            && stopped["attempts"] == 1
+            && stopped["failure"] == "ledger",
+        "{status}"
+    );
+    replay::requeue(pool, "first").await?;
     let count: i64 = sqlx::query_scalar(
         "SELECT (SELECT count(*) FROM native_transfer_calls)
             +(SELECT count(*) FROM native_transfer_results)+(SELECT count(*) FROM transfers)",
@@ -92,7 +106,7 @@ async fn check_replay_recovery(pool: &PgPool) -> Result<()> {
         .fetch_one(pool)
         .await
     };
-    ensure!(complete("first").await? == 1);
+    ensure!(complete("first").await? == Published(1));
     ensure!(rollup().await? == 1);
     db.index_block(&second, None, &allowed).await?;
     ensure!(rollup().await? == 0);
@@ -100,13 +114,14 @@ async fn check_replay_recovery(pool: &PgPool) -> Result<()> {
         .fetch_one(pool)
         .await?;
     ensure!(count == 0, "the previous owner's transfer leaked");
-    ensure!(complete("second").await? == 1);
+    ensure!(complete("second").await? == Published(1));
     ensure!(rollup().await? == 1);
     for hash in ["older", "newer"] {
         db.index_block(&block(hash, 1, &[], vec![deploy("d")]), None, &allowed)
             .await?;
     }
-    ensure!(complete("newer").await? == 1 && complete("older").await? == 0);
+    ensure!(complete("newer").await? == Published(1));
+    ensure!(complete("older").await? == Published(0));
     let owners: Vec<String> = sqlx::query_scalar("SELECT block_hash FROM transfers")
         .fetch_all(pool)
         .await?;

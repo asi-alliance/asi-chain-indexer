@@ -16,6 +16,14 @@ use std::{
 
 type Frame = (String, i64, bool);
 const INITIAL_HEIGHT: &str = "initial_history_height";
+const PENDING_FINALIZED: &str = "pending_finalized_block";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct FinalizedAnchor {
+    height: i64,
+    hash: String,
+}
+
 pub struct Sync {
     pub store: Store,
     pub node: NodeClient,
@@ -24,6 +32,7 @@ pub struct Sync {
     coverage: Coverage,
     boundary_saved: bool,
     observed_tip: Option<Value>,
+    pending: Option<FinalizedAnchor>,
 }
 #[derive(Debug)]
 pub struct StartUnavailable(String);
@@ -237,16 +246,28 @@ fn cached_block(
     None
 }
 
-fn check_identities(page: &HeightPage, head: &Value) -> Result<()> {
-    let mut seen = HashMap::new();
-    for info in &page.blocks {
-        let id = hash(info)?;
-        if head["blockHash"].as_str() == Some(id) {
+// Return whether this page accounts for the required finalized block. A
+// bounded page may end earlier, and a partial page can still have a safe prefix.
+fn check_identities(
+    page: &HeightPage,
+    head: &Value,
+    pending: Option<&FinalizedAnchor>,
+) -> Result<bool> {
+    let (tip, live) = (height(head)?, hash(head)?);
+    let check = |id: &str, h: i64| -> Result<()> {
+        ensure!(id != live || h == tip, "finalized height mismatch for {id}");
+        if let Some(saved) = pending {
             ensure!(
-                height(info)? == height(head)?,
+                id != saved.hash || h == saved.height,
                 "finalized height mismatch for {id}"
             );
         }
+        Ok(())
+    };
+    let mut seen = HashMap::new();
+    for info in &page.blocks {
+        let id = hash(info)?;
+        check(id, height(info)?)?;
         if let Some(previous) = seen.insert(id, info) {
             ensure!(previous == info, "conflicting summaries for {id}");
         }
@@ -254,16 +275,28 @@ fn check_identities(page: &HeightPage, head: &Value) -> Result<()> {
     let mut missing = HashSet::new();
     for entry in page.pruned.iter().chain(&page.unavailable) {
         let id = entry.block_hash.as_str();
+        check(id, entry.block_height)?;
         ensure!(
             !seen.contains_key(id) && missing.insert(id),
             "conflicting body classifications for {id}"
         );
     }
-    Ok(())
+    let present = |id: &str| seen.contains_key(id) || missing.contains(id);
+    // At the same height a later poll may name a different sibling. The
+    // range must then account for both hashes. Higher tips have their own page.
+    Ok(match pending {
+        Some(saved) => present(&saved.hash) && (tip > saved.height || present(live)),
+        None => present(live),
+    })
 }
 struct Body {
     block: Value,
     trace: Option<Vec<u8>>,
+}
+enum TraceMode {
+    AfterDetails,
+    Cached,
+    Repair,
 }
 #[derive(Clone)]
 struct Reader {
@@ -275,24 +308,33 @@ struct Reader {
     delay: std::time::Duration,
 }
 impl Reader {
-    async fn details(&self, id: &str) -> Result<Value> {
+    async fn delay_before_node(&self) {
         if !self.delay.is_zero() {
             tokio::time::sleep(self.delay).await;
         }
+    }
+    async fn details(&self, id: &str) -> Result<Value> {
+        self.delay_before_node().await;
         let start = Instant::now();
         let block = self.node.block_details(id).await?;
         self.metrics.stage("details", start.elapsed().as_secs_f64());
         validate_details(id, &block)?;
         Ok(block)
     }
-    async fn with_trace(&self, block: Value, force: bool) -> Result<Body> {
+    async fn with_trace(&self, block: Value, mode: TraceMode) -> Result<Body> {
         let info = &block["blockInfo"];
         let (h, id) = (height(info)?, hash(info)?);
+        let force = matches!(mode, TraceMode::Repair);
         let trace = if (self.transfers || force)
             && h > 0
             && block["deploys"].as_array().is_some_and(|v| !v.is_empty())
             && (force || !self.store.has_block(id).await?)
         {
+            // A reused body skipped the delay in details. Wait only if we
+            // still need to contact the observer for synchronous replay.
+            if matches!(mode, TraceMode::Cached) {
+                self.delay_before_node().await;
+            }
             let _fetch = self.metrics.time_stage("trace_fetch");
             Some(self.node.trace_bytes(id, self.trace_limit).await?)
         } else {
@@ -301,13 +343,13 @@ impl Reader {
         Ok(Body { block, trace })
     }
     async fn read(&self, id: &str, cached: Option<Value>) -> Result<Body> {
-        let block = if let Some(block) = cached {
+        if let Some(block) = cached {
             validate_details(id, &block)?;
-            block
+            self.with_trace(block, TraceMode::Cached).await
         } else {
-            self.details(id).await?
-        };
-        self.with_trace(block, false).await
+            let block = self.details(id).await?;
+            self.with_trace(block, TraceMode::AfterDetails).await
+        }
     }
 }
 impl Sync {
@@ -319,6 +361,11 @@ impl Sync {
     ) -> Result<Self> {
         let coverage = Coverage::load(&store).await?;
         let saved = saved_boundary(&store, &coverage).await?;
+        let pending = store
+            .state(PENDING_FINALIZED)
+            .await?
+            .map(|s| serde_json::from_str(&s))
+            .transpose()?;
         if let Some(height) = saved {
             if cfg.start != height {
                 tracing::info!(
@@ -337,6 +384,7 @@ impl Sync {
             coverage,
             boundary_saved: saved.is_some(),
             observed_tip: None,
+            pending,
         })
     }
     /// Finalized block that the latest cycle fetched, so maintenance does not
@@ -457,7 +505,7 @@ impl Sync {
                 unresolved.push(parent);
             }
             if unresolved.is_empty() {
-                let body = reader.with_trace(details, false).await?;
+                let body = reader.with_trace(details, TraceMode::AfterDetails).await?;
                 self.commit(body, Some(&allowed)).await?;
                 path.pop();
             } else {
@@ -513,7 +561,7 @@ impl Sync {
                     self.coverage.classify(&parent);
                     allowed.insert(parent);
                 }
-                let body = reader.with_trace(data, true).await?;
+                let body = reader.with_trace(data, TraceMode::Repair).await?;
                 self.store
                     .repair_block(&body.block, body.trace, &allowed)
                     .await?;
@@ -527,9 +575,37 @@ impl Sync {
         )
         .await
     }
+    async fn remember_tip(&mut self) -> Result<()> {
+        let head = self.observed_tip().expect("current cycle header");
+        let anchor = FinalizedAnchor {
+            height: height(head)?,
+            hash: hash(head)?.to_owned(),
+        };
+        self.store
+            .set_state(PENDING_FINALIZED, &serde_json::to_string(&anchor)?)
+            .await?;
+        self.pending = Some(anchor);
+        Ok(())
+    }
+    async fn clear_pending(&mut self) -> Result<()> {
+        sqlx::query("DELETE FROM indexer_state WHERE key=$1")
+            .bind(PENDING_FINALIZED)
+            .execute(&self.store.pool)
+            .await?;
+        self.pending = None;
+        Ok(())
+    }
     pub async fn cycle(&mut self) -> Result<()> {
-        let mut cursor = self.store.cursor().await?.unwrap_or(-1);
+        let cursor = self.store.cursor().await?.unwrap_or(-1);
         self.observed_tip = None;
+        // A crash can leave the anchor behind after the cursor commits.
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.height <= cursor || p.height < self.store.start_height)
+        {
+            self.clear_pending().await?;
+        }
         let (last, deploys) = match self.node.finalized_for_sync().await {
             Ok(v) => v,
             Err(e) => {
@@ -538,9 +614,18 @@ impl Sync {
             }
         };
         let tip = height(&last)?;
-        let mut finalized = deploys.filter(|_| {
-            next_height(self.store.start_height, cursor, tip)
-                .is_some_and(|start| tip - start < self.cfg.batch)
+        // Retry through one outstanding height before following a moving tip.
+        let target = self.pending.as_ref().map_or(tip, |p| p.height);
+        if let Some(saved) = &self.pending {
+            ensure!(
+                tip >= target && (tip == target || hash(&last)? != saved.hash),
+                "finalized block conflicts with saved height {target}"
+            );
+        }
+        let finalized = deploys.filter(|_| {
+            target == tip
+                && next_height(self.store.start_height, cursor, tip)
+                    .is_some_and(|start| tip - start < self.cfg.batch)
         });
         self.observed_tip = Some(last);
         self.metrics.set_sync(tip, cursor);
@@ -552,17 +637,45 @@ impl Sync {
         {
             return Ok(());
         }
-        let Some(start) = next_height(self.store.start_height, cursor, tip) else {
+        let Some(start) = next_height(self.store.start_height, cursor, target) else {
             return Ok(());
         };
-        let end = tip.min(start.saturating_add(self.cfg.batch - 1));
+        let end = target.min(start.saturating_add(self.cfg.batch - 1));
+        let result = self
+            .index_range(cursor, start, end, target, finalized, budget)
+            .await;
+        if end == target {
+            if matches!(result, Ok(true)) {
+                if self.pending.is_some() {
+                    self.clear_pending().await?;
+                }
+            } else if self.pending.is_none() {
+                // Includes failed range requests and interrupted body recovery.
+                self.remember_tip().await?;
+            }
+        }
+        result.map(|_| ())
+    }
+    async fn index_range(
+        &mut self,
+        mut cursor: i64,
+        start: i64,
+        end: i64,
+        target: i64,
+        mut finalized: Option<FinalizedDeploys>,
+        mut budget: usize,
+    ) -> Result<bool> {
         let page = self
             .node
             .blocks_by_height(start, end)
             .await
             .inspect_err(|_| self.metrics.set_unreachable())?;
-        let head = self.observed_tip.as_ref().expect("current cycle header");
-        check_identities(&page, head)?;
+        let head = self.observed_tip().expect("current cycle header");
+        let present = check_identities(&page, head, self.pending.as_ref())?;
+        if end == target && self.pending.is_none() && (!present || !page.unavailable.is_empty()) {
+            // Save before committing any siblings or an earlier prefix.
+            self.remember_tip().await?;
+        }
         let mut rows: BTreeMap<i64, BTreeMap<String, Value>> = BTreeMap::new();
         for info in page.blocks {
             let h = height(&info)?;
@@ -591,8 +704,9 @@ impl Sync {
                 .chain(&unavailable)
                 .copied()
                 .min()
-                .unwrap_or(tip);
-            return self.check_start(start, upper).await;
+                .unwrap_or(target);
+            self.check_start(start, upper).await?;
+            return Ok(false);
         }
         if !self.boundary_saved {
             if !rows.contains_key(&start) && !pruned.contains(&start) {
@@ -634,6 +748,7 @@ impl Sync {
         }
         // Height markers follow all siblings, including the empty set at a pruned height.
         let mut jobs = Vec::new();
+        let head = self.observed_tip.as_ref().expect("current cycle header");
         for h in start..=end {
             if !rows.contains_key(&h) && !pruned.contains(&h) && !unavailable.contains(&h) {
                 break;
@@ -704,7 +819,7 @@ impl Sync {
                         )];
                         self.checkpoint(&path).await?;
                         if !self.recover(path, &mut budget).await? {
-                            return Ok(());
+                            return Ok(false);
                         }
                     }
                 } else {
@@ -712,6 +827,10 @@ impl Sync {
                     if unavailable.contains(&h) {
                         bail!("observer reports retryable bodies at height {h}");
                     }
+                    ensure!(
+                        h != target || present,
+                        "observer omitted the finalized block at height {h}"
+                    );
                     self.store.advance_cursor(h).await?;
                     self.metrics.set_completed(h);
                     cursor = h;
@@ -720,10 +839,10 @@ impl Sync {
             if cursor < end {
                 bail!("observer returned an incomplete range after height {cursor}");
             }
-            Ok(())
+            Ok(true)
         };
-        tokio::try_join!(fetch, write)?;
-        Ok(())
+        let (_, complete) = tokio::try_join!(fetch, write)?;
+        Ok(complete)
     }
 }
 
@@ -740,16 +859,71 @@ mod tests {
             blocks: vec![info.clone()],
             ..Default::default()
         };
-        assert!(check_identities(&page, &json!({"blockNumber":2,"blockHash":"a"})).is_err());
+        assert!(check_identities(&page, &json!({"blockNumber":2,"blockHash":"a"}), None).is_err());
         page.blocks.push(json!({"blockNumber":2,"blockHash":"a"}));
-        assert!(check_identities(&page, &Value::Null).is_err());
+        assert!(check_identities(&page, &json!({"blockNumber":2,"blockHash":"b"}), None).is_err());
         page.blocks.pop();
         page.unavailable.push(MissingBlock {
             block_hash: "a".into(),
             block_height: 1,
             prune_floor: 0,
         });
-        assert!(check_identities(&page, &info).is_err());
+        assert!(check_identities(&page, &info, None).is_err());
+    }
+
+    #[test]
+    fn finalized_identity_covers_served_pruned_and_unavailable_entries() -> Result<()> {
+        let head = json!({"blockNumber":100,"blockHash":"a"});
+        let later = json!({"blockNumber":101,"blockHash":"c"});
+        let saved = FinalizedAnchor {
+            height: 100,
+            hash: "a".into(),
+        };
+        let sibling = json!({"blockNumber":100,"blockHash":"b"});
+        let mut page = HeightPage {
+            blocks: vec![sibling.clone()],
+            ..Default::default()
+        };
+        assert!(!check_identities(&page, &head, None)?);
+        assert!(!check_identities(&page, &later, Some(&saved))?);
+        assert!(!check_identities(&page, &sibling, Some(&saved))?);
+        page.blocks.push(head.clone());
+        assert!(check_identities(&page, &sibling, Some(&saved))?);
+        page.blocks.remove(0);
+        assert!(!check_identities(&page, &sibling, Some(&saved))?);
+        for h in [99, 100] {
+            let entry = MissingBlock {
+                block_hash: "a".into(),
+                block_height: h,
+                prune_floor: 0,
+            };
+            for page in [
+                HeightPage {
+                    blocks: vec![json!({"blockNumber":h,"blockHash":"a"})],
+                    ..Default::default()
+                },
+                HeightPage {
+                    pruned: vec![entry.clone()],
+                    ..Default::default()
+                },
+                HeightPage {
+                    unavailable: vec![entry],
+                    ..Default::default()
+                },
+            ] {
+                for result in [
+                    check_identities(&page, &head, None),
+                    check_identities(&page, &later, Some(&saved)),
+                ] {
+                    if h == 100 {
+                        assert!(result?);
+                    } else {
+                        assert!(result.unwrap_err().to_string().contains("height mismatch"));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]

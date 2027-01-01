@@ -44,6 +44,7 @@ struct Counts {
 struct Observer {
     counts: Arc<Counts>,
     faults: bool,
+    sibling_first: bool,
 }
 
 fn message(name: &str) -> DynamicMessage {
@@ -133,6 +134,15 @@ impl ServerStreamingService<DynamicMessage> for Observer {
             if self.faults && index == 1 && h == end {
                 break;
             }
+            if self.sibling_first && h == 100 {
+                let mut sibling = message("casper.v1.BlockInfoResponse");
+                sibling.set_field_by_name("blockInfo", Value::Message(light("s100", h)));
+                replies.push(Ok(sibling));
+                // Omit h100 on the first attempt and once more after restart.
+                if index <= 2 {
+                    continue;
+                }
+            }
             let mut reply = message("casper.v1.BlockInfoResponse");
             reply.set_field_by_name("blockInfo", Value::Message(light(&format!("h{h}"), h)));
             replies.push(Ok(reply));
@@ -212,6 +222,7 @@ async fn trial(pool: &sqlx::PgPool, pages: usize, queued: bool, faults: bool) ->
     let (port, server) = serve(grpc(Observer {
         counts: counts.clone(),
         faults,
+        sibling_first: false,
     }))
     .await;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -360,6 +371,62 @@ async fn trial(pool: &sqlx::PgPool, pages: usize, queued: bool, faults: bool) ->
     api.abort();
     server.abort();
     Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a local PostgreSQL role with CREATEDB"]
+async fn finalized_sibling_cannot_be_skipped_after_restart_and_a_new_tip() -> Result<()> {
+    with_database(async |pool| {
+        crate::migrate::migrator().run(pool).await?;
+        let counts = Arc::new(Counts::default());
+        counts.tip.store(100, Relaxed);
+        let (port, server) = serve(grpc(Observer {
+            counts: counts.clone(),
+            faults: false,
+            sibling_first: true,
+        }))
+        .await;
+        let node = NodeClient::new("127.0.0.1", port, port, "classic", IDLE, 1024 * 1024)?;
+        let metrics = Arc::new(Metrics::default());
+        let cfg = Config {
+            start: 97,
+            batch: 2,
+            delay: Duration::ZERO,
+            transfers: true,
+            ..Config::from_env()?
+        };
+        let db = Store::new(pool.clone(), 18, cfg.start, metrics.clone()).with_replay_queue(true);
+        let mut writer = Sync::new(db.clone(), node.clone(), metrics.clone(), cfg.clone()).await?;
+        writer.cycle().await?;
+        ensure!(db.cursor().await? == Some(98));
+        ensure!(db.state("pending_finalized_block").await?.is_none());
+
+        let error = writer.cycle().await.unwrap_err();
+        ensure!(error.to_string().contains("omitted the finalized block"));
+        ensure!(db.cursor().await? == Some(99));
+        ensure!(db.has_block("s100").await? && !db.has_block("h100").await?);
+        ensure!(db.state("pending_finalized_block").await?.is_some());
+
+        counts.tip.store(101, Relaxed);
+        writer = Sync::new(db.clone(), node, metrics, cfg).await?;
+        let error = writer.cycle().await.unwrap_err();
+        ensure!(error.to_string().contains("omitted the finalized block"));
+        ensure!(db.cursor().await? == Some(99) && !db.has_block("h101").await?);
+
+        writer.cycle().await?;
+        ensure!(db.cursor().await? == Some(100));
+        ensure!(db.state("pending_finalized_block").await?.is_none());
+        for id in ["h100", "s100"] {
+            ensure!(db.has_block(id).await?);
+            ensure!(db.replay_deploys(id).await?[0]["sig"] == id);
+        }
+        writer.cycle().await?;
+        ensure!(db.cursor().await? == Some(101));
+        ensure!(db.state("pending_finalized_block").await?.is_none());
+        server.abort();
+        Ok(())
+    })
+    .await
 }
 
 #[tokio::test]

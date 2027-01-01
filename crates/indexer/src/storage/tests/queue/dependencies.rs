@@ -62,7 +62,7 @@ async fn upgrade_indexes_existing_dependencies_and_preserves_coverage() -> Resul
         replay::requeue(pool, "a").await?;
         replay::requeue(pool, "b").await?;
         ensure!(unresolved(pool, "merge").await? == 2);
-        ensure!(db.publish_replay("merge", &[], vec![]).await.is_err());
+        ensure!(db.publish_replay("merge", &[], vec![]).await? == replay::PublishOutcome::Blocked);
 
         // Rollback must restore the parent and the blocked child atomically.
         let mut tx = pool.begin().await?;
@@ -177,21 +177,54 @@ async fn concurrent_enqueue_and_parent_completion_cannot_strand_a_child() -> Res
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable PostgreSQL database"]
-async fn late_parent_blocks_an_already_queued_child() -> Result<()> {
+#[ignore = "uses a disposable PostgreSQL database and a loopback observer"]
+async fn late_parent_defers_a_selected_child_without_spending_an_attempt() -> Result<()> {
     with_database(async |pool| {
         migrate::migrator().run(pool).await?;
-        let db = Store::new(pool.clone(), 18, 0, Arc::default()).with_replay_queue(true);
-        let child = block("child", 2, &["parent"], vec![]);
+        let metrics = Arc::new(Metrics::default());
+        let db = Store::new(pool.clone(), 18, 0, metrics.clone()).with_replay_queue(true);
+        let settings = Settings::new(1, 65536, 1, 1 << 20)?;
+        let child = block("child", 2, &["parent"], vec![deploy("d")]);
         db.index_block(&child, None, &HashSet::from(["parent".into()]))
             .await?;
-        ensure!(db.ready_replays(&[], 1).await? == ["child"]);
+        let selected = db.ready_replays(&[], 1).await?;
+        ensure!(selected == ["child"]);
+        let before = replay::status(pool).await?;
+        let rows = vec![(child, report("child", "d", vec![call(), response(true)]))];
+        let (node, server) = observer(source(&rows, Duration::ZERO)).await?;
+
+        // The dispatcher already picked the child when the parent arrived.
         db.index_block(&block("parent", 1, &[], vec![]), None, &HashSet::new())
             .await?;
+        let generation = metrics.generation.load(Ordering::Acquire);
+        replay::attempt(&db, &node, &metrics, &selected[0], settings).await?;
+        let status = replay::status(pool).await?;
+        let job = &status["sample"][1];
+        ensure!(
+            job["block_hash"] == "child"
+                && job["blocked"] == true
+                && job["state"] == "pending"
+                && job["attempts"] == 0
+                && job["failure"].is_null()
+                && job["next_attempt"] == before["sample"][0]["next_attempt"],
+            "{status}"
+        );
+        ensure!(metrics.generation.load(Ordering::Acquire) == generation);
         ensure!(db.ready_replays(&[], 1).await? == ["parent"]);
-        ensure!(db.publish_replay("child", &[], vec![]).await.is_err());
-        db.publish_replay("parent", &[], vec![]).await?;
+        replay::attempt(&db, &node, &metrics, "parent", settings).await?;
         ensure!(db.ready_replays(&[], 1).await? == ["child"]);
+        replay::attempt(&db, &node, &metrics, "child", settings).await?;
+        server.abort();
+        replay::ensure_drained(pool).await?;
+        let transfers: Vec<String> = sqlx::query_scalar("SELECT deploy_id FROM transfers")
+            .fetch_all(pool)
+            .await?;
+        ensure!(transfers == ["d"]);
+        ensure!(
+            metrics
+                .encode()?
+                .contains("indexer_transfers_extracted_total 1\n")
+        );
         Ok(())
     })
     .await
