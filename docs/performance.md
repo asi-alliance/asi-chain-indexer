@@ -234,3 +234,37 @@ during decoding. Decode time varied between runs and peak RSS was similar.
 The burst deliberately creates contention and does not predict production
 throughput. The benchmark checks the stored outcome without imposing
 machine-specific latency thresholds.
+
+## Deployment count triggers
+
+Run against disposable PostgreSQL 18.6 with `pg_stat_statements` preloaded.
+Use a loopback `INDEXER_STORAGE_TEST_ADMIN_URL` with permission to create
+databases and the extension.
+
+```sh
+INDEXER_COUNT_BENCH=1 cargo test --release --locked deployment_count_benchmark -- --ignored --nocapture
+```
+
+The test uses `Store::index_block` with transfer extraction disabled, first
+with the row trigger at schema `20261230160800`, then with statement triggers
+at `20270101210035`. Each pair inserts distinct deployments into a new block
+and moves them to a new sibling. The table shows medians of five warm pairs
+per size, excluding sample zero. WAL covers the deployment upserts and their
+triggers as measured by `pg_stat_statements`. Transaction latency covers the
+whole block transaction. Update counts come from PostgreSQL relation statistics.
+
+| Deploys | Operation | Block updates, row → statement | WAL bytes, row → statement | Transaction ms, row → statement |
+| ---: | --- | ---: | ---: | ---: |
+| 4 | Insert | 4 → 1 | 7,958 → 7,721 | 2.200 → 2.276 |
+| 4 | Move | 8 → 2 | 7,658 → 7,184 | 2.196 → 2.631 |
+| 512 | Insert | 512 → 1 | 1,105,580 → 1,051,135 | 55.188 → 33.556 |
+| 512 | Move | 1,024 → 2 | 1,211,176 → 1,075,144 | 74.790 → 36.665 |
+| 513 | Insert | 513 → 2 | 1,107,034 → 1,052,585 | 53.405 → 36.216 |
+| 513 | Move | 1,026 → 4 | 1,214,510 → 1,078,284 | 74.383 → 39.837 |
+
+The 513th deployment starts a second upsert. Small blocks saw little WAL
+reduction and slightly higher median latency in this run. No lock waits were
+observed in 533 row-trigger and 304 statement-trigger samples of the writer's
+`pg_stat_activity` with a 1 ms pause between polls. This single-writer run
+can miss brief waits. Separate concurrent tests deliberately block finalization
+while moving 513 deployments and check the final counts and height summary.

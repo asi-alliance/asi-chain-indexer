@@ -143,14 +143,20 @@ WITH relations(name, kind) AS (
         OR p.proretset IS DISTINCT FROM e.returns_set OR p.provolatile::text IS DISTINCT FROM e.volatility
         OR p.pronargdefaults IS DISTINCT FROM 2
     UNION ALL
-    SELECT 'trigger public.deployments.update_deployment_count (including block_hash updates)' WHERE NOT EXISTS (
+    -- AFTER STATEMENT triggers have only the INSERT (4), DELETE (8) or UPDATE (16) bit.
+    SELECT 'trigger public.deployments.' || e.name
+    FROM (VALUES
+        ('update_deployment_count', 4, NULL, 'changed_deployments'),
+        ('update_deployment_count_on_delete', 8, 'changed_deployments', NULL),
+        ('update_deployment_count_on_update', 16, 'old_deployments', 'new_deployments')
+    ) AS e(name, event, old_table, new_table)
+    WHERE NOT EXISTS (
         SELECT FROM pg_catalog.pg_trigger t
-        JOIN pg_catalog.pg_attribute a ON a.attrelid=t.tgrelid AND a.attname='block_hash'
-        WHERE t.tgrelid=to_regclass('public.deployments') AND t.tgname='update_deployment_count'
+        WHERE t.tgrelid=to_regclass('public.deployments') AND t.tgname=e.name
           AND t.tgfoid=to_regprocedure('public.update_block_deployment_count()')
-          AND t.tgenabled IN ('O','A')
-          AND t.tgtype=29 -- AFTER ROW (1) on INSERT (4), DELETE (8) and UPDATE (16)
-          AND (t.tgattr=''::int2vector OR a.attnum=ANY(t.tgattr))
+          AND t.tgenabled IN ('O','A') AND t.tgtype=e.event
+          AND t.tgoldtable::text IS NOT DISTINCT FROM e.old_table
+          AND t.tgnewtable::text IS NOT DISTINCT FROM e.new_table
     )
     UNION ALL
     SELECT 'unique key on public.network_tps_seconds(second_start)' WHERE NOT EXISTS (
@@ -224,6 +230,11 @@ pub(crate) mod tests {
             ALTER TABLE public.network_tps_seconds RENAME deployments_count TO old_count;
             ALTER TABLE public.network_tps_seconds DROP CONSTRAINT network_tps_seconds_pkey;
             ALTER TABLE public.deployments DISABLE TRIGGER update_deployment_count;
+            DROP TRIGGER update_deployment_count_on_delete ON public.deployments;
+            CREATE OR REPLACE TRIGGER update_deployment_count_on_update
+            AFTER UPDATE ON public.deployments
+            REFERENCING OLD TABLE AS wrong_name NEW TABLE AS new_deployments
+            FOR EACH STATEMENT EXECUTE FUNCTION public.update_block_deployment_count();
             ALTER TABLE public.pending_deploys ALTER COLUMN phlo_price TYPE numeric(20,0);",
         )
         .execute(&mut *tx)
@@ -234,6 +245,8 @@ pub(crate) mod tests {
             "public.network_tps_seconds.deployments_count",
             "unique key on public.network_tps_seconds(second_start)",
             "public.deployments.update_deployment_count",
+            "public.deployments.update_deployment_count_on_delete",
+            "public.deployments.update_deployment_count_on_update",
             "public.pending_deploys.phlo_price",
         ] {
             ensure!(

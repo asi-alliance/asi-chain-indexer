@@ -14,6 +14,7 @@ migrate` command.
 | `20261226222400_restore_network_metrics_lookback.sql` | Restores missing buckets throughout the lookback while preserving the existing grid. |
 | `20261227010000_transfer_replay_jobs.sql` | Adds durable jobs and marks pre-existing history as unverified. |
 | `20261230160800_fix_block_deployment_counts.sql` | Repairs block deployment counts and keeps them current when a deploy moves to another hash. |
+| `20270101210035_batch_deployment_counts.sql` | Groups deployment count changes by affected block hash after each statement. |
 | `<timestamp>_<description>.sql` | Future forward-only revisions, applied in version order. |
 
 The replay migration does not reconstruct jobs from current deployment owners.
@@ -94,8 +95,8 @@ ownership of future migrations to the Rust runner:
    with the embedded baseline profile. A mismatch lists the affected objects and
    records nothing.
 3. Run `asi-chain-indexer migrate upgrade` to apply the forward revisions through
-   the [block deployment count repair](#block-deployment-counts).
-4. Run `asi-chain-indexer migrate status` and confirm `current: 20261230160800`
+   the [batched deployment count triggers](#block-deployment-counts).
+4. Run `asi-chain-indexer migrate status` and confirm `current: 20270101210035`
    with no pending versions.
 5. Start the Rust writer. The existing `alembic_version` table may stay; it is
    ignored by the catalog comparison and never modified.
@@ -133,11 +134,23 @@ LIMIT 50;
 COMMIT;
 ```
 
-The migration checks all blocks and assignments for mismatches.
+Revision `20261230160800` checks all blocks and assignments for mismatches.
 It updates only incorrect counts, including nulls and blocks that lost their
 last deployment. The trigger change and repair commit together. Both tables
 are locked against writes for the duration of the transaction. Ordinary reads
 can continue and see the repair on a new snapshot after commit.
+
+Revision `20270101210035` replaces the row trigger in place with three
+`AFTER STATEMENT` triggers. Each applies the net change per block hash in
+hash order and skips zero deltas. A mixed upsert fires both the update and
+insert triggers, so the destination can change twice. Each 512-row writer
+chunk is a separate statement. This revision blocks deployment writes during
+the change and needs no second scan of existing assignments.
+
+Upgrade the writer and schema together. The writer from v0.3.0 rejects the
+new triggers at startup. The new writer rejects the old row trigger. For a
+rollback, restore the pre-upgrade backup with the matching writer. API and
+Hasura consumers keep the same `deployment_count` semantics.
 
 Confirm `migrate status` reports no pending migrations and the check returns
 no rows in the selected range before restarting the writer. If the migration
