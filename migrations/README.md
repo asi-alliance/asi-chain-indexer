@@ -218,8 +218,9 @@ insert triggers, so the destination can change twice. Each 512-row writer
 chunk is a separate statement. This revision blocks deployment writes during
 the change and needs no second scan of existing assignments.
 
-Upgrade the writer and schema together. The writer from v0.3.0 rejects the
-new triggers at startup. The new writer rejects the old row trigger. For a
+Upgrade the writer and schema together. Writers that expect the row trigger
+from revision `20261230160800` reject the new triggers at startup. The v0.3.0
+writer requires the statement triggers from revision `20270101210035`. For a
 rollback, restore the pre-upgrade backup with the matching writer. API and
 Hasura consumers keep the same `deployment_count` semantics.
 
