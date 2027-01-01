@@ -15,6 +15,12 @@ use std::{
 };
 use tokio::{task::JoinSet, time::sleep};
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PublishOutcome {
+    Published(u64),
+    Blocked,
+}
+
 #[derive(Clone, Copy)]
 pub struct Settings {
     pub workers: usize,
@@ -119,7 +125,7 @@ async fn process(
     hash: &str,
     limit: usize,
     metrics: &Metrics,
-) -> Result<u64, &'static str> {
+) -> Result<PublishOutcome, &'static str> {
     let deploys = store.replay_deploys(hash).await.map_err(|_| "database")?;
     let reports = if deploys.is_empty() {
         vec![]
@@ -162,7 +168,8 @@ pub(crate) async fn attempt(
     settings: Settings,
 ) -> Result<()> {
     match process(store, node, hash, settings.response_limit, metrics).await {
-        Ok(count) => metrics.replayed(count),
+        Ok(PublishOutcome::Published(count)) => metrics.replayed(count),
+        Ok(PublishOutcome::Blocked) => {}
         Err(reason) => {
             if reason == "gone" {
                 metrics.replay_gone();
@@ -230,28 +237,24 @@ pub async fn run(
 /// Read the cursor and outstanding jobs from one database snapshot. Never
 /// advance transfer coverage past the first unresolved sibling or a known gap.
 pub async fn status(pool: &PgPool) -> Result<Value, sqlx::Error> {
-    sqlx::query_scalar("WITH jobs AS (
-          SELECT j.block_hash,j.block_number,j.queued_at,j.state,j.attempts,j.failure,j.next_attempt,
-            EXISTS(SELECT FROM block_parents p JOIN transfer_replay_jobs parent
-            ON parent.block_hash=p.parent_hash WHERE p.block_hash=j.block_hash) blocked
-          FROM transfer_replay_jobs j),
-        summary AS (
+    sqlx::query_scalar("WITH summary AS (
           SELECT count(*) FILTER(WHERE state='pending') pending,
-             count(*) FILTER(WHERE state='pending' AND blocked) blocked,
+             count(*) FILTER(WHERE state='pending' AND unresolved_parents>0) blocked,
              count(*) FILTER(WHERE state='pending' AND attempts>0) retrying,
              count(*) FILTER(WHERE state IN ('gone','exhausted')) stopped,
              min(block_number) first_pending,
              (SELECT value::bigint FROM indexer_state WHERE key='transfer_unverified_from') unverified_from,
              (SELECT value::bigint FROM indexer_state WHERE key='transfer_gap_from') gap_from,
-             coalesce(max(extract(epoch FROM now()-queued_at)),0) oldest_seconds,
+             coalesce(extract(epoch FROM now()-min(queued_at)),0) oldest_seconds,
              (SELECT updated_at FROM indexer_state WHERE key='last_indexed_block') last_sync_time,
-             (SELECT value::bigint FROM indexer_state WHERE key='last_indexed_block') height FROM jobs)
+             (SELECT value::bigint FROM indexer_state WHERE key='last_indexed_block') height FROM transfer_replay_jobs)
         SELECT to_jsonb(s) || jsonb_build_object(
             'complete_through',CASE WHEN height IS NOT NULL THEN least(height,first_pending-1,gap_from-1,unverified_from-1) END,
             'lag_blocks',greatest(0,height-first_pending+1),
             'partial', CASE WHEN gap_from IS NULL AND unverified_from IS NULL THEN 0 ELSE 1 END,
             'sample',coalesce((SELECT jsonb_agg(to_jsonb(sample)) FROM (
-                SELECT block_hash,block_number,state,blocked,attempts,failure,next_attempt FROM jobs
+                SELECT block_hash,block_number,state,unresolved_parents>0 AS blocked,attempts,failure,next_attempt
+                FROM transfer_replay_jobs
                 ORDER BY (state IN ('exhausted','gone')) DESC,block_number,block_hash LIMIT 10
             ) sample),'[]')) FROM summary s")
         .fetch_one(pool).await

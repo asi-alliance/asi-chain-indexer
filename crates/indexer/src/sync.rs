@@ -2,20 +2,28 @@ use crate::{
     config::Config,
     coverage::Coverage,
     metrics::Metrics,
-    node::{Availability, HeightPage, NodeClient},
+    node::{Availability, FinalizedDeploys, HeightPage, NodeClient, valid_hash},
     storage::Store,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use futures::{StreamExt, stream};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
     time::Instant,
 };
 
 type Frame = (String, i64, bool);
 const INITIAL_HEIGHT: &str = "initial_history_height";
+const PENDING_FINALIZED: &str = "pending_finalized_block";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct FinalizedAnchor {
+    height: i64,
+    hash: String,
+}
+
 pub struct Sync {
     pub store: Store,
     pub node: NodeClient,
@@ -24,6 +32,7 @@ pub struct Sync {
     coverage: Coverage,
     boundary_saved: bool,
     observed_tip: Option<Value>,
+    pending: Option<FinalizedAnchor>,
 }
 #[derive(Debug)]
 pub struct StartUnavailable(String);
@@ -140,9 +149,154 @@ fn hash(info: &Value) -> Result<&str> {
         .filter(|s| !s.is_empty())
         .context("missing blockHash")
 }
+fn validate_details(id: &str, block: &Value) -> Result<()> {
+    let info = &block["blockInfo"];
+    ensure!(
+        hash(info)? == id,
+        "observer returned the wrong hash for {id}"
+    );
+    height(info)?;
+    let deploys = block["deploys"].as_array().context("missing deploy list")?;
+    if let Some(count) = info.get("deployCount") {
+        ensure!(
+            count.as_u64() == Some(deploys.len() as u64),
+            "incomplete deployment list for {id}"
+        );
+    }
+    Ok(())
+}
+
+// Only an operator-verified observer contract can disambiguate proto3
+// defaults. Shape checks alone cannot prove a zero count or finality.
+fn complete_header(info: &Value) -> bool {
+    let text = |s: &Value| s.as_str().is_some_and(|s| !s.is_empty());
+    let digest = |v: &Value| v.as_str().is_some_and(valid_hash);
+    let populated = |key: &str, valid: fn(&Value) -> bool| {
+        info[key]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty() && rows.iter().all(valid))
+    };
+    info["blockNumber"].as_i64().is_some_and(|h| h > 0)
+        && ["blockHash", "preStateHash", "postStateHash"]
+            .iter()
+            .all(|k| digest(&info[*k]))
+        && ["sender", "sig", "sigAlgorithm", "shardId"]
+            .iter()
+            .all(|k| text(&info[*k]))
+        && info["timestamp"].as_i64().is_some_and(|t| t > 0)
+        && info["version"].as_i64().is_some_and(|v| v > 0)
+        && info["seqNum"].as_i64().is_some_and(|v| v >= 0)
+        && info["blockSize"]
+            .as_str()
+            .and_then(|v| v.parse::<i64>().ok())
+            .is_some_and(|n| n > 0)
+        && info["isFinalized"].is_boolean()
+        && info["faultTolerance"].as_f64().is_some_and(f64::is_finite)
+        && info["parentsHashList"].as_array().is_some_and(|parents| {
+            !parents.is_empty()
+                && !parents.contains(&info["blockHash"])
+                && parents.iter().all(digest)
+        })
+        && populated("bonds", |b| {
+            b["validator"].as_str().is_some_and(|s| !s.is_empty()) && b["stake"].is_number()
+        })
+        && populated("justifications", |j| {
+            j["validator"].as_str().is_some_and(|s| !s.is_empty())
+                && j["latestBlockHash"].as_str().is_some_and(valid_hash)
+        })
+}
+
+fn cached_block(
+    info: Value,
+    head: &Value,
+    finalized: &mut Option<FinalizedDeploys>,
+    trust_empty: bool,
+) -> Option<Value> {
+    if info["blockHash"] == head["blockHash"] {
+        // Even mutable finality and fault tolerance may differ across
+        // snapshots. Prefer a fresh full read on any discrepancy.
+        if info != *head {
+            return None;
+        }
+        if let Some(deploys) = finalized.take() {
+            if !complete_header(head) {
+                return None;
+            }
+            let block = deploys.into_block(head).ok()?;
+            validate_details(hash(head).ok()?, &block).ok()?;
+            let mut ids = HashSet::new();
+            for deploy in block["deploys"].as_array()? {
+                let id = deploy["sig"].as_str()?;
+                if id.is_empty()
+                    || !ids.insert(id)
+                    || deploy["deployer"].as_str()?.is_empty()
+                    || deploy["phloPrice"].as_i64().is_some_and(|price| price < 0)
+                {
+                    return None;
+                }
+            }
+            return Some(block);
+        }
+    }
+    if trust_empty && info["deployCount"].as_i64() == Some(0) && complete_header(&info) {
+        let mut block = serde_json::json!({"deploys":[]});
+        block["blockInfo"] = info;
+        return Some(block);
+    }
+    None
+}
+
+// Return whether this page accounts for the required finalized block. A
+// bounded page may end earlier, and a partial page can still have a safe prefix.
+fn check_identities(
+    page: &HeightPage,
+    head: &Value,
+    pending: Option<&FinalizedAnchor>,
+) -> Result<bool> {
+    let (tip, live) = (height(head)?, hash(head)?);
+    let check = |id: &str, h: i64| -> Result<()> {
+        ensure!(id != live || h == tip, "finalized height mismatch for {id}");
+        if let Some(saved) = pending {
+            ensure!(
+                id != saved.hash || h == saved.height,
+                "finalized height mismatch for {id}"
+            );
+        }
+        Ok(())
+    };
+    let mut seen = HashMap::new();
+    for info in &page.blocks {
+        let id = hash(info)?;
+        check(id, height(info)?)?;
+        if let Some(previous) = seen.insert(id, info) {
+            ensure!(previous == info, "conflicting summaries for {id}");
+        }
+    }
+    let mut missing = HashSet::new();
+    for entry in page.pruned.iter().chain(&page.unavailable) {
+        let id = entry.block_hash.as_str();
+        check(id, entry.block_height)?;
+        ensure!(
+            !seen.contains_key(id) && missing.insert(id),
+            "conflicting body classifications for {id}"
+        );
+    }
+    let present = |id: &str| seen.contains_key(id) || missing.contains(id);
+    // At the same height a later poll may name a different sibling. The
+    // range must then account for both hashes. Higher tips have their own page.
+    Ok(match pending {
+        Some(saved) => present(&saved.hash) && (tip > saved.height || present(live)),
+        None => present(live),
+    })
+}
 struct Body {
     block: Value,
     trace: Option<Vec<u8>>,
+}
+enum TraceMode {
+    AfterDetails,
+    Cached,
+    Repair,
 }
 #[derive(Clone)]
 struct Reader {
@@ -154,35 +308,33 @@ struct Reader {
     delay: std::time::Duration,
 }
 impl Reader {
-    async fn details(&self, id: &str) -> Result<Value> {
+    async fn delay_before_node(&self) {
         if !self.delay.is_zero() {
             tokio::time::sleep(self.delay).await;
         }
+    }
+    async fn details(&self, id: &str) -> Result<Value> {
+        self.delay_before_node().await;
         let start = Instant::now();
         let block = self.node.block_details(id).await?;
         self.metrics.stage("details", start.elapsed().as_secs_f64());
-        ensure!(
-            hash(&block["blockInfo"])? == id,
-            "observer returned the wrong hash for {id}"
-        );
-        height(&block["blockInfo"])?;
-        let deploys = block["deploys"].as_array().context("missing deploy list")?;
-        if let Some(count) = block["blockInfo"].get("deployCount") {
-            ensure!(
-                count.as_u64() == Some(deploys.len() as u64),
-                "incomplete deployment list for {id}"
-            );
-        }
+        validate_details(id, &block)?;
         Ok(block)
     }
-    async fn with_trace(&self, block: Value, force: bool) -> Result<Body> {
+    async fn with_trace(&self, block: Value, mode: TraceMode) -> Result<Body> {
         let info = &block["blockInfo"];
         let (h, id) = (height(info)?, hash(info)?);
+        let force = matches!(mode, TraceMode::Repair);
         let trace = if (self.transfers || force)
             && h > 0
             && block["deploys"].as_array().is_some_and(|v| !v.is_empty())
             && (force || !self.store.has_block(id).await?)
         {
+            // A reused body skipped the delay in details. Wait only if we
+            // still need to contact the observer for synchronous replay.
+            if matches!(mode, TraceMode::Cached) {
+                self.delay_before_node().await;
+            }
             let _fetch = self.metrics.time_stage("trace_fetch");
             Some(self.node.trace_bytes(id, self.trace_limit).await?)
         } else {
@@ -190,8 +342,14 @@ impl Reader {
         };
         Ok(Body { block, trace })
     }
-    async fn read(&self, id: &str) -> Result<Body> {
-        self.with_trace(self.details(id).await?, false).await
+    async fn read(&self, id: &str, cached: Option<Value>) -> Result<Body> {
+        if let Some(block) = cached {
+            validate_details(id, &block)?;
+            self.with_trace(block, TraceMode::Cached).await
+        } else {
+            let block = self.details(id).await?;
+            self.with_trace(block, TraceMode::AfterDetails).await
+        }
     }
 }
 impl Sync {
@@ -203,6 +361,11 @@ impl Sync {
     ) -> Result<Self> {
         let coverage = Coverage::load(&store).await?;
         let saved = saved_boundary(&store, &coverage).await?;
+        let pending = store
+            .state(PENDING_FINALIZED)
+            .await?
+            .map(|s| serde_json::from_str(&s))
+            .transpose()?;
         if let Some(height) = saved {
             if cfg.start != height {
                 tracing::info!(
@@ -221,6 +384,7 @@ impl Sync {
             coverage,
             boundary_saved: saved.is_some(),
             observed_tip: None,
+            pending,
         })
     }
     /// Finalized block that the latest cycle fetched, so maintenance does not
@@ -341,7 +505,7 @@ impl Sync {
                 unresolved.push(parent);
             }
             if unresolved.is_empty() {
-                let body = reader.with_trace(details, false).await?;
+                let body = reader.with_trace(details, TraceMode::AfterDetails).await?;
                 self.commit(body, Some(&allowed)).await?;
                 path.pop();
             } else {
@@ -397,7 +561,7 @@ impl Sync {
                     self.coverage.classify(&parent);
                     allowed.insert(parent);
                 }
-                let body = reader.with_trace(data, true).await?;
+                let body = reader.with_trace(data, TraceMode::Repair).await?;
                 self.store
                     .repair_block(&body.block, body.trace, &allowed)
                     .await?;
@@ -411,10 +575,38 @@ impl Sync {
         )
         .await
     }
+    async fn remember_tip(&mut self) -> Result<()> {
+        let head = self.observed_tip().expect("current cycle header");
+        let anchor = FinalizedAnchor {
+            height: height(head)?,
+            hash: hash(head)?.to_owned(),
+        };
+        self.store
+            .set_state(PENDING_FINALIZED, &serde_json::to_string(&anchor)?)
+            .await?;
+        self.pending = Some(anchor);
+        Ok(())
+    }
+    async fn clear_pending(&mut self) -> Result<()> {
+        sqlx::query("DELETE FROM indexer_state WHERE key=$1")
+            .bind(PENDING_FINALIZED)
+            .execute(&self.store.pool)
+            .await?;
+        self.pending = None;
+        Ok(())
+    }
     pub async fn cycle(&mut self) -> Result<()> {
-        let mut cursor = self.store.cursor().await?.unwrap_or(-1);
+        let cursor = self.store.cursor().await?.unwrap_or(-1);
         self.observed_tip = None;
-        let last = match self.node.last_finalized_block().await {
+        // A crash can leave the anchor behind after the cursor commits.
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.height <= cursor || p.height < self.store.start_height)
+        {
+            self.clear_pending().await?;
+        }
+        let (last, deploys) = match self.node.finalized_for_sync().await {
             Ok(v) => v,
             Err(e) => {
                 self.metrics.set_unreachable();
@@ -422,6 +614,19 @@ impl Sync {
             }
         };
         let tip = height(&last)?;
+        // Retry through one outstanding height before following a moving tip.
+        let target = self.pending.as_ref().map_or(tip, |p| p.height);
+        if let Some(saved) = &self.pending {
+            ensure!(
+                tip >= target && (tip == target || hash(&last)? != saved.hash),
+                "finalized block conflicts with saved height {target}"
+            );
+        }
+        let finalized = deploys.filter(|_| {
+            target == tip
+                && next_height(self.store.start_height, cursor, tip)
+                    .is_some_and(|start| tip - start < self.cfg.batch)
+        });
         self.observed_tip = Some(last);
         self.metrics.set_sync(tip, cursor);
         let mut budget = self.cfg.recovery_steps;
@@ -432,20 +637,52 @@ impl Sync {
         {
             return Ok(());
         }
-        let Some(start) = next_height(self.store.start_height, cursor, tip) else {
+        let Some(start) = next_height(self.store.start_height, cursor, target) else {
             return Ok(());
         };
-        let end = tip.min(start.saturating_add(self.cfg.batch - 1));
+        let end = target.min(start.saturating_add(self.cfg.batch - 1));
+        let result = self
+            .index_range(cursor, start, end, target, finalized, budget)
+            .await;
+        if end == target {
+            if matches!(result, Ok(true)) {
+                if self.pending.is_some() {
+                    self.clear_pending().await?;
+                }
+            } else if self.pending.is_none() {
+                // Includes failed range requests and interrupted body recovery.
+                self.remember_tip().await?;
+            }
+        }
+        result.map(|_| ())
+    }
+    async fn index_range(
+        &mut self,
+        mut cursor: i64,
+        start: i64,
+        end: i64,
+        target: i64,
+        mut finalized: Option<FinalizedDeploys>,
+        mut budget: usize,
+    ) -> Result<bool> {
         let page = self
             .node
             .blocks_by_height(start, end)
             .await
             .inspect_err(|_| self.metrics.set_unreachable())?;
-        let mut rows: BTreeMap<i64, BTreeSet<String>> = BTreeMap::new();
-        for info in &page.blocks {
-            let h = height(info)?;
+        let head = self.observed_tip().expect("current cycle header");
+        let present = check_identities(&page, head, self.pending.as_ref())?;
+        if end == target && self.pending.is_none() && (!present || !page.unavailable.is_empty()) {
+            // Save before committing any siblings or an earlier prefix.
+            self.remember_tip().await?;
+        }
+        let mut rows: BTreeMap<i64, BTreeMap<String, Value>> = BTreeMap::new();
+        for info in page.blocks {
+            let h = height(&info)?;
             ensure!((start..=end).contains(&h), "out-of-range observer response");
-            rows.entry(h).or_default().insert(hash(info)?.to_owned());
+            rows.entry(h)
+                .or_default()
+                .insert(hash(&info)?.to_owned(), info);
         }
         let pruned: HashSet<_> = page.pruned.iter().map(|v| v.block_height).collect();
         let unavailable: HashSet<_> = page.unavailable.iter().map(|v| v.block_height).collect();
@@ -467,8 +704,9 @@ impl Sync {
                 .chain(&unavailable)
                 .copied()
                 .min()
-                .unwrap_or(tip);
-            return self.check_start(start, upper).await;
+                .unwrap_or(target);
+            self.check_start(start, upper).await?;
+            return Ok(false);
         }
         if !self.boundary_saved {
             if !rows.contains_key(&start) && !pruned.contains(&start) {
@@ -491,7 +729,10 @@ impl Sync {
         self.coverage.save(&self.store).await?;
         // A restart can revisit committed siblings. Read their heights before
         // trusting the summary, and refetch bodies for rows that still need a size.
-        let ids: Vec<&str> = rows.values().flatten().map(String::as_str).collect();
+        let ids: Vec<&str> = rows
+            .values()
+            .flat_map(|group| group.keys().map(String::as_str))
+            .collect();
         let mut stored = HashMap::new();
         if !ids.is_empty() {
             let records = sqlx::query_as::<_, (String, i64, bool)>(
@@ -507,13 +748,14 @@ impl Sync {
         }
         // Height markers follow all siblings, including the empty set at a pruned height.
         let mut jobs = Vec::new();
+        let head = self.observed_tip.as_ref().expect("current cycle header");
         for h in start..=end {
             if !rows.contains_key(&h) && !pruned.contains(&h) && !unavailable.contains(&h) {
                 break;
             }
-            if let Some(ids) = rows.get(&h) {
-                for id in ids {
-                    if let Some(&(stored_height, has_size)) = stored.get(id) {
+            if let Some(group) = rows.remove(&h) {
+                for (id, info) in group {
+                    if let Some(&(stored_height, has_size)) = stored.get(&id) {
                         ensure!(
                             h == stored_height,
                             "summary height {h} disagrees with stored height {stored_height} for {id}"
@@ -522,7 +764,9 @@ impl Sync {
                             continue;
                         }
                     }
-                    jobs.push((h, Some(id.clone())));
+                    let cached =
+                        cached_block(info, head, &mut finalized, self.cfg.trust_empty_summaries);
+                    jobs.push((h, Some((id, cached))));
                 }
             }
             jobs.push((h, None));
@@ -530,6 +774,8 @@ impl Sync {
                 break;
             }
         }
+        drop(finalized);
+        drop(rows);
         let width = self.cfg.prefetch + 1;
         let reader = self.reader();
         let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
@@ -539,7 +785,9 @@ impl Sync {
                     let reader = reader.clone();
                     async move {
                         let body = match id {
-                            Some(id) => reader.read(&id).await.map(|body| Some((id, body))),
+                            Some((id, cached)) => {
+                                reader.read(&id, cached).await.map(|body| Some((id, body)))
+                            }
                             None => Ok(None),
                         };
                         (h, body)
@@ -571,7 +819,7 @@ impl Sync {
                         )];
                         self.checkpoint(&path).await?;
                         if !self.recover(path, &mut budget).await? {
-                            return Ok(());
+                            return Ok(false);
                         }
                     }
                 } else {
@@ -579,6 +827,10 @@ impl Sync {
                     if unavailable.contains(&h) {
                         bail!("observer reports retryable bodies at height {h}");
                     }
+                    ensure!(
+                        h != target || present,
+                        "observer omitted the finalized block at height {h}"
+                    );
                     self.store.advance_cursor(h).await?;
                     self.metrics.set_completed(h);
                     cursor = h;
@@ -587,10 +839,10 @@ impl Sync {
             if cursor < end {
                 bail!("observer returned an incomplete range after height {cursor}");
             }
-            Ok(())
+            Ok(true)
         };
-        tokio::try_join!(fetch, write)?;
-        Ok(())
+        let (_, complete) = tokio::try_join!(fetch, write)?;
+        Ok(complete)
     }
 }
 
@@ -599,6 +851,138 @@ mod tests {
     use super::*;
     use crate::node::MissingBlock;
     use serde_json::json;
+
+    #[test]
+    fn conflicting_block_identities_cannot_enter_the_prefetch_queue() {
+        let info = json!({"blockNumber":1,"blockHash":"a"});
+        let mut page = HeightPage {
+            blocks: vec![info.clone()],
+            ..Default::default()
+        };
+        assert!(check_identities(&page, &json!({"blockNumber":2,"blockHash":"a"}), None).is_err());
+        page.blocks.push(json!({"blockNumber":2,"blockHash":"a"}));
+        assert!(check_identities(&page, &json!({"blockNumber":2,"blockHash":"b"}), None).is_err());
+        page.blocks.pop();
+        page.unavailable.push(MissingBlock {
+            block_hash: "a".into(),
+            block_height: 1,
+            prune_floor: 0,
+        });
+        assert!(check_identities(&page, &info, None).is_err());
+    }
+
+    #[test]
+    fn finalized_identity_covers_served_pruned_and_unavailable_entries() -> Result<()> {
+        let head = json!({"blockNumber":100,"blockHash":"a"});
+        let later = json!({"blockNumber":101,"blockHash":"c"});
+        let saved = FinalizedAnchor {
+            height: 100,
+            hash: "a".into(),
+        };
+        let sibling = json!({"blockNumber":100,"blockHash":"b"});
+        let mut page = HeightPage {
+            blocks: vec![sibling.clone()],
+            ..Default::default()
+        };
+        assert!(!check_identities(&page, &head, None)?);
+        assert!(!check_identities(&page, &later, Some(&saved))?);
+        assert!(!check_identities(&page, &sibling, Some(&saved))?);
+        page.blocks.push(head.clone());
+        assert!(check_identities(&page, &sibling, Some(&saved))?);
+        page.blocks.remove(0);
+        assert!(!check_identities(&page, &sibling, Some(&saved))?);
+        for h in [99, 100] {
+            let entry = MissingBlock {
+                block_hash: "a".into(),
+                block_height: h,
+                prune_floor: 0,
+            };
+            for page in [
+                HeightPage {
+                    blocks: vec![json!({"blockNumber":h,"blockHash":"a"})],
+                    ..Default::default()
+                },
+                HeightPage {
+                    pruned: vec![entry.clone()],
+                    ..Default::default()
+                },
+                HeightPage {
+                    unavailable: vec![entry],
+                    ..Default::default()
+                },
+            ] {
+                for result in [
+                    check_identities(&page, &head, None),
+                    check_identities(&page, &later, Some(&saved)),
+                ] {
+                    if h == 100 {
+                        assert!(result?);
+                    } else {
+                        assert!(result.unwrap_err().to_string().contains("height mismatch"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_complete_matching_payloads_can_replace_a_detail_read() -> Result<()> {
+        let id = "11".repeat(32);
+        let parent = "22".repeat(32);
+        let other = "33".repeat(32);
+        let info = json!({
+            "blockNumber":2,"blockHash":id,"preStateHash":parent,"postStateHash":id,
+            "timestamp":1,"sig":"sig","sender":"sender","sigAlgorithm":"secp256k1",
+            "version":1,"seqNum":1,"shardId":"shard","blockSize":"700",
+            "isFinalized":false,"faultTolerance":-1.0,"deployCount":0,
+            "parentsHashList":[parent,other],"bonds":[{"validator":"v","stake":1}],
+            "justifications":[{"validator":"v","latestBlockHash":parent}]
+        });
+        assert!(cached_block(info.clone(), &Value::Null, &mut None, false).is_none());
+        assert!(cached_block(info.clone(), &Value::Null, &mut None, true).is_some());
+        for field in [
+            "blockSize",
+            "preStateHash",
+            "parentsHashList",
+            "justifications",
+            "bonds",
+            "deployCount",
+        ] {
+            let mut missing = info.clone();
+            missing[field] = Value::Null;
+            assert!(cached_block(missing, &Value::Null, &mut None, true).is_none());
+        }
+        let (port, server) = crate::node::sync_mock().await;
+        let client = NodeClient::new(
+            "127.0.0.1",
+            port,
+            port,
+            "classic",
+            std::time::Duration::from_secs(5),
+            1024,
+        )?;
+        let mut head = info.clone();
+        head["deployCount"] = json!(1);
+        for (field, different) in [
+            ("deployCount", json!(2)),
+            ("parentsHashList", json!([other, parent])),
+            ("faultTolerance", json!(0.5)),
+            ("isFinalized", json!(true)),
+        ] {
+            let mut row = head.clone();
+            row[field] = different;
+            let (_, mut deploys) = client.finalized_for_sync().await?;
+            assert!(cached_block(row, &head, &mut deploys, false).is_none());
+        }
+        let (_, mut deploys) = client.finalized_for_sync().await?;
+        assert!(cached_block(info.clone(), &info, &mut deploys, true).is_none());
+        let (_, mut deploys) = client.finalized_for_sync().await?;
+        assert!(cached_block(head.clone(), &head, &mut deploys, false).is_some());
+        assert!(deploys.is_none());
+        server.abort();
+        Ok(())
+    }
 
     #[test]
     fn configured_start_applies_to_a_fresh_cursor_only() {

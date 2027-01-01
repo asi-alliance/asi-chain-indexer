@@ -4,9 +4,12 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod buckets;
 mod deployment_counts;
+mod merge_aliases;
 mod queue;
 mod replay;
+mod traversal;
 
 const PK: &str = "0479be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8";
 const ADDR: &str = "1111PXDQTDEd4XNuX4YWoB6XeL7ssWvhePGD2XmkENkG5sHfAMW9Q";
@@ -55,7 +58,7 @@ async fn postgres_atomicity_and_dag() -> Result<()> {
     with_database(exercise).await
 }
 
-async fn with_database(test: impl AsyncFnOnce(&PgPool) -> Result<()>) -> Result<()> {
+pub(crate) async fn with_database(test: impl AsyncFnOnce(&PgPool) -> Result<()>) -> Result<()> {
     static NEXT_TEST_DB: AtomicU64 = AtomicU64::new(0);
     let url = std::env::var("INDEXER_STORAGE_TEST_ADMIN_URL")?;
     let opts = PgConnectOptions::from_str(&url)?;
@@ -787,3 +790,5 @@ async fn compare_python(pool: &PgPool, fixture: &Value) -> Result<()> {
     );
     Ok(())
 }
+
+mod status_counts;

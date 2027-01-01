@@ -82,7 +82,7 @@ jobs:
             "$INDEXER_IMAGE" migrate upgrade
           docker run --rm --network host -e "DATABASE_URL=$database_url" \
             "$INDEXER_IMAGE" migrate status | tee status.txt
-          grep -q '^current: 20261230160800$' status.txt
+          grep -q '^current: 20270101210036$' status.txt
           test "$(docker exec schema-db psql -U postgres -tAc \
             "SELECT to_regclass('public.network_peak_tps_view') IS NOT NULL")" = "t"
           set +e
@@ -140,6 +140,21 @@ jobs:
           docker compose -f docker-compose.yml -f docker-compose.hasura.yml up -d --no-build hasura
           bash scripts/full-init-hasura.sh
           bash scripts/full-init-hasura.sh
+
+          # Exercise the actual Hasura source pool in this disposable stack.
+          hasura_sql() {
+            jq -nc --arg sql "$1" \
+              '{type:"run_sql",args:{source:"default",read_only:true,sql:$sql}}' |
+              curl -sS --max-time 45 http://127.0.0.1:8080/v2/query \
+                -H 'Content-Type: application/json' -H "x-hasura-admin-secret: $HASURA_ADMIN_SECRET" \
+                --data-binary @-
+          }
+          hasura_sql "SELECT setting FROM pg_settings WHERE name = 'statement_timeout'" |
+            jq -e '.result[1][0] == "30000"'
+          test "$(docker compose exec -T postgres psql -X -U indexer -d asichain -Atc 'SHOW statement_timeout')" = 0
+          hasura_sql 'SELECT pg_sleep(35)' |
+            jq -e '.internal.error.status_code == "57014" and (.internal.error.message | contains("statement timeout"))'
+          hasura_sql 'SELECT 1' | jq -e '.result[1][0] == "1"'
       - name: Compare public GraphQL counts and assignments after a sibling move
         run: |
           docker compose exec -T postgres psql -U indexer -d asichain -v ON_ERROR_STOP=1 <<'SQL'
@@ -154,3 +169,29 @@ jobs:
             jq -e '.errors == null and
               ([.data.blocks[] | [.block_hash, (.deployment_count | tonumber), [.deployments[].deploy_id]]]
                 == [["a", 0, []], ["b", 1, ["shared"]]])'
+      - name: Check public GraphQL shortest paths through both siblings
+        run: |
+          docker compose exec -T postgres psql -U indexer -d asichain -v ON_ERROR_STOP=1 <<'SQL'
+          INSERT INTO blocks (block_hash, block_number, timestamp, proposer, finalization_status)
+          VALUES ('r', 0, 999, 'validator', 'finalized'), ('c', 2, 1002, 'validator', 'finalized'),
+                 ('z', 3, 1003, 'validator', 'finalized');
+          INSERT INTO block_parents (block_hash, parent_hash, parent_index)
+          VALUES ('a','r',0), ('b','r',0), ('c','a',0), ('c','b',1), ('z','c',0), ('z','a',1);
+          SQL
+          query='{
+            up: get_block_ancestors(args: {p_block_hash: "z"}, order_by: {ancestor_hash: asc}) {
+              ancestor_hash ancestor_number depth
+            }
+            down: get_block_descendants(args: {p_block_hash: "r"}, order_by: {descendant_hash: asc}) {
+              descendant_hash descendant_number depth
+            }
+            missing: get_block_ancestors(args: {p_block_hash: "unknown"}) { ancestor_hash }
+          }'
+          jq -nc --arg query "$query" '{query: $query}' |
+            curl -fsS --max-time 10 http://127.0.0.1:8080/v1/graphql \
+              -H 'Content-Type: application/json' --data-binary @- |
+            jq -e '.errors == null and .data.missing == [] and
+              ([.data.up[] | [.ancestor_hash, (.ancestor_number | tonumber), (.depth | tonumber)]]
+                == [["a",1,1], ["b",1,2], ["c",2,1], ["r",0,2]]) and
+              ([.data.down[] | [.descendant_hash, (.descendant_number | tonumber), (.depth | tonumber)]]
+                == [["a",1,1], ["b",1,1], ["c",2,2], ["z",3,2]])'

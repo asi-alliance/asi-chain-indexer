@@ -33,6 +33,32 @@ pub struct HeightPage {
     pub unavailable: Vec<MissingBlock>,
 }
 
+// Keep the wire payload separate so idle and historical cycles can drop it
+// without expanding deploy terms and transfers into JSON.
+pub struct FinalizedDeploys {
+    profile: Profile,
+    deploys: Vec<Wire>,
+}
+
+impl FinalizedDeploys {
+    pub fn into_block(self, header: &Value) -> Result<Value> {
+        let deploys = self
+            .deploys
+            .into_iter()
+            .map(|d| {
+                let Wire::Message(deploy) = d else {
+                    bail!("invalid finalized deploy")
+                };
+                self.profile.normalize(deploy)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Value::Object(serde_json::Map::from_iter([
+            ("blockInfo".into(), header.clone()),
+            ("deploys".into(), Value::Array(deploys)),
+        ])))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Availability {
     Available,
@@ -300,14 +326,26 @@ impl NodeClient {
     }
 
     pub async fn last_finalized_block(&self) -> Result<Value> {
+        Ok(self.finalized_for_sync().await?.0)
+    }
+
+    pub async fn finalized_for_sync(&self) -> Result<(Value, Option<FinalizedDeploys>)> {
         let _timer = self.timer("last_finalized_block");
         let response = self
             .rpc
             .unary("lastFinalizedBlock", &[], self.rpc.timeout)
             .await?;
-        self.rpc
-            .profile
-            .normalize(payload(payload(response, "blockInfo")?, "blockInfo")?)
+        let mut block = payload(response, "blockInfo")?;
+        let profile = self.rpc.profile;
+        // A legacy header-only response and an empty repeated field have
+        // identical wire encodings. Neither proves an empty deploy list.
+        let deploys = match block.take_field_by_name("deploys") {
+            Some(Wire::List(deploys)) if !deploys.is_empty() => {
+                Some(FinalizedDeploys { profile, deploys })
+            }
+            _ => None,
+        };
+        Ok((profile.normalize(payload(block, "blockInfo")?)?, deploys))
     }
 
     pub async fn is_block_finalized(&self, hash: &str) -> Result<Option<bool>> {
@@ -540,6 +578,6 @@ impl NodeClient {
     }
 }
 
-fn valid_hash(s: &str) -> bool {
+pub(crate) fn valid_hash(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }

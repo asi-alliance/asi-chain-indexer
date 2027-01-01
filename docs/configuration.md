@@ -20,7 +20,7 @@ Booleans accept `true`, `false`, `1`, `0`, `yes`, `no`, `on` and `off`
 | `GRPC_MAX_RECEIVE_MESSAGE_BYTES` | `67108864` | gRPC message limit (64 MiB) |
 | `TRACE_MAX_RESPONSE_BYTES` | `67108864` | HTTP replay body limit per report (64 MiB). Range 1–2147483647 bytes |
 | `NATIVE_TOKEN_DECIMALS` | `18` | Native amount precision. Checked against the observer at startup; use `8` for a legacy chain |
-| `DELAY_BEFORE_NODE` | `0.02` | Pause before each replayed height |
+| `DELAY_BEFORE_NODE` | `0.02` | Seconds to wait before fetching block details. If the writer reuses a body and needs a synchronous trace, it waits once before the trace instead. |
 
 The binary compiles both protobuf closures into the image. The profile is a
 runtime choice, but the configured native precision must agree with the observer
@@ -90,6 +90,27 @@ writer on the same database is rejected, including one started for
 `reindex-transfers` or `backfill-transfer-intents`. Neither `backfill-finality`
 nor `requeue-transfer` takes the writer lock.
 
+### Hasura timeouts
+
+The [Hasura overlay](../docker-compose.hasura.yml) sets
+`HASURA_STATEMENT_TIMEOUT_MS` to 30000 milliseconds by default. It passes
+the value to PostgreSQL through [`PGOPTIONS`](https://www.postgresql.org/docs/18/libpq-envars.html)
+on new Hasura connections. This includes metadata operations made by Hasura.
+The writer, migrations and metrics refresh keep their own settings.
+
+PostgreSQL [cancels the statement](https://www.postgresql.org/docs/18/runtime-config-client.html#GUC-STATEMENT-TIMEOUT)
+even if the HTTP client has already disconnected. A row limit alone can leave
+PostgreSQL walking and sorting a large block history. The timeout applies to
+each statement separately and does not cap memory or concurrent requests.
+
+Use a positive integer in milliseconds. Zero disables the deadline. Recreate
+only Hasura to replace its connection pool after changing the value.
+For a separate deployment, set `PGOPTIONS=-c statement_timeout=30000` on
+the Hasura service. An explicit `options` parameter in the database URL
+takes precedence, so include the timeout there if that parameter is present.
+Verify `SHOW statement_timeout` through the Hasura source, since a separate
+`psql` session can have a different value.
+
 ## Network metrics rollup
 
 These variables configure the `metrics-cron` service. They are not read by the
@@ -116,11 +137,13 @@ are counted; existing historical buckets can be rebuilt from raw tables with
 | Variable | Default | Description |
 | --- | --- | --- |
 | `START_FROM_BLOCK` | `0` | First height to index on a fresh database, or `--start-from` on the command line |
-| `SYNC_INTERVAL` | `5` | Idle pause between sync cycles |
+| `SYNC_INTERVAL` | `5` | Idle and retry pause in seconds, also used between groups of catch-up pages |
+| `SYNC_CATCH_UP_PAGES` | `4` | Maximum consecutive pages before a full pause (1–16). Set to 1 to wait after every page. |
 | `BATCH_SIZE` | `100` | Heights requested per cycle (the Compose file uses `50`) |
 | `BLOCK_PREFETCH` | `2` | Bounded block prefetch window (maximum 16) |
 | `ANCESTOR_RECOVERY_STEPS` | `64` | Maximum ancestors walked by a single recovery pass |
 | `FINALITY_RECENT_HEIGHTS` | `64` | Recent window for the finality sweep |
+| `TRUST_EMPTY_BLOCK_SUMMARIES` | `false` | Accept [complete empty summaries](#empty-block-summaries) only from a verified observer |
 | `MAINTENANCE_INTERVAL` | `60` | Validator, epoch and consensus refresh cadence while the cursor is idle |
 | `ENABLE_ASI_TRANSFER_EXTRACTION` | `true` | Derive confirmed native transfers from replay reports. When `false`, store source-derived `unverified` transfers from standard client terms without replay requests. Startup is refused while the upstream `native_transfer_backfill_required` marker is set |
 | `TRANSFER_REPLAY_WORKERS` | `0` | Synchronous by default. Set 1–8 to schedule durable replay independently of block prefetch. Requires native extraction. |
@@ -133,17 +156,64 @@ are counted; existing historical buckets can be rebuilt from raw tables with
 | `RETENTION_ALERT_BLOCKS` | `50` | Alert when the cursor comes this close to the observer retention floor |
 | `FAULT_TOLERANCE_THRESHOLD` | `0.67` | Consensus participation threshold for network statistics |
 
-Streaming rules:
+### Catch-up pacing
+
+After a successful full page the writer can request the next one after
+100 ms (or `SYNC_INTERVAL` if shorter). This requires the durable cursor
+to advance by exactly `BATCH_SIZE` and remain below the observed finalized
+height. An idle tip, partial page, failed request, unavailable sibling,
+unfinished ancestor walk or failed maintenance keeps the full pause.
+With the defaults a group of four pages has three short waits, then a
+five-second pause. A page counts heights, including all their siblings.
+
+Pages never overlap. Block prefetch, per-read delay, finality sweeps and
+readiness keep their own limits. During catch-up validator maintenance runs
+at most once per `SYNC_INTERVAL` after progress. Idle maintenance still uses
+`MAINTENANCE_INTERVAL`. Synchronous replay stays in the commit path. With
+workers, the writer resumes normal polling if any job predates the page,
+has failed or stopped, or more than `BATCH_SIZE` jobs remain. This limits
+acceleration under pressure while allowing independent branches to progress.
+
+### Streaming rules
 
 - The writer consumes heights through the last finalized block and keeps every
   served DAG sibling.
 - The durable cursor advances only after a complete height.
+- If a range reaches the observed finalized height, it must account for the
+  exact finalized hash at that height. A sibling alone cannot advance the
+  cursor. On an incomplete tip read the writer saves the expected height and
+  hash under the `pending_finalized_block` key in `indexer_state` and retries through that
+  height, even after a restart or a newer tip. The key is cleared once the
+  cursor reaches the saved height.
 - A retryable block body error holds the cursor. In synchronous mode, an
   invalid replay also holds it.
 - An explicitly pruned body is recorded in the coverage ledger.
 - A missing ancestor starts a bounded, checkpointed walk.
 - In synchronous mode HTTP 410 stops the writer so an operator can select an
   observer that still has the history.
+
+### Empty block summaries
+
+The writer can reuse the nonempty deploy list from the finalized response
+when the height stream supplies the same complete header in the same cycle.
+Conflicting heights for a hash stop the page. A different header, a missing
+list or an inconsistent deploy count falls back to `getBlock`. Required replay
+reports and the durable queue work the same way for reused blocks.
+
+Both wire profiles decode an absent `deployCount` as zero. Keep
+`TRUST_EMPTY_BLOCK_SUMMARIES=false` unless every observer behind the endpoint
+is verified to construct each served `LightBlockInfo` from the held body,
+count every deploy and return the same metadata as `getBlock`. This includes
+ordered parents, validator data, fault tolerance and per-hash finality.
+Verify that contract again before an upgrade or a switch to another observer.
+An incompatible observer can silently omit deployments and transfer history
+when this option is enabled. Selecting a wire profile alone gives no such
+guarantee.
+
+With the option enabled, a complete non-genesis summary with zero deploys
+can replace a full read. Incomplete summaries still need a full read. Empty
+merges keep their parent dependencies. Pruned and unavailable entries retain
+their normal handling.
 
 ## Durable transfer replay
 
@@ -179,6 +249,10 @@ extraction disabled. Monitor `indexer_transfer_replay_jobs`,
 `indexer_transfer_replay_lag_blocks`, `indexer_transfer_replay_partial` and
 `indexer_transfer_replay_oldest_seconds` together.
 
+If a parent enters the queue after a worker selects a child, the child stays
+pending without spending a retry. Completing the parent makes the child
+eligible again once all other parents have finished.
+
 Retry delays start at one second, double and cap at 60 seconds. HTTP 410 stops
 the hash immediately as `gone`. Other failures stop at the attempt limit as
 `exhausted`. After restoring the report, selecting a suitable observer or
@@ -209,7 +283,7 @@ before relying on aggregated counts.
 | `MONITORING_PORT` | `9090` | HTTP API and metrics listener |
 | `ENABLE_HEALTH_CHECK` | `true` | Serve `/health`, `/ready`, `/readiness`, `/status` and read endpoints |
 | `ENABLE_METRICS` | `true` | Serve `/metrics` and `/api/stats/network` |
-| `READ_CACHE_ENABLED` | `true` | Cache `/status` counts and transfer pages between blocks |
+| `READ_CACHE_ENABLED` | `true` | Cache `/status` counts and transfer pages between blocks. Concurrent status requests share a count query until invalidation. Each request still reads the current cursor and replay coverage. |
 | `READ_CACHE_MAX_ENTRIES` | `256` | Read cache capacity |
 | `LOG_LEVEL` | `INFO` | Log level for the crate target |
 | `LOG_FORMAT` | `json` | `json` or plain text |

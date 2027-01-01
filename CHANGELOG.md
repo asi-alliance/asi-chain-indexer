@@ -6,12 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-## [0.3.0] - 2026-12-31
+## [0.3.0] - 2027-01-01
 
-**Upgrade from v0.2.0:** Back up PostgreSQL and stop writers before running
-[`asi-chain-indexer migrate upgrade`](migrations/README.md#block-deployment-counts).
-Revision `20261230160800` scans the full history and blocks writes to `blocks`
-and `deployments` during the repair. Ordinary reads can continue.
+**Upgrade from v0.2.0.** Stop the writer and replay workers, back up
+PostgreSQL and verify a restore. Run the [five forward migrations](migrations/README.md#existing-database)
+with the new binary. The [count repair](migrations/README.md#block-deployment-counts)
+scans the full history and blocks writes to `blocks` and `deployments`.
+Allow time for the transfer call scan and the replay queue lock. Confirm
+revision `20270101210036` with no pending versions before starting the new
+writer. Restore the backup and previous binary together for rollback.
 
 ### Added
 
@@ -20,6 +23,11 @@ and `deployments` during the repair. Ordinary reads can continue.
   The counts are exact as of `as_of_ms`. Update the script mounted in
   `metrics-cron` to refresh them at startup and every three minutes.
 
+### Changed
+
+- [#31](https://github.com/asi-alliance/asi-chain-indexer/pull/31) sets a
+  default 30-second PostgreSQL statement timeout for Hasura in Compose.
+
 ### Fixed
 
 - [#28](https://github.com/asi-alliance/asi-chain-indexer/pull/28) updates both
@@ -27,6 +35,14 @@ and `deployments` during the repair. Ordinary reads can continue.
   same height. The migration repairs existing mismatches. Finalization and
   updates to known blocks acquire the height lock before locking block rows
   to avoid a deadlock during reassignment.
+- [#49](https://github.com/asi-alliance/asi-chain-indexer/pull/49) fixes three
+  sync and replay cases found during review of [#46](https://github.com/asi-alliance/asi-chain-indexer/pull/46).
+  - Hold the cursor when a range omits the finalized hash, even if it includes
+    a sibling at that height. Retry the missing hash across restarts.
+  - Keep a replay job pending when a parent appears after selection. The wait
+    no longer consumes a retry.
+  - Apply `DELAY_BEFORE_NODE` before synchronous replay when the writer reuses
+    the finalized body and skips the detail request.
 
 ### Performance
 
@@ -34,6 +50,27 @@ and `deployments` during the repair. Ordinary reads can continue.
   availability without fetching the full block. If the observer lacks the
   endpoint, the Indexer falls back to the original request within the same
   timeout.
+- [#41](https://github.com/asi-alliance/asi-chain-indexer/pull/41) bounds
+  ancestor and descendant queries by visiting each block hash once. Run
+  `asi-chain-indexer migrate upgrade` to apply the [traversal limits](migrations/README.md#block-traversal).
+  Queries that exceed a limit now fail before returning any rows.
+- [#45](https://github.com/asi-alliance/asi-chain-indexer/pull/45) tracks
+  repeated transfer calls and reuses known ancestry across DAG merges.
+- [#39](https://github.com/asi-alliance/asi-chain-indexer/pull/39) updates
+  deployment counts once per affected block and statement.
+  [#40](https://github.com/asi-alliance/asi-chain-indexer/pull/40) recounts
+  only the transfer buckets covered by a batch of timestamps.
+- [#44](https://github.com/asi-alliance/asi-chain-indexer/pull/44) indexes
+  ready replay jobs and tracks outstanding parent jobs as they change.
+- [#48](https://github.com/asi-alliance/asi-chain-indexer/pull/48) lets
+  concurrent `/status` requests share the same count query after a cache
+  invalidation. Each request still reads the current cursor and replay state.
+- [#42](https://github.com/asi-alliance/asi-chain-indexer/pull/42) shortens
+  waits between full pages during [catch-up](docs/configuration.md#catch-up-pacing).
+  Set `SYNC_CATCH_UP_PAGES=1` for the previous pacing.
+- [#43](https://github.com/asi-alliance/asi-chain-indexer/pull/43) reuses
+  validated finalized deploys. [Empty summaries](docs/configuration.md#empty-block-summaries)
+  require a verified observer and remain disabled by default.
 
 ## [0.2.0] - 2026-12-27
 

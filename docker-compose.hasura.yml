@@ -11,6 +11,8 @@ services:
       - "127.0.0.1:8080:8080"
     environment:
       HASURA_GRAPHQL_DATABASE_URL: ${DATABASE_URL:-postgresql://indexer:indexer_pass@postgres:5432/asichain}
+      # Cancel slow SQL in PostgreSQL even if the HTTP client has disconnected.
+      PGOPTIONS: "-c statement_timeout=${HASURA_STATEMENT_TIMEOUT_MS:-30000}"
       HASURA_GRAPHQL_ADMIN_SECRET: ${HASURA_ADMIN_SECRET:?Export HASURA_ADMIN_SECRET before starting Hasura}
       HASURA_GRAPHQL_UNAUTHORIZED_ROLE: public
       HASURA_GRAPHQL_STRINGIFY_NUMERIC_TYPES: "true"

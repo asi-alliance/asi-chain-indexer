@@ -1,14 +1,31 @@
 //! Durable handoff between the ordered block writer and native transfer replay.
 use super::*;
-use crate::trace::DeployEvents;
+use crate::{replay::PublishOutcome, trace::DeployEvents};
 
 pub(super) async fn enqueue(
     db: &mut PgConnection,
     hash: &str,
     height: i64,
     deploys: &[Value],
-    ids: &[&str],
 ) -> Result<()> {
+    // Deployment rows are keyed by signature and can change owner. Keep the
+    // original order and only the two fields used during reconciliation.
+    let observations: Vec<_> = deploys
+        .iter()
+        .map(|d| json!({"sig": d["sig"], "deployer": d["deployer"]}))
+        .collect();
+    sqlx::query(
+        "INSERT INTO transfer_replay_jobs(block_hash,block_number,deploys) VALUES($1,$2,$3)",
+    )
+    .bind(hash)
+    .bind(height)
+    .bind(sqlx::types::Json(observations))
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+pub(super) async fn remove_stale_transfers(db: &mut PgConnection, ids: &[&str]) -> Result<()> {
     // A sibling may have just taken canonical ownership. Its old movements
     // must not be visible under the new owner while the new replay is pending.
     if !ids.is_empty() {
@@ -27,20 +44,6 @@ pub(super) async fn enqueue(
             intents::reconcile_buckets(db, &rows).await?;
         }
     }
-    // Deployment rows are keyed by signature and can change owner. Keep the
-    // original order and only the two fields used during reconciliation.
-    let observations: Vec<_> = deploys
-        .iter()
-        .map(|d| json!({"sig": d["sig"], "deployer": d["deployer"]}))
-        .collect();
-    sqlx::query(
-        "INSERT INTO transfer_replay_jobs(block_hash,block_number,deploys) VALUES($1,$2,$3)",
-    )
-    .bind(hash)
-    .bind(height)
-    .bind(sqlx::types::Json(observations))
-    .execute(db)
-    .await?;
     Ok(())
 }
 
@@ -56,9 +59,7 @@ impl Store {
         Ok(sqlx::query_scalar(
             "SELECT j.block_hash FROM transfer_replay_jobs j
             WHERE j.state='pending' AND j.next_attempt <= now() AND j.block_hash<>ALL($1)
-            AND NOT EXISTS (SELECT FROM block_parents p
-                JOIN transfer_replay_jobs parent ON parent.block_hash=p.parent_hash
-                WHERE p.block_hash=j.block_hash)
+            AND j.unresolved_parents=0
             ORDER BY j.next_attempt,j.block_number,j.block_hash LIMIT $2",
         )
         .bind(running)
@@ -84,7 +85,7 @@ impl Store {
         hash: &str,
         deploys: &[Value],
         reports: Vec<DeployEvents>,
-    ) -> Result<u64> {
+    ) -> Result<PublishOutcome> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 14852))")
             .bind(hash)
@@ -99,15 +100,30 @@ impl Store {
         .bind(sqlx::types::Json(deploys))
         .fetch_one(&mut *tx)
         .await?;
-        let (parents, blocked): (i64, bool) = sqlx::query_as(
-            "SELECT count(*), count(j.block_hash)>0
+        // A late sibling can lock our child in its enqueue trigger, then
+        // compete for the same deployment. Lock children in the trigger's
+        // order before taking any deployment locks. New children cannot
+        // enqueue past the FOR UPDATE above until this transaction ends.
+        let (parents, blocked, _children): (i64, bool, i64) = sqlx::query_as(
+            "SELECT count(*), count(j.block_hash)>0,
+                (SELECT count(*) FROM (
+                    SELECT child.block_hash FROM block_parents edge
+                    JOIN transfer_replay_jobs child ON child.block_hash=edge.block_hash
+                    WHERE edge.parent_hash=$1
+                    ORDER BY child.block_hash FOR NO KEY UPDATE OF child
+                ) locked)
              FROM block_parents p LEFT JOIN transfer_replay_jobs j ON j.block_hash=p.parent_hash
              WHERE p.block_hash=$1",
         )
         .bind(hash)
         .fetch_one(&mut *tx)
         .await?;
-        ensure!(!blocked, "ancestor replay incomplete");
+        if blocked {
+            // A parent was queued after selection. Its completion will make
+            // this job runnable again without spending a retry.
+            tx.rollback().await?;
+            return Ok(PublishOutcome::Blocked);
+        }
         let ids = deploys
             .iter()
             .map(|d| required(d, "sig"))
@@ -161,6 +177,6 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        Ok(transfers)
+        Ok(PublishOutcome::Published(transfers))
     }
 }
