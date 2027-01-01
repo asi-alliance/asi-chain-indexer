@@ -31,6 +31,8 @@ pub const METRICS_LOOKBACK_VERSION: i64 = 20_261_226_222_400;
 pub const TRANSFER_REPLAY_VERSION: i64 = 20_261_227_010_000;
 /// Count deployments assigned to each block hash, including after reassignment.
 pub const BLOCK_DEPLOYMENT_COUNTS_VERSION: i64 = 20_261_230_160_800;
+/// Bound the two Hasura block traversals and visit each block hash once.
+pub const BLOCK_TRAVERSAL_VERSION: i64 = 20_270_101_180_000;
 
 /// One baseline plus forward revisions. The list is explicit so the binary
 /// embeds exactly what it ships without pulling the sqlx macro stack.
@@ -82,6 +84,15 @@ pub(crate) fn migrator() -> Migrator {
                 MigrationType::Simple,
                 Cow::Borrowed(include_str!(
                     "../../../migrations/20261230160800_fix_block_deployment_counts.sql"
+                )),
+                false,
+            ),
+            Migration::new(
+                BLOCK_TRAVERSAL_VERSION,
+                Cow::Borrowed("bound block traversal"),
+                MigrationType::Simple,
+                Cow::Borrowed(include_str!(
+                    "../../../migrations/20270101180000_bound_block_traversal.sql"
                 )),
                 false,
             ),
@@ -496,10 +507,10 @@ mod tests {
             let mut connection = connection(&name).await?;
             upgrade(&mut connection).await?;
             let status = status(&mut connection).await?;
-            ensure!(status.current == Some(BLOCK_DEPLOYMENT_COUNTS_VERSION), "{status:?}");
+            ensure!(status.current == Some(BLOCK_TRAVERSAL_VERSION), "{status:?}");
             ensure!(status.pending.is_empty() && status.modified.is_empty());
             upgrade(&mut connection).await?;
-            ensure!(applied_count(&mut connection).await? == 6);
+            ensure!(applied_count(&mut connection).await? == 7);
             let function: Option<String> = sqlx::query_scalar(
                 "SELECT to_regprocedure('public.refresh_network_metrics_buckets(integer,integer)')::text",
             )
@@ -575,15 +586,14 @@ mod tests {
                         METRICS_TAIL_VERSION,
                         METRICS_LOOKBACK_VERSION,
                         TRANSFER_REPLAY_VERSION,
-                        BLOCK_DEPLOYMENT_COUNTS_VERSION
+                        BLOCK_DEPLOYMENT_COUNTS_VERSION,
+                        BLOCK_TRAVERSAL_VERSION
                     ],
                 "{before:?}"
             );
             upgrade(&mut connection).await?;
-            ensure!(applied_count(&mut connection).await? == 6);
-            ensure!(
-                status(&mut connection).await?.current == Some(BLOCK_DEPLOYMENT_COUNTS_VERSION)
-            );
+            ensure!(applied_count(&mut connection).await? == 7);
+            ensure!(status(&mut connection).await?.current == Some(BLOCK_TRAVERSAL_VERSION));
             baseline(&mut connection).await.unwrap_err();
             Ok(())
         }
@@ -661,7 +671,8 @@ mod tests {
                         METRICS_TAIL_VERSION,
                         METRICS_LOOKBACK_VERSION,
                         TRANSFER_REPLAY_VERSION,
-                        BLOCK_DEPLOYMENT_COUNTS_VERSION
+                        BLOCK_DEPLOYMENT_COUNTS_VERSION,
+                        BLOCK_TRAVERSAL_VERSION
                     ],
                 "{status:?}"
             );
@@ -783,23 +794,21 @@ mod tests {
                         METRICS_TAIL_VERSION,
                         METRICS_LOOKBACK_VERSION,
                         TRANSFER_REPLAY_VERSION,
-                        BLOCK_DEPLOYMENT_COUNTS_VERSION
+                        BLOCK_DEPLOYMENT_COUNTS_VERSION,
+                        BLOCK_TRAVERSAL_VERSION
                     ],
                 "{pending:?}"
             );
             upgrade(&mut connection).await?;
             let after = status(&mut connection).await?;
-            ensure!(
-                after.current == Some(BLOCK_DEPLOYMENT_COUNTS_VERSION),
-                "{after:?}"
-            );
+            ensure!(after.current == Some(BLOCK_TRAVERSAL_VERSION), "{after:?}");
             let unverified: String = sqlx::query_scalar(
                 "SELECT value FROM indexer_state WHERE key='transfer_unverified_from'",
             )
             .fetch_one(&mut connection)
             .await?;
             ensure!(unverified == "0", "previous history must remain unverified");
-            ensure!(applied_count(&mut connection).await? == 6);
+            ensure!(applied_count(&mut connection).await? == 7);
 
             sqlx::query("SELECT public.refresh_network_metrics_buckets(1, 300)")
                 .execute(&mut connection)

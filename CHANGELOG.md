@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Performance
+
+- [#32](https://github.com/asi-alliance/asi-chain-indexer/issues/32) bounds
+  ancestor and descendant queries by visiting each block hash once. Run
+  `asi-chain-indexer migrate upgrade` to apply the [traversal limits](migrations/README.md#block-traversal).
+  Queries that exceed a limit now fail before returning any rows.
+
 ## [0.3.0] - 2026-12-31
 
 **Upgrade from v0.2.0:** Back up PostgreSQL and stop writers before running

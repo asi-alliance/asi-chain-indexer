@@ -14,6 +14,7 @@ migrate` command.
 | `20261226222400_restore_network_metrics_lookback.sql` | Restores missing buckets throughout the lookback while preserving the existing grid. |
 | `20261227010000_transfer_replay_jobs.sql` | Adds durable jobs and marks pre-existing history as unverified. |
 | `20261230160800_fix_block_deployment_counts.sql` | Repairs block deployment counts and keeps them current when a deploy moves to another hash. |
+| `20270101180000_bound_block_traversal.sql` | Visits each reachable hash once and bounds ancestor and descendant queries. |
 | `<timestamp>_<description>.sql` | Future forward-only revisions, applied in version order. |
 
 The replay migration does not reconstruct jobs from current deployment owners.
@@ -94,8 +95,8 @@ ownership of future migrations to the Rust runner:
    with the embedded baseline profile. A mismatch lists the affected objects and
    records nothing.
 3. Run `asi-chain-indexer migrate upgrade` to apply the forward revisions through
-   the [block deployment count repair](#block-deployment-counts).
-4. Run `asi-chain-indexer migrate status` and confirm `current: 20261230160800`
+   the [block traversal revision](#block-traversal).
+4. Run `asi-chain-indexer migrate status` and confirm `current: 20270101180000`
    with no pending versions.
 5. Start the Rust writer. The existing `alembic_version` table may stay; it is
    ignored by the catalog comparison and never modified.
@@ -107,6 +108,38 @@ never run a bare `alembic stamp` on a database that the Rust runner tracks.
 `baseline` accepts only the exact baseline schema. It cannot adopt a database
 that already contains later revisions from another tool; those databases must be
 recreated or upgraded by their owning tool first.
+
+## Block traversal
+
+Revision `20270101180000` replaces `get_block_ancestors(varchar)` and
+`get_block_descendants(varchar)` in place. It keeps both result views, the
+`p_block_hash` argument and the existing Hasura permissions. The migration
+only changes functions. No block data needs to be rewritten or reindexed.
+
+The read-only helper follows parent edges in breadth-first order. It marks
+the input as seen and excludes it from the result. The first visit gives
+the minimum depth even when paths have different lengths. Siblings at one
+height keep distinct hashes. As before, only hashes with a row in `blocks`
+appear in the result.
+
+Each invocation allows up to 100,000 distinct reachable hashes excluding
+the input, 500,000 traversed edges and 2,000,000 hash comparisons in the
+visited set. Missing parent hashes count toward the budget. The separate
+edge and comparison limits bound dense graphs and long collision chains.
+Exceeding any limit raises SQLSTATE `54000` before the function emits rows.
+Public Hasura can report a generic `database query error` without the SQL
+detail. Treat a GraphQL error as a failed traversal. Reducing the page size
+does not reduce the work. The existing Hasura limit of 5,000 returned rows
+and the [statement timeout](../docs/configuration.md#hasura-timeouts) still
+apply independently.
+
+The queue stores one hash, depth and collision link per discovered hash,
+plus the input. A fixed array of 65,536 bucket heads indexes the queue.
+Each hash is expanded once using the existing parent or child lookup key.
+The final join and sort operate on at most one result per discovered hash.
+PostgreSQL can still use memory for query plans and temporary files for
+large results. Concurrent calls have separate budgets. See the
+[traversal measurements](../docs/performance.md#block-traversal).
 
 ## Block deployment counts
 
