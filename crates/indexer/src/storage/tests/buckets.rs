@@ -1,4 +1,5 @@
 use super::*;
+use crate::replay::PublishOutcome::Published;
 
 async fn counts(db: &mut PgConnection) -> Result<Vec<i64>> {
     Ok(sqlx::query_scalar(
@@ -107,7 +108,7 @@ async fn replay_moves_a_transfer_between_old_and_new_buckets_atomically() -> Res
         sqlx::query("DROP TRIGGER interrupt ON transfer_replay_jobs")
             .execute(pool)
             .await?;
-        ensure!(publish("late").await? == 1);
+        ensure!(publish("late").await? == Published(1));
         ensure!(counts(&mut observer).await? == [1, 0, 0]);
         Ok(())
     })

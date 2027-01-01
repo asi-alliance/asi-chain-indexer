@@ -15,6 +15,12 @@ use std::{
 };
 use tokio::{task::JoinSet, time::sleep};
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PublishOutcome {
+    Published(u64),
+    Blocked,
+}
+
 #[derive(Clone, Copy)]
 pub struct Settings {
     pub workers: usize,
@@ -119,7 +125,7 @@ async fn process(
     hash: &str,
     limit: usize,
     metrics: &Metrics,
-) -> Result<u64, &'static str> {
+) -> Result<PublishOutcome, &'static str> {
     let deploys = store.replay_deploys(hash).await.map_err(|_| "database")?;
     let reports = if deploys.is_empty() {
         vec![]
@@ -162,7 +168,8 @@ pub(crate) async fn attempt(
     settings: Settings,
 ) -> Result<()> {
     match process(store, node, hash, settings.response_limit, metrics).await {
-        Ok(count) => metrics.replayed(count),
+        Ok(PublishOutcome::Published(count)) => metrics.replayed(count),
+        Ok(PublishOutcome::Blocked) => {}
         Err(reason) => {
             if reason == "gone" {
                 metrics.replay_gone();

@@ -11,6 +11,15 @@ replay workers. Apply the [forward migrations](migrations/README.md#existing-dat
 with the new binary and verify revision `20270101210036` with no pending
 versions. Restore the backup and previous binary together for rollback.
 
+### Fixed
+
+- Hold the cursor when a range omits the finalized hash, even if it includes
+  a sibling at that height. Retry the missing hash across restarts.
+- Keep a replay job pending when a parent appears after selection. The wait
+  no longer consumes a retry.
+- Apply `DELAY_BEFORE_NODE` before synchronous replay when the writer reuses
+  the finalized body and skips the detail request.
+
 ### Performance
 
 - [#32](https://github.com/asi-alliance/asi-chain-indexer/issues/32) bounds

@@ -152,10 +152,10 @@ impl ServerStreamingService<DynamicMessage> for Observer {
             .as_i64()
             .unwrap();
         let ids = if self.mixed {
-            if start == 1 {
-                vec![3, 51, 2, 1]
-            } else {
-                vec![2, 3]
+            match start {
+                1 => vec![3, 51, 2, 1],
+                3 => vec![3],
+                _ => vec![2, 3],
             }
         } else {
             (1..=50).collect()
@@ -294,6 +294,73 @@ async fn trial(
     }
     server.abort();
     Ok(rows)
+}
+
+#[tokio::test]
+#[ignore = "requires a local PostgreSQL role with CREATEDB"]
+async fn reused_finalized_deploys_wait_before_synchronous_trace() -> Result<()> {
+    with_database(async |pool| {
+        crate::migrate::migrator().run(pool).await?;
+        let observer = Observer {
+            profile: Profile::Classic,
+            mixed: true,
+            header_only: false,
+            reads: Arc::default(),
+            bytes: Arc::default(),
+            head_reads: Arc::default(),
+        };
+        let (grpc, server) = serve(router(&observer)).await;
+        let arrival = Arc::new(std::sync::OnceLock::new());
+        let trace = arrival.clone();
+        let app = Router::new().route(
+            "/reporting/trace",
+            axum::routing::get(move || {
+                trace.set(Instant::now()).unwrap();
+                async {
+                    axum::Json(serde_json::json!({"type":"block-traces-report","report":{
+                        "blockInfo":{"blockHash":id(3)},
+                        "deploys":[{"deployInfo":{"sig":"d3"},
+                        "report":[{"phase":"REPORT_PHASE_USER","events":[]}]}]
+                    }}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let http = listener.local_addr()?.port();
+        let api = tokio::spawn(async move { axum::serve(listener, app).await });
+        let node = NodeClient::new(
+            "127.0.0.1",
+            grpc,
+            http,
+            "classic",
+            Duration::from_secs(5),
+            1024 * 1024,
+        )?;
+        let delay = Duration::from_millis(300);
+        let cfg = Config {
+            start: 3,
+            delay,
+            transfers: true,
+            trust_empty_summaries: false,
+            ..Config::from_env()?
+        };
+        let metrics = Arc::new(Metrics::default());
+        let store = Store::new(pool.clone(), 18, 3, metrics.clone());
+        let mut writer = Sync::new(store.clone(), node, metrics, cfg).await?;
+        let start = Instant::now();
+        writer.cycle().await?;
+        api.abort();
+        server.abort();
+        ensure!(observer.head_reads.load(Ordering::Relaxed) == 0);
+        let waited = arrival
+            .get()
+            .context("missing trace request")?
+            .duration_since(start);
+        ensure!(waited >= delay, "trace arrived after only {waited:?}");
+        ensure!(store.cursor().await? == Some(3));
+        Ok(())
+    })
+    .await
 }
 
 #[tokio::test]

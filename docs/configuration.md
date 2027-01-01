@@ -20,7 +20,7 @@ Booleans accept `true`, `false`, `1`, `0`, `yes`, `no`, `on` and `off`
 | `GRPC_MAX_RECEIVE_MESSAGE_BYTES` | `67108864` | gRPC message limit (64 MiB) |
 | `TRACE_MAX_RESPONSE_BYTES` | `67108864` | HTTP replay body limit per report (64 MiB). Range 1–2147483647 bytes |
 | `NATIVE_TOKEN_DECIMALS` | `18` | Native amount precision. Checked against the observer at startup; use `8` for a legacy chain |
-| `DELAY_BEFORE_NODE` | `0.02` | Pause before each replayed height |
+| `DELAY_BEFORE_NODE` | `0.02` | Seconds to wait before fetching block details. If the writer reuses a body and needs a synchronous trace, it waits once before the trace instead. |
 
 The binary compiles both protobuf closures into the image. The profile is a
 runtime choice, but the configured native precision must agree with the observer
@@ -179,6 +179,12 @@ acceleration under pressure while allowing independent branches to progress.
 - The writer consumes heights through the last finalized block and keeps every
   served DAG sibling.
 - The durable cursor advances only after a complete height.
+- If a range reaches the observed finalized height, it must account for the
+  exact finalized hash at that height. A sibling alone cannot advance the
+  cursor. On an incomplete tip read the writer saves the expected height and
+  hash under the `pending_finalized_block` key in `indexer_state` and retries through that
+  height, even after a restart or a newer tip. The key is cleared once the
+  cursor reaches the saved height.
 - A retryable block body error holds the cursor. In synchronous mode, an
   invalid replay also holds it.
 - An explicitly pruned body is recorded in the coverage ledger.
@@ -242,6 +248,10 @@ It is -1 for an unknown prefix and null before the first cursor or with
 extraction disabled. Monitor `indexer_transfer_replay_jobs`,
 `indexer_transfer_replay_lag_blocks`, `indexer_transfer_replay_partial` and
 `indexer_transfer_replay_oldest_seconds` together.
+
+If a parent enters the queue after a worker selects a child, the child stays
+pending without spending a retry. Completing the parent makes the child
+eligible again once all other parents have finished.
 
 Retry delays start at one second, double and cap at 60 seconds. HTTP 410 stops
 the hash immediately as `gone`. Other failures stop at the attempt limit as

@@ -1,6 +1,6 @@
 //! Durable handoff between the ordered block writer and native transfer replay.
 use super::*;
-use crate::trace::DeployEvents;
+use crate::{replay::PublishOutcome, trace::DeployEvents};
 
 pub(super) async fn enqueue(
     db: &mut PgConnection,
@@ -85,7 +85,7 @@ impl Store {
         hash: &str,
         deploys: &[Value],
         reports: Vec<DeployEvents>,
-    ) -> Result<u64> {
+    ) -> Result<PublishOutcome> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 14852))")
             .bind(hash)
@@ -118,7 +118,12 @@ impl Store {
         .bind(hash)
         .fetch_one(&mut *tx)
         .await?;
-        ensure!(!blocked, "ancestor replay incomplete");
+        if blocked {
+            // A parent was queued after selection. Its completion will make
+            // this job runnable again without spending a retry.
+            tx.rollback().await?;
+            return Ok(PublishOutcome::Blocked);
+        }
         let ids = deploys
             .iter()
             .map(|d| required(d, "sig"))
@@ -172,6 +177,6 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        Ok(transfers)
+        Ok(PublishOutcome::Published(transfers))
     }
 }
