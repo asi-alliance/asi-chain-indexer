@@ -230,7 +230,7 @@ before relying on aggregated counts.
 | `MONITORING_PORT` | `9090` | HTTP API and metrics listener |
 | `ENABLE_HEALTH_CHECK` | `true` | Serve `/health`, `/ready`, `/readiness`, `/status` and read endpoints |
 | `ENABLE_METRICS` | `true` | Serve `/metrics` and `/api/stats/network` |
-| `READ_CACHE_ENABLED` | `true` | Cache `/status` counts and transfer pages between blocks |
+| `READ_CACHE_ENABLED` | `true` | Cache `/status` counts and transfer pages between blocks. Concurrent status requests share a count query until invalidation. Each request still reads the current cursor and replay coverage. |
 | `READ_CACHE_MAX_ENTRIES` | `256` | Read cache capacity |
 | `LOG_LEVEL` | `INFO` | Log level for the crate target |
 | `LOG_FORMAT` | `json` | `json` or plain text |
