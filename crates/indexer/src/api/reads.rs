@@ -25,6 +25,16 @@ struct Page {
     size: i64,
     offset: i64,
 }
+impl Page {
+    fn response(self, name: &str, total: i64, mut rows: Value) -> Value {
+        safe_integers(&mut rows);
+        let pages = total / self.size + i64::from(total % self.size != 0);
+        json!({
+            (name): rows,
+            "pagination": {"page": self.number, "limit": self.size, "total": total, "pages": pages}
+        })
+    }
+}
 impl Params {
     fn page(&self) -> Result<Page, ApiError> {
         let bad_page = || ApiError(StatusCode::BAD_REQUEST, "Invalid pagination");
@@ -69,10 +79,6 @@ fn safe_integers(value: &mut Value) {
 const BLOCKS: &str =
     "SELECT block_number,block_hash,timestamp,proposer,deployment_count FROM blocks";
 const DEPLOYS: &str = "SELECT deploy_id,deployer,timestamp,block_number,errored,error_message,block_hash FROM deployments";
-const TRANSFERS: &str = "
-    SELECT t.id, t.deploy_id, t.block_number, t.from_address, t.to_address,
-           t.amount_dust::text, t.amount_asi::text, t.token_decimals, t.status, t.created_at, d.timestamp
-    FROM transfers t JOIN deployments d USING (deploy_id)";
 const ADDRESS_TRANSFERS: &str = "
     SELECT id, deploy_id, block_number, from_address, to_address,
            amount_dust::text, amount_asi::text, token_decimals, status, created_at
@@ -106,17 +112,12 @@ impl Listing<'_> {
         for value in &self.args {
             query = query.bind(*value);
         }
-        let (total, mut rows) = query
+        let (total, rows) = query
             .bind(page.size)
             .bind(page.offset)
             .fetch_one(&app.db)
             .await?;
-        safe_integers(&mut rows);
-        let pages = total / page.size + i64::from(total % page.size != 0);
-        Ok(json!({
-            (self.name): rows,
-            "pagination": {"page": page.number, "limit": page.size, "total": total, "pages": pages}
-        }))
+        Ok(page.response(self.name, total, rows))
     }
 }
 
@@ -241,20 +242,52 @@ pub(super) async fn pending_height(
     };
     Ok(([(axum::http::header::CACHE_CONTROL, "no-store")], response).into_response())
 }
+async fn transfer_page(
+    db: &sqlx::PgPool,
+    page: Page,
+    from: Option<&str>,
+    to: Option<&str>,
+) -> Result<(i64, Value), sqlx::Error> {
+    let filter = match (from, to) {
+        (None, None) => "",
+        (Some(_), None) => " AND t.from_address=$3",
+        (None, Some(_)) => " AND t.to_address=$3",
+        (Some(_), Some(_)) => " AND t.from_address=$3 AND t.to_address=$4",
+    };
+    // The deploy_id FK guarantees one deployment per non-null reference.
+    // Only the page needs that join. Sort narrow keys, then fetch the full
+    // rows by primary key and restore their order inside the aggregate.
+    let sql = format!(
+        "WITH page AS (
+            SELECT t.id, d.timestamp FROM deployments d JOIN transfers t USING (deploy_id)
+            WHERE t.deploy_id IS NOT NULL{filter}
+            ORDER BY d.timestamp DESC, t.id DESC LIMIT $1 OFFSET $2
+        ) SELECT
+            (SELECT count(*) FROM transfers t WHERE t.deploy_id IS NOT NULL{filter}),
+            COALESCE((SELECT jsonb_agg(to_jsonb(p) ORDER BY p.timestamp DESC, p.id DESC)
+                FROM (SELECT t.id, t.deploy_id, t.block_number, t.from_address, t.to_address,
+                             t.amount_dust::text, t.amount_asi::text, t.token_decimals,
+                             t.status, t.created_at, d.timestamp
+                      FROM page d JOIN transfers t USING (id)) p), '[]'::jsonb)"
+    );
+    let mut query = sqlx::query_as(&sql).bind(page.size).bind(page.offset);
+    for address in [from, to].into_iter().flatten() {
+        query = query.bind(address);
+    }
+    query.fetch_one(db).await
+}
+
 pub(super) async fn transfers(State(s): State<Shared>, Query(q): Query<Params>) -> HttpResult {
     let page = q.page()?;
     let from = q.from.filter(|v| !v.is_empty());
     let to = q.to.filter(|v| !v.is_empty());
     let key = CacheKey::Transfers(page.number, page.size, from.clone(), to.clone());
-    let list = Listing {
-        name: "transfers",
-        select: TRANSFERS,
-        filter: "WHERE ($1::text IS NULL OR t.from_address=$1) AND ($2::text IS NULL OR t.to_address=$2)",
-        order: "timestamp DESC,id DESC",
-        json_row: "to_jsonb(p)",
-        args: vec![from.as_deref(), to.as_deref()],
-    };
-    let value = s.cached(key, list.load(&s, page)).await?;
+    let value = s
+        .cached(key, async {
+            let (total, rows) = transfer_page(&s.db, page, from.as_deref(), to.as_deref()).await?;
+            Ok(page.response("transfers", total, rows))
+        })
+        .await?;
     Ok(Json(&*value).into_response())
 }
 pub(super) async fn address_transfers(
@@ -292,6 +325,69 @@ pub(super) async fn validators(State(s): State<Shared>) -> HttpResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires a local PostgreSQL role with CREATEDB"]
+    async fn transfer_pages_match_the_joined_listing() -> anyhow::Result<()> {
+        crate::storage::tests::with_database(async |pool| {
+            crate::migrate::migrator().run(pool).await?;
+            // The newest deployment has no transfers. Three transfers share
+            // a deployment timestamp across a page boundary, in two deploys.
+            sqlx::raw_sql(
+                "INSERT INTO blocks (block_hash, block_number, timestamp, proposer, finalization_status)
+                 VALUES ('b', 1, 1000, 'validator', 'finalized');
+                 INSERT INTO deployments (deploy_id, block_hash, block_number, deployer,
+                                          deployer_address, term, timestamp, sig)
+                 SELECT id, 'b', 1, 'sender', 'addr', 'Nil', ts, id
+                 FROM (VALUES ('old', 10), ('multi', 20), ('peer', 20), ('empty', 30)) d(id, ts);
+                 INSERT INTO transfers (id, deploy_id, block_hash, block_number, from_address,
+                                        to_address, amount_dust, amount_asi, timestamp, event_index, status)
+                 VALUES (1, 'multi', 'b', 1, 'a', 'x', 1, 0.00000001, 500, 0, 'success'),
+                        (2, 'peer',  'b', 1, 'b', 'x', 2, 0.00000002, 400, 0, 'unverified'),
+                        (3, 'multi', 'b', 1, 'a', 'y', 3, 0.00000003, 300, 1, 'success'),
+                        (4, 'old',   'b', 1, 'a', 'x', 4, 0.00000004, 600, 0, 'success');",
+            )
+            .execute(pool)
+            .await?;
+            let original = "WITH matched AS NOT MATERIALIZED (
+                SELECT t.id, t.deploy_id, t.block_number, t.from_address, t.to_address,
+                       t.amount_dust::text, t.amount_asi::text, t.token_decimals,
+                       t.status, t.created_at, d.timestamp
+                FROM transfers t JOIN deployments d USING (deploy_id)
+                WHERE ($1::text IS NULL OR t.from_address=$1) AND ($2::text IS NULL OR t.to_address=$2)
+            ) SELECT (SELECT count(*) FROM matched),
+                COALESCE((SELECT jsonb_agg(to_jsonb(p)) FROM
+                    (SELECT * FROM matched ORDER BY timestamp DESC, id DESC LIMIT $3 OFFSET $4) p),
+                    '[]'::jsonb)";
+            for (from, to) in [
+                (None, None),
+                (Some("a"), None),
+                (None, Some("x")),
+                (Some("a"), Some("x")),
+                (Some("missing"), None),
+            ] {
+                for number in [1, 2, 3, 200_001] {
+                    let page = Page {
+                        number,
+                        size: 2,
+                        offset: (number - 1) * 2,
+                    };
+                    let expected: (i64, Value) = sqlx::query_as(original)
+                        .bind(from)
+                        .bind(to)
+                        .bind(page.size)
+                        .bind(page.offset)
+                        .fetch_one(pool)
+                        .await?;
+                    let actual = transfer_page(pool, page, from, to).await?;
+                    anyhow::ensure!(actual == expected, "{from:?} {to:?} page {number}: {actual:?}");
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+
     #[test]
     fn exact_serialization() {
         let mut v = json!({"ok":true,"small":9007199254740991i64,"big":9007199254740992i64,"negative":[-9007199254740992i64],"amount_dust":"99999999999999999999999999999999"});
