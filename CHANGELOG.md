@@ -6,6 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Reduced both [wire profiles](protos/README.md) to the schemas needed by
+  the Indexer. Message fields, services and JSON names are unchanged.
+- Refreshed the [operator guide](README.md) and added [replay measurements](docs/performance.md#burst-results)
+  for synchronous processing and one or four replay workers.
+
+### Removed
+
+- Retired the fixture generator that required a separate implementation.
+  The storage test still accepts existing JSON fixtures.
+
 ## [0.3.1] - 2027-01-02
 
 ### Performance
@@ -137,9 +149,9 @@ writer. Restore the backup and previous binary together for rollback.
 
 ## [0.1.0] - 2026-12-11
 
-First standalone release, extracted from
-[asi-chain-indexer-python#75](https://github.com/asi-alliance/asi-chain-indexer-python/pull/75)
-at `38e6c716dbe240061a214a4497c4bb9ca9f306a2`.
+First standalone release of the Rust Indexer. The
+[initial import](https://github.com/asi-alliance/asi-chain-indexer/commit/17884f05fbbf9f3024c07573146ec0b3ab52e2da)
+records the source revision.
 
 ### Added
 
@@ -187,18 +199,11 @@ at `38e6c716dbe240061a214a4497c4bb9ca9f306a2`.
   default, invokes the script through `sh`, and applies connect and statement
   timeouts. The script also accepts `postgresql+asyncpg://` database URLs.
 
-### Performance
-
-- On a 1,000-deployment, 50,000-transfer backlog, catch-up fell from 217.09 s to
-  28.69 s (median of three paired runs) with 87% less peak memory and 97% less
-  process CPU time. See [docs/performance.md](docs/performance.md).
-
 ### Compatibility
 
 - PostgreSQL 18.6 with the schema baseline `20261212000000` and forward
   migrations applied by the embedded runner.
-- Hasura v2.51.4 with numeric stringification enabled; metadata remains in
-  `asi-chain-indexer`.
+- Hasura v2.51.4 with numeric stringification enabled.
 
 [Unreleased]: https://github.com/asi-alliance/asi-chain-indexer/compare/v0.3.1...HEAD
 [0.3.1]: https://github.com/asi-alliance/asi-chain-indexer/compare/v0.3.0...v0.3.1

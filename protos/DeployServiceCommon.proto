@@ -6,22 +6,7 @@ syntax = "proto3";
 package casper;
 
 import "CasperMessage.proto";
-
-// If you are building for other languages "scalapb.proto"
-// can be manually obtained here:
-// https://raw.githubusercontent.com/scalapb/ScalaPB/master/protobuf/scalapb/scalapb.proto
-// make a scalapb directory in this file's location and place it inside
-
-import "scalapb/scalapb.proto";
 import "RhoTypes.proto";
-
-option (scalapb.options) = {
-  package_name: "coop.rchain.casper.protocol"
-  flat_package: true
-  single_file: true
-  preamble: "sealed trait ReportEventProto"
-  preserve_unknown_fields: false
-};
 
 message FindDeployQuery {
   bytes deployId = 1;
@@ -54,11 +39,11 @@ message BlocksQueryByHeight{
 
 message DataAtNameQuery {
   int32 depth = 1;
-  rhoapi.Par name    = 2 [(scalapb.field).no_box = true];
+  rhoapi.Par name    = 2;
 }
 
 message DataAtNameByBlockQuery {
-  rhoapi.Par par              = 1 [(scalapb.field).no_box = true];
+  rhoapi.Par par              = 1;
   string blockHash     = 2;
   bool usePreStateHash = 3;
 }
@@ -164,7 +149,7 @@ message PendingDeploysQuery {
 }
 
 message PendingDeployInfo {
-  DeployDataProto deploy = 1 [(scalapb.field).no_box = true];
+  DeployDataProto deploy = 1;
   // true  = from rejected_deploy_buffer (recovering after merge conflict)
   // false = from deploy_storage (fresh, not yet proposed)
   bool   isRejected = 2;
@@ -218,36 +203,32 @@ message RejectedDeployInfo{
 
 // For node clients, see BlockMessage for actual Casper protocol Block representation
 message BlockInfo {
-  LightBlockInfo blockInfo    = 1 [(scalapb.field).no_box = true];
+  LightBlockInfo blockInfo    = 1;
   repeated DeployInfo deploys = 2;
 }
 
 message DataWithBlockInfo {
   repeated rhoapi.Par postBlockData = 1;
-  LightBlockInfo block       = 2 [(scalapb.field).no_box = true];
+  LightBlockInfo block       = 2;
 }
 
 message ContinuationsWithBlockInfo {
   repeated WaitingContinuationInfo postBlockContinuations = 1;
-  LightBlockInfo block                                    = 2 [(scalapb.field).no_box = true];
+  LightBlockInfo block                                    = 2;
 }
 
 message WaitingContinuationInfo {
   repeated rhoapi.BindPattern postBlockPatterns = 1;
-  rhoapi.Par postBlockContinuation              = 2 [(scalapb.field).no_box = true];
+  rhoapi.Par postBlockContinuation              = 2;
 }
 
 
 message ReportProduceProto{
-  option (scalapb.message).extends = "ReportEventProto";
-
-  rhoapi.Par channel            = 1 [(scalapb.field).no_box = true];
-  rhoapi.ListParWithRandom data = 2 [(scalapb.field).no_box = true];
+  rhoapi.Par channel            = 1;
+  rhoapi.ListParWithRandom data = 2;
 }
 
 message ReportConsumeProto{
-  option (scalapb.message).extends = "ReportEventProto";
-
   repeated rhoapi.Par channels         = 1;
   repeated rhoapi.BindPattern patterns = 2;
   // disable because can not work and it is not important actually
@@ -256,9 +237,7 @@ message ReportConsumeProto{
 }
 
 message ReportCommProto{
-  option (scalapb.message).extends = "ReportEventProto";
-
-  ReportConsumeProto consume           = 1 [(scalapb.field).no_box = true];
+  ReportConsumeProto consume           = 1;
   repeated ReportProduceProto produces = 2;
 }
 
@@ -283,17 +262,17 @@ message SingleReport{
 }
 
 message DeployInfoWithEventData{
-  DeployInfo deployInfo        = 1 [(scalapb.field).no_box = true];
+  DeployInfo deployInfo        = 1;
   repeated SingleReport report = 2;
 }
 
 message SystemDeployInfoWithEventData{
-  SystemDeployDataProto systemDeploy = 1 [(scalapb.field).no_box = true];
+  SystemDeployDataProto systemDeploy = 1;
   repeated SingleReport report       = 2;
 }
 
 message BlockEventInfo{
-  LightBlockInfo blockInfo                             = 1 [(scalapb.field).no_box = true];
+  LightBlockInfo blockInfo                             = 1;
   repeated DeployInfoWithEventData deploys             = 2;
   repeated SystemDeployInfoWithEventData systemDeploys = 3;
   bytes postStateHash                                  = 4;
@@ -309,7 +288,7 @@ message PeerInfo {
 }
 
 message Status {
-  VersionInfo version         = 1 [(scalapb.field).no_box = true];
+  VersionInfo version         = 1;
   string address              = 2;
   string networkId            = 3;
   string shardId              = 4;

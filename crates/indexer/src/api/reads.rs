@@ -59,8 +59,8 @@ impl Params {
     }
 }
 
-// PostgreSQL returns NUMERIC fields as text in the projections below. Apply
-// the same safe integer rule as the Python API to the remaining bigint fields.
+// The projections return NUMERIC values as text. Also stringify integers outside
+// the exact range of a JavaScript Number before returning JSON.
 fn safe_integers(value: &mut Value) {
     const LIMIT: i64 = (1_i64 << 53) - 1;
     match value {

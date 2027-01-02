@@ -183,7 +183,8 @@ async fn exercise(pool: &PgPool) -> Result<()> {
     }
     crate::schema::tests::check_baseline(pool).await?;
     if let Some(path) = std::env::var_os("INDEXER_STORAGE_REFERENCE_FIXTURE") {
-        return compare_python(pool, &serde_json::from_slice(&std::fs::read(path)?)?).await;
+        let fixture = serde_json::from_slice(&std::fs::read(path)?)?;
+        return check_fixture(pool, &fixture).await;
     }
     let store = Store::new(pool.clone(), 18, 0, Arc::default());
     let allowed = HashSet::new();
@@ -724,7 +725,7 @@ async fn check_repair_projection(pool: &PgPool, store: &Store, repair: &Store) -
     Ok(())
 }
 
-async fn compare_python(pool: &PgPool, fixture: &Value) -> Result<()> {
+async fn check_fixture(pool: &PgPool, fixture: &Value) -> Result<()> {
     let store = Store::new(pool.clone(), 18, 0, Arc::default());
     let allowed = HashSet::new();
     let steps = items(fixture, "steps")?;
@@ -733,12 +734,10 @@ async fn compare_python(pool: &PgPool, fixture: &Value) -> Result<()> {
         let result = store
             .index_block(&step["block"], Some(body.to_vec()), &allowed)
             .await;
+        let accepted = step["accepted"].as_bool().context("missing outcome")?;
         ensure!(
-            result.is_ok()
-                == step["accepted"]
-                    .as_bool()
-                    .context("missing Python outcome")?,
-            "different acceptance for {}: Python {}, Rust {result:?}",
+            result.is_ok() == accepted,
+            "block {} expected accepted={accepted} ({}), got {result:?}",
             step["block"]["blockInfo"]["blockHash"],
             step["error"]
         );
@@ -771,14 +770,14 @@ async fn compare_python(pool: &PgPool, fixture: &Value) -> Result<()> {
         let wanted = items(expected, "rows")?;
         ensure!(
             rows.len() == wanted.len(),
-            "{table} count: Rust {}, Python {}",
+            "{table} count: got {}, expected {}",
             rows.len(),
             wanted.len()
         );
         for (actual, expected) in rows.iter().zip(wanted) {
             ensure!(
                 Some(actual.as_str()) == expected.as_str(),
-                "{table} drift: Rust {actual}, Python {expected}"
+                "{table} drift: got {actual}, expected {expected}"
             );
         }
         total += rows.len();
