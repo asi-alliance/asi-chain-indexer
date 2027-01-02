@@ -230,7 +230,7 @@ pub(crate) mod tests {
         let mut tx = pool.begin().await?;
         validate(&mut tx).await.context("clean schema baseline")?;
         sqlx::raw_sql(
-            // A database adopted from the legacy Python chain keeps this table.
+            // Databases adopted at revision 009 retain the Alembic tracking table.
             "CREATE TABLE public.alembic_version(version_num varchar(32) PRIMARY KEY);
             INSERT INTO public.alembic_version VALUES ('009');
             ALTER TABLE public.blocks ADD optional_indexer_note text;

@@ -8,21 +8,6 @@ syntax = "proto3";
 
 package rhoapi;
 
-// If you are building for other languages "scalapb.proto"
-// can be manually obtained here:
-// https://raw.githubusercontent.com/scalapb/ScalaPB/master/protobuf/scalapb/scalapb.proto
-// make a scalapb directory in this file's location and place it inside
-
-import "scalapb/scalapb.proto";
-
-option (scalapb.options) = {
-  package_name: "coop.rchain.models"
-  import: "coop.rchain.models.BitSetBytesMapper.bitSetBytesMapper"
-  import: "coop.rchain.models.ParSetTypeMapper.parSetESetTypeMapper"
-  import: "coop.rchain.models.ParMapTypeMapper.parMapEMapTypeMapper"
-  preserve_unknown_fields: false
-};
-
 /**
  * Rholang process
  *
@@ -41,9 +26,7 @@ message Par {
   repeated Bundle bundles = 11;
   repeated Connective connectives = 8;
   repeated If conditionals = 12;
-  bytes locallyFree = 9
-      [(scalapb.field).type =
-           "coop.rchain.models.AlwaysEqual[scala.collection.immutable.BitSet]"];
+  bytes locallyFree = 9;
   bool connective_used = 10;
 }
 
@@ -68,9 +51,8 @@ message TaggedContinuation {
  * generator for generating new unforgeable names.
  */
 message ParWithRandom {
-  Par body = 1 [(scalapb.field).no_box = true];
-  bytes randomState = 2
-      [(scalapb.field).type = "coop.rchain.crypto.hash.Blake2b512Random"];
+  Par body = 1;
+  bytes randomState = 2;
 }
 
 /**
@@ -82,8 +64,7 @@ message PCost {
 
 message ListParWithRandom {
   repeated Par pars = 1;
-  bytes randomState = 2
-      [(scalapb.field).type = "coop.rchain.crypto.hash.Blake2b512Random"];
+  bytes randomState = 2;
 }
 
 // While we use vars in both positions, when producing the normalized
@@ -106,7 +87,7 @@ message Var {
  * If both flags are set to false, bundle allows only for equivalance check.
  */
 message Bundle {
-  Par body = 1 [(scalapb.field).no_box = true];
+  Par body = 1;
   bool writeFlag = 2;  // flag indicating whether bundle is writeable
   bool readFlag = 3;   // flag indicating whether bundle is readable
 }
@@ -117,18 +98,16 @@ message Bundle {
  * Upon send, all free variables in data are substituted with their values.
  */
 message Send {
-  Par chan = 1 [(scalapb.field).no_box = true];
+  Par chan = 1;
   repeated Par data = 2;
   bool persistent = 3;
-  bytes locallyFree = 5
-      [(scalapb.field).type =
-           "coop.rchain.models.AlwaysEqual[scala.collection.immutable.BitSet]"];
+  bytes locallyFree = 5;
   bool connective_used = 6;
 }
 
 message ReceiveBind {
   repeated Par patterns = 1;
-  Par source = 2 [(scalapb.field).no_box = true];
+  Par source = 2;
   Var remainder = 3;
   int32 freeCount = 4;
 }
@@ -152,13 +131,11 @@ message ListBindPatterns {
  */
 message Receive {
   repeated ReceiveBind binds = 1;
-  Par body = 2 [(scalapb.field).no_box = true];
+  Par body = 2;
   bool persistent = 3;
   bool peek = 4;
   int32 bindCount = 5;
-  bytes locallyFree = 6
-      [(scalapb.field).type =
-           "coop.rchain.models.AlwaysEqual[scala.collection.immutable.BitSet]"];
+  bytes locallyFree = 6;
   bool connective_used = 7;
   // Optional `where`-clause guard. When non-empty, the receive only commits
   // (consumes the matched messages) if every spatial pattern matches AND
@@ -175,19 +152,17 @@ message New {
   // Includes any uris listed below. This makes it easier to substitute or walk
   // a term.
   sint32 bindCount = 1;
-  Par p = 2 [(scalapb.field).no_box = true];
+  Par p = 2;
   // For normalization, uri-referenced variables come at the end, and in
   // lexicographical order.
   repeated string uri = 3;
   map<string, Par> injections = 4;
-  bytes locallyFree = 5
-      [(scalapb.field).type =
-           "coop.rchain.models.AlwaysEqual[scala.collection.immutable.BitSet]"];
+  bytes locallyFree = 5;
 }
 
 message MatchCase {
-  Par pattern = 1 [(scalapb.field).no_box = true];
-  Par source = 2 [(scalapb.field).no_box = true];
+  Par pattern = 1;
+  Par source = 2;
   int32 freeCount = 3;
   // Optional per-case `where`-clause guard. When non-empty, the case only
   // fires if the pattern matches AND the guard evaluates to GBool(true)
@@ -198,11 +173,9 @@ message MatchCase {
 }
 
 message Match {
-  Par target = 1 [(scalapb.field).no_box = true];
+  Par target = 1;
   repeated MatchCase cases = 2;
-  bytes locallyFree = 4
-      [(scalapb.field).type =
-           "coop.rchain.models.AlwaysEqual[scala.collection.immutable.BitSet]"];
+  bytes locallyFree = 4;
   bool connective_used = 5;
 }
 
@@ -212,12 +185,10 @@ message Match {
 // otherwise. Side effects in `condition` (sends/news/receives) are inert
 // because the evaluator only walks par.exprs.
 message If {
-  Par condition = 1 [(scalapb.field).no_box = true];
-  Par if_true = 2 [(scalapb.field).no_box = true];
-  Par if_false = 3 [(scalapb.field).no_box = true];
-  bytes locallyFree = 4
-      [(scalapb.field).type =
-           "coop.rchain.models.AlwaysEqual[scala.collection.immutable.BitSet]"];
+  Par condition = 1;
+  Par if_true = 2;
+  Par if_false = 3;
+  bytes locallyFree = 4;
   bool connective_used = 5;
 }
 
@@ -249,8 +220,8 @@ message Expr {
 
     EList e_list_body = 20;
     ETuple e_tuple_body = 21;
-    ESet e_set_body = 22 [(scalapb.field).type = "coop.rchain.models.ParSet"];
-    EMap e_map_body = 23 [(scalapb.field).type = "coop.rchain.models.ParMap"];
+    ESet e_set_body = 22;
+    EMap e_map_body = 23;
     EMethod e_method_body = 24;
     EPathMap e_pathmap_body = 32;
     EZipper e_zipper_body = 33;
@@ -291,44 +262,34 @@ message GFixedPoint {
 
 message EList {
   repeated Par ps = 1;
-  bytes locallyFree = 3
-      [(scalapb.field).type =
-           "coop.rchain.models.AlwaysEqual[scala.collection.immutable.BitSet]"];
+  bytes locallyFree = 3;
   bool connective_used = 4;
   Var remainder = 5;
 }
 
 message ETuple {
   repeated Par ps = 1;
-  bytes locallyFree = 3
-      [(scalapb.field).type =
-           "coop.rchain.models.AlwaysEqual[scala.collection.immutable.BitSet]"];
+  bytes locallyFree = 3;
   bool connective_used = 4;
 }
 
 message ESet {
   repeated Par ps = 1;
-  bytes locallyFree = 3
-      [(scalapb.field).type =
-           "coop.rchain.models.AlwaysEqual[scala.collection.immutable.BitSet]"];
+  bytes locallyFree = 3;
   bool connective_used = 4;
   Var remainder = 5;
 }
 
 message EMap {
   repeated KeyValuePair kvs = 1;
-  bytes locallyFree = 3
-      [(scalapb.field).type =
-           "coop.rchain.models.AlwaysEqual[scala.collection.immutable.BitSet]"];
+  bytes locallyFree = 3;
   bool connective_used = 4;
   Var remainder = 5;
 }
 
 message EPathMap {
   repeated Par ps = 1;
-  bytes locallyFree = 3
-      [(scalapb.field).type =
-           "coop.rchain.models.AlwaysEqual[scala.collection.immutable.BitSet]"];
+  bytes locallyFree = 3;
   bool connective_used = 4;
   Var remainder = 5;
 }
@@ -350,9 +311,7 @@ message EZipper {
   bool is_write_zipper = 3;
   
   // Metadata from the PathMap
-  bytes locallyFree = 4
-      [(scalapb.field).type =
-           "coop.rchain.models.AlwaysEqual[scala.collection.immutable.BitSet]"];
+  bytes locallyFree = 4;
   bool connective_used = 5;
 }
 
@@ -361,17 +320,15 @@ message EZipper {
  */
 message EMethod {
   string methodName = 1;
-  Par target = 2 [(scalapb.field).no_box = true];
+  Par target = 2;
   repeated Par arguments = 3;
-  bytes locallyFree = 5
-      [(scalapb.field).type =
-           "coop.rchain.models.AlwaysEqual[scala.collection.immutable.BitSet]"];
+  bytes locallyFree = 5;
   bool connective_used = 6;
 }
 
 message KeyValuePair {
-  Par key = 1 [(scalapb.field).no_box = true];
-  Par value = 2 [(scalapb.field).no_box = true];
+  Par key = 1;
+  Par value = 2;
 }
 
 // A variable used as a var should be bound in a process context, not a name
@@ -379,85 +336,85 @@ message KeyValuePair {
 // `for (@x <- c1; @y <- c2) { z!(x + y) }` is fine, but
 // `for (x <- c1; y <- c2) { z!(x + y) }` should raise an error.
 message EVar {
-  Var v = 1 [(scalapb.field).no_box = true];
+  Var v = 1;
 }
 
 message ENot {
-  Par p = 1 [(scalapb.field).no_box = true];
+  Par p = 1;
 }
 
 message ENeg {
-  Par p = 1 [(scalapb.field).no_box = true];
+  Par p = 1;
 }
 
 message EMult {
-  Par p1 = 1 [(scalapb.field).no_box = true];
-  Par p2 = 2 [(scalapb.field).no_box = true];
+  Par p1 = 1;
+  Par p2 = 2;
 }
 
 message EDiv {
-  Par p1 = 1 [(scalapb.field).no_box = true];
-  Par p2 = 2 [(scalapb.field).no_box = true];
+  Par p1 = 1;
+  Par p2 = 2;
 }
 
 message EMod {
-  Par p1 = 1 [(scalapb.field).no_box = true];
-  Par p2 = 2 [(scalapb.field).no_box = true];
+  Par p1 = 1;
+  Par p2 = 2;
 }
 
 message EPlus {
-  Par p1 = 1 [(scalapb.field).no_box = true];
-  Par p2 = 2 [(scalapb.field).no_box = true];
+  Par p1 = 1;
+  Par p2 = 2;
 }
 
 message EMinus {
-  Par p1 = 1 [(scalapb.field).no_box = true];
-  Par p2 = 2 [(scalapb.field).no_box = true];
+  Par p1 = 1;
+  Par p2 = 2;
 }
 
 message ELt {
-  Par p1 = 1 [(scalapb.field).no_box = true];
-  Par p2 = 2 [(scalapb.field).no_box = true];
+  Par p1 = 1;
+  Par p2 = 2;
 }
 
 message ELte {
-  Par p1 = 1 [(scalapb.field).no_box = true];
-  Par p2 = 2 [(scalapb.field).no_box = true];
+  Par p1 = 1;
+  Par p2 = 2;
 }
 
 message EGt {
-  Par p1 = 1 [(scalapb.field).no_box = true];
-  Par p2 = 2 [(scalapb.field).no_box = true];
+  Par p1 = 1;
+  Par p2 = 2;
 }
 
 message EGte {
-  Par p1 = 1 [(scalapb.field).no_box = true];
-  Par p2 = 2 [(scalapb.field).no_box = true];
+  Par p1 = 1;
+  Par p2 = 2;
 }
 
 message EEq {
-  Par p1 = 1 [(scalapb.field).no_box = true];
-  Par p2 = 2 [(scalapb.field).no_box = true];
+  Par p1 = 1;
+  Par p2 = 2;
 }
 
 message ENeq {
-  Par p1 = 1 [(scalapb.field).no_box = true];
-  Par p2 = 2 [(scalapb.field).no_box = true];
+  Par p1 = 1;
+  Par p2 = 2;
 }
 
 message EAnd {
-  Par p1 = 1 [(scalapb.field).no_box = true];
-  Par p2 = 2 [(scalapb.field).no_box = true];
+  Par p1 = 1;
+  Par p2 = 2;
 }
 
 message EOr {
-  Par p1 = 1 [(scalapb.field).no_box = true];
-  Par p2 = 2 [(scalapb.field).no_box = true];
+  Par p1 = 1;
+  Par p2 = 2;
 }
 
 message EMatches {
-  Par target = 1 [(scalapb.field).no_box = true];
-  Par pattern = 2 [(scalapb.field).no_box = true];
+  Par target = 1;
+  Par pattern = 2;
 }
 
 /**
@@ -466,20 +423,20 @@ message EMatches {
  * `"Hello, {name}" %% {"name": "Bob"}` denotes `"Hello, Bob"`
  */
 message EPercentPercent {
-  Par p1 = 1 [(scalapb.field).no_box = true];
-  Par p2 = 2 [(scalapb.field).no_box = true];
+  Par p1 = 1;
+  Par p2 = 2;
 }
 
 // Concatenation
 message EPlusPlus {
-  Par p1 = 1 [(scalapb.field).no_box = true];
-  Par p2 = 2 [(scalapb.field).no_box = true];
+  Par p1 = 1;
+  Par p2 = 2;
 }
 
 // Set difference
 message EMinusMinus {
-  Par p1 = 1 [(scalapb.field).no_box = true];
-  Par p2 = 2 [(scalapb.field).no_box = true];
+  Par p1 = 1;
+  Par p2 = 2;
 }
 
 message Connective {

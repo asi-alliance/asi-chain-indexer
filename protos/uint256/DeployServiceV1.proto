@@ -8,23 +8,9 @@ package casper.v1;
 import "CasperMessage.proto";
 import "ServiceError.proto";
 import "DeployServiceCommon.proto";
-
-// If you are building for other languages "scalapb.proto"
-// can be manually obtained here:
-// https://raw.githubusercontent.com/scalapb/ScalaPB/master/protobuf/scalapb/scalapb.proto
-// make a scalapb directory in this file's location and place it inside
-
-import "scalapb/scalapb.proto";
 import "RhoTypes.proto";
 
 import "google/protobuf/empty.proto";
-
-option (scalapb.options) = {
-  package_name: "coop.rchain.casper.protocol.deploy.v1"
-  flat_package: true
-  single_file: true
-  preserve_unknown_fields: false
-};
 
 // Use `doDeploy` to queue deployments of Rholang code and then
 // `ProposeServiceV2.propose` to make a new block with the results of running them
@@ -178,7 +164,7 @@ message RhoDataResponse {
 
 message RhoDataPayload {
   repeated rhoapi.Par par     = 1;
-  LightBlockInfo block = 2 [(scalapb.field).no_box = true];
+  LightBlockInfo block = 2;
 }
 
 // listenForContinuationAtName

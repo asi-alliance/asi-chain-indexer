@@ -5,34 +5,17 @@ syntax = "proto3";
 
 package casper;
 
-// If you are building for other languages "scalapb.proto"
-// can be manually obtained here:
-// https://raw.githubusercontent.com/scalapb/ScalaPB/master/protobuf/scalapb/scalapb.proto
-// make a scalapb directory in this file's location and place it inside
-
-import "scalapb/scalapb.proto";
 import "RhoTypes.proto";
 
-option (scalapb.options) = {
-  package_name: "coop.rchain.casper.protocol"
-  flat_package: true
-  single_file: true
-  preamble: "sealed trait CasperMessageProto"
-  preserve_unknown_fields: false
-};
-
 message HasBlockRequestProto {
-  option (scalapb.message).extends = "CasperMessageProto";
   bytes  hash = 1;
 }
 
 message HasBlockProto {
-  option (scalapb.message).extends = "CasperMessageProto";
   bytes  hash = 1;
 }
 
 message BlockRequestProto {
-  option (scalapb.message).extends = "CasperMessageProto";
   bytes  hash = 1;
 }
 
@@ -60,13 +43,11 @@ message BlockRequestProto {
 // server slice and the Wave 3.6 client slice.
 
 message GetSnapshotChunkRequestProto {
-  option (scalapb.message).extends = "CasperMessageProto";
   bytes  block_hash    = 1;   // finalized block hash whose snapshot to fetch
   uint32 chunk_index   = 2;   // which 4 MiB piece
 }
 
 message SnapshotChunkResponseProto {
-  option (scalapb.message).extends = "CasperMessageProto";
   bytes  block_hash    = 1;   // echo of the request's block_hash
   uint32 chunk_index   = 2;   // echo of the request's chunk_index
   bytes  chunk_bytes   = 3;   // raw chunk payload (may be < 4 MiB for tail)
@@ -104,7 +85,6 @@ message MerkleProofStepProto {
 // with HasSnapshotProto when they can serve it.  Mirrors the
 // HasBlockRequestProto / HasBlockProto pattern.
 message HasSnapshotRequestProto {
-  option (scalapb.message).extends = "CasperMessageProto";
   bytes block_hash = 1;
 }
 
@@ -118,7 +98,6 @@ message HasSnapshotRequestProto {
 // reporting an inflated chunk_count would be caught by the
 // per-chunk inclusion-proof check during fetch.
 message HasSnapshotProto {
-  option (scalapb.message).extends = "CasperMessageProto";
   bytes  block_hash  = 1;
   bytes  merkle_root = 2;   // ADVISORY anchor the joiner can pin
   uint32 chunk_count = 3;   // ADVISORY count the joiner can budget
@@ -148,12 +127,10 @@ message HasSnapshotProto {
 // chunked by Phase 7b-1 during snapshot).
 
 message GetWalPayloadRequestProto {
-  option (scalapb.message).extends = "CasperMessageProto";
   bytes payload_hash = 1;   // Blake2b256(payload bytes) — 32 bytes
 }
 
 message WalPayloadResponseProto {
-  option (scalapb.message).extends = "CasperMessageProto";
   // ADVISORY echo of the request's payload_hash.  Receiver
   // MUST recompute `Blake2b256(payload_bytes)` and compare
   // against the ORIGINAL request's hash (NOT this echo).
@@ -166,7 +143,6 @@ message WalPayloadResponseProto {
 // HasWalPayloadProto when they can serve it.  Mirrors the
 // HasSnapshotRequestProto / HasSnapshotProto pattern.
 message HasWalPayloadRequestProto {
-  option (scalapb.message).extends = "CasperMessageProto";
   bytes payload_hash = 1;
 }
 
@@ -179,25 +155,21 @@ message HasWalPayloadRequestProto {
 // get caught by the comm-layer message-size limit before memory
 // pressure.
 message HasWalPayloadProto {
-  option (scalapb.message).extends = "CasperMessageProto";
   bytes  payload_hash = 1;
   uint32 payload_size = 2;   // ADVISORY count the joiner can budget
 }
 
 message ForkChoiceTipRequestProto {
-  option (scalapb.message).extends = "CasperMessageProto";
 }
 
 // ---------- Signing Protocol ---------
 message ApprovedBlockCandidateProto {
-  option (scalapb.message).extends = "CasperMessageProto";
-  BlockMessageProto block  = 1 [(scalapb.field).no_box = true];
+  BlockMessageProto block  = 1;
   int32 requiredSigs       = 2;
 }
 
 message UnapprovedBlockProto {
-  option (scalapb.message).extends = "CasperMessageProto";
-  ApprovedBlockCandidateProto candidate = 1 [(scalapb.field).no_box = true];
+  ApprovedBlockCandidateProto candidate = 1;
   int64                       timestamp = 2;
   int64                       duration  = 3;
 }
@@ -209,9 +181,8 @@ message Signature {
 }
 
 message BlockApprovalProto {
-  option (scalapb.message).extends = "CasperMessageProto";
-  ApprovedBlockCandidateProto candidate = 1 [(scalapb.field).no_box = true];
-  Signature sig                         = 2 [(scalapb.field).no_box = true];
+  ApprovedBlockCandidateProto candidate = 1;
+  Signature sig                         = 2;
 }
 
 // The anchor's finalized floor and frontier as the responder derived them,
@@ -229,8 +200,7 @@ message FinalizedFloorSeedProto {
 }
 
 message ApprovedBlockProto  {
-  option (scalapb.message).extends = "CasperMessageProto";
-  ApprovedBlockCandidateProto candidate = 1 [(scalapb.field).no_box = true];
+  ApprovedBlockCandidateProto candidate = 1;
   repeated Signature sigs               = 2;
   // Deliberately here and not on the candidate: the candidate's serialized
   // bytes are the payload the genesis ceremony signs and `Validate::approved_block`
@@ -273,13 +243,11 @@ message FloorCacheResponseProto {
 }
 
 message ApprovedBlockRequestProto {
-  option (scalapb.message).extends = "CasperMessageProto";
   string identifier = 1;
   bool trimState    = 2;
 }
 
 message NoApprovedBlockAvailableProto {
-  option (scalapb.message).extends = "CasperMessageProto";
   string identifier    = 1;
   string nodeIdentifier = 2;
 }
@@ -288,10 +256,9 @@ message NoApprovedBlockAvailableProto {
 
 // --------- Core Protocol  --------
 message BlockMessageProto {
-  option (scalapb.message).extends = "CasperMessageProto";
   bytes                       blockHash      = 1; // obtained by hashing the information in the header
-  HeaderProto                 header         = 2 [(scalapb.field).no_box = true];
-  BodyProto                   body           = 3 [(scalapb.field).no_box = true];
+  HeaderProto                 header         = 2;
+  BodyProto                   body           = 3;
   repeated JustificationProto justifications = 4; // map of all validators to latest blocks based on current view
   bytes                       sender         = 5; // public key of the validator that created the block
   int32                       seqNum         = 6; // number of blocks created by the validator
@@ -302,21 +269,16 @@ message BlockMessageProto {
 }
 
 message BlockHashMessageProto {
-  option (scalapb.message).extends = "CasperMessageProto";
   bytes  hash         = 1;
   bytes  blockCreator = 2;
 }
 
 message BlockMetadataInternal {
-  // This message in mapped to a different Scala class because of protobuf's inability to create map<bytes, int64> for
-  // bonds.
-  option (scalapb.message).type = "coop.rchain.models.BlockMetadata";
-
   bytes blockHash                            = 1;
-  repeated bytes parents                     = 2 [(scalapb.field).collection_type="collection.immutable.List"];
+  repeated bytes parents                     = 2;
   bytes sender                               = 3;
-  repeated JustificationProto justifications = 4 [(scalapb.field).collection_type="collection.immutable.List"];
-  repeated BondProto bonds                   = 5 [(scalapb.field).collection_type="collection.immutable.List"];
+  repeated JustificationProto justifications = 4;
+  repeated BondProto bonds                   = 5;
   int64 blockNum                             = 6;
   int32 seqNum                               = 7;
   bool invalid                               = 8; // whether the block was marked as invalid
@@ -389,8 +351,8 @@ message RholangMapEntry {
 message RholangNil {}
 
 message ProcessedDeployProto {
-    DeployDataProto deploy        = 1 [(scalapb.field).no_box = true];
-    rhoapi.PCost cost             = 2 [(scalapb.field).no_box = true];
+    DeployDataProto deploy        = 1;
+    rhoapi.PCost cost             = 2;
     repeated EventProto deployLog = 3; //the new terms and comm. rule reductions from this deploy
     bool errored                  = 5; //true if deploy encountered a user error
     string systemDeployError      = 6;
@@ -413,13 +375,13 @@ message SystemDeployDataProto{
 }
 
 message ProcessedSystemDeployProto {
-    SystemDeployDataProto systemDeploy = 1 [(scalapb.field).no_box = true];
+    SystemDeployDataProto systemDeploy = 1;
     repeated EventProto deployLog      = 2;
     string errorMsg                    = 3;
 }
 
 message BodyProto {
-  RChainStateProto state                            = 1 [(scalapb.field).no_box = true];
+  RChainStateProto state                            = 1;
   repeated ProcessedDeployProto deploys             = 2;
   repeated ProcessedSystemDeployProto systemDeploys = 3;
   bytes extraBytes                                  = 4;
@@ -496,7 +458,7 @@ message ConsumeEventProto {
 }
 
 message CommEventProto {
-  ConsumeEventProto consume           = 1 [(scalapb.field).no_box = true];
+  ConsumeEventProto consume           = 1;
   repeated ProduceEventProto produces = 2;
   repeated PeekProto peeks            = 3;
 }
@@ -519,8 +481,7 @@ message StoreNodeKeyProto {
 }
 
 message StoreItemsMessageRequestProto {
-  option (scalapb.message).extends = "CasperMessageProto";
-  repeated StoreNodeKeyProto startPath = 1 [(scalapb.field).collection_type="collection.immutable.List"];
+  repeated StoreNodeKeyProto startPath = 1;
   int32 skip                           = 2;
   int32 take                           = 3;
 }
@@ -531,11 +492,10 @@ message StoreItemProto {
 }
 
 message StoreItemsMessageProto {
-  option (scalapb.message).extends = "CasperMessageProto";
-  repeated StoreNodeKeyProto startPath = 1 [(scalapb.field).collection_type="collection.immutable.List"];
-  repeated StoreNodeKeyProto lastPath  = 2 [(scalapb.field).collection_type="collection.immutable.List"];
-  repeated StoreItemProto historyItems = 3 [(scalapb.field).collection_type="collection.immutable.List"];
-  repeated StoreItemProto dataItems    = 4 [(scalapb.field).collection_type="collection.immutable.List"];
+  repeated StoreNodeKeyProto startPath = 1;
+  repeated StoreNodeKeyProto lastPath  = 2;
+  repeated StoreItemProto historyItems = 3;
+  repeated StoreItemProto dataItems    = 4;
 }
 
 // --------- End Last finalized state  --------
@@ -543,12 +503,10 @@ message StoreItemsMessageProto {
 // --------- Mergeable channels store sync --------
 
 message MergeableEntryRequestProto {
-  option (scalapb.message).extends = "CasperMessageProto";
   bytes block_hash = 1;
 }
 
 message MergeableEntryResponseProto {
-  option (scalapb.message).extends = "CasperMessageProto";
   bytes block_hash       = 1;
   // bincode of Vec<DeployMergeableData>. Empty bytes = peer has the block but
   // no entry for it.

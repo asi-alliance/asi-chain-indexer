@@ -8,7 +8,7 @@
 *.gif binary
 *.ico binary
 
-# Byte-preserved upstream copies. Keep their original whitespace.
+# Preserve upstream formatting in the adapted protocol files and SQL snapshots.
 LICENSE -whitespace
 protos/** -whitespace
 migrations/*.sql -whitespace
