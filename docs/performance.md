@@ -37,9 +37,11 @@ The [tested revision](https://github.com/asi-alliance/asi-chain-indexer/commit/0
 used Rust 1.97.0 in release mode on x86-64 Linux. The writer, workers, mock
 observer and readers shared four CPUs and 2 GiB. PostgreSQL 18.6 had four
 CPUs, 4 GiB, temporary storage, JIT off and `pg_stat_statements` enabled.
-Each run used a separate process and a fresh database. The three rounds
-rotated worker counts in the order 0/1/4, 1/4/0 and 4/0/1, with
-`INDEXER_REPLAY_PERIOD_MS=0`. Zero selects synchronous replay.
+Each run used a separate process and a fresh database. All runs used
+`INDEXER_REPLAY_PERIOD_MS=0` to offer the entire workload in one burst.
+`TRANSFER_REPLAY_WORKERS=0` selects synchronous replay. Values of 1 and 4
+select queued replay with that many workers. The three rounds rotated
+worker counts in the order 0/1/4, 1/4/0 and 4/0/1.
 
 | Workers | HTTP reads per run | Block read p95 per run (ms) | Median block cursor (s) | Median transfer completion (s) | Median transfers/s |
 | ---: | --- | --- | ---: | ---: | ---: |

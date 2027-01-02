@@ -27,10 +27,16 @@ Booleans accept `true`, `false`, `1`, `0`, `yes`, `no`, `on` and `off`
 | `NATIVE_TOKEN_DECIMALS` | `18` | Native amount precision (0–77), checked against the observer at startup |
 | `DELAY_BEFORE_NODE` | `0.02` | Nonnegative delay before fetching block details. If the writer reuses a body and needs a synchronous trace, it waits once before the trace instead. |
 
-Select the wire profile and token precision independently. When the observer's
-gRPC `status` includes a nonempty `nativeTokenName` or `nativeTokenSymbol`, the
-Indexer checks `nativeTokenDecimals`. When both are empty, it assumes 8 decimals.
-A mismatch with `NATIVE_TOKEN_DECIMALS` stops startup.
+Select the wire profile and token precision independently. When the observer
+uses the `uint256` gRPC layout, keep `NODE_PROTOCOL_PROFILE=uint256` for
+both 8 and 18 decimals. Set `NATIVE_TOKEN_DECIMALS=8` or
+`NATIVE_TOKEN_DECIMALS=18` to match the network. Use `classic` only for
+the older gRPC field layout.
+
+At startup the Indexer checks `nativeTokenDecimals` from gRPC `status` when
+either `nativeTokenName` or `nativeTokenSymbol` is nonempty. When both are
+empty, it assumes 8 decimals. A mismatch with `NATIVE_TOKEN_DECIMALS` stops
+startup.
 
 ### Replay limits and timings
 
@@ -124,19 +130,31 @@ rollup intervals.
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `LOOKBACK_HOURS` | `720` | History covered by `network_metrics_buckets` (0–87600 hours) |
-| `BUCKET_SECONDS` | `300` | Bucket width (60–86400 seconds) |
-| `TPS_LOOKBACK_HOURS` | `720` | History covered by the per-second peak-TPS rollup (0–87600 hours) |
-| `TPS_REBUILD_MINUTES` | `10` | Tail rebuilt on every peak-TPS refresh (1–1440 minutes) |
+| `LOOKBACK_HOURS` | `720` | Bucket refresh window (0–87600 hours). `0` skips the bucket refresh. |
+| `BUCKET_SECONDS` | `300` | Bucket width (60–86400 seconds). Keep the existing width once the table has data. |
+| `TPS_LOOKBACK_HOURS` | `720` | Peak-TPS lookback (0–87600 hours). `0` rebuilds the entire history on every run. |
+| `TPS_REBUILD_MINUTES` | `10` | Recent tail to recompute after the initial peak-TPS backfill when `TPS_LOOKBACK_HOURS` is positive (1–1440 minutes) |
 | `STATEMENT_TIMEOUT_MS` | `120000` | Per-statement timeout for the refresh script |
 
-The script also accepts `PGCONNECT_TIMEOUT` (default `5`) and runs once at
-container start before `crond` schedules it every three minutes. The bucket
-refresh recomputes the configured lookback window on every run, aligned to the
-existing bucket grid. Each run also refreshes peak TPS and the four
+The [refresh script](../scripts/refresh-network-metrics-once.sh) runs at
+container startup and every three minutes. It also accepts `PGCONNECT_TIMEOUT`
+(default `5`). Each run recomputes the bucket window on the existing grid.
+With `LOOKBACK_HOURS=0`, the script skips that step but still refreshes
+peak TPS and the four
 [Explorer transaction counts](../migrations/README.md#transaction-tab-totals).
-For older data, [rebuild existing buckets](../migrations/README.md#rebuilding-existing-buckets)
-from raw tables.
+
+Keep `TPS_LOOKBACK_HOURS` positive for routine operation. Setting it to zero
+makes the [peak-TPS refresh](../migrations/20261212000000_baseline.sql#L608-L611)
+scan all deployments and rewrite the per-second rollup on every run.
+This can put substantial load on PostgreSQL.
+
+**Keep the bucket width fixed.** The [bucket refresh](../migrations/20261226222400_restore_network_metrics_lookback.sql)
+updates rows by `bucket_start` and leaves other rows in place. Switching
+from 300 to 600 seconds can leave five-minute buckets inside ten-minute
+buckets and cause double counting. The [rebuild script](../scripts/rebuild-network-metrics-buckets.sql)
+rejects mixed widths in the selected range. Use it to [recompute older
+buckets](../migrations/README.md#rebuilding-existing-buckets) at their
+existing width. A width change requires a separate data migration.
 
 ## Sync and recovery
 
