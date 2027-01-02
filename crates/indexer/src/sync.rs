@@ -958,7 +958,6 @@ mod tests {
             "127.0.0.1",
             port,
             port,
-            "classic",
             std::time::Duration::from_secs(5),
             1024,
         )?;

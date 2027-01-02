@@ -164,7 +164,6 @@ async fn check_oversized_sync(pool: &PgPool) -> Result<()> {
         "127.0.0.1",
         grpc,
         addr.port(),
-        "classic",
         Duration::from_secs(5),
         1024 * 1024,
     )?

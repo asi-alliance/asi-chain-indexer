@@ -6,10 +6,20 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Breaking changes
+
+- Removed the `classic` gRPC profile. The Indexer now requires
+  [`uint256` monetary fields](protos/README.md) from the observer and any
+  validators polled for pending deploys. Before upgrading, verify those
+  endpoints, then unset `NODE_PROTOCOL_PROFILE` or set it to `uint256`.
+  The writer rejects other values at startup. Both 8 and 18 decimals remain
+  supported through `NATIVE_TOKEN_DECIMALS`. This change requires no database
+  migration. See the [upgrade steps](docs/configuration.md#upgrading-to-uint256).
+
 ### Changed
 
-- Reduced both [wire profiles](protos/README.md) to the schemas needed by
-  the Indexer. Message fields, services and JSON names are unchanged.
+- Removed unused generator options from the [protobuf definitions](protos/README.md).
+  The `uint256` message fields, services and JSON names are unchanged.
 - Refreshed the [operator guide](README.md) and added [replay measurements](docs/performance.md#burst-results)
   for synchronous processing and one or four replay workers.
 

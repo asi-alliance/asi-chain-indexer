@@ -18,6 +18,7 @@ fn amounts_addresses_and_action_markers() {
     assert_eq!(asi_address(PK), ADDR);
     assert!(valid_vault_address(ADDR));
     assert!(!valid_vault_address(&format!("{ADDR}a")));
+    assert_eq!(human("1", 8).unwrap(), "0.00000001");
     assert_eq!(human("1", 18).unwrap(), "0.000000000000000001");
     assert!(human(&format!("{MAX_UINT}0"), 8).is_err());
     let quote = char::from(96);
@@ -56,6 +57,39 @@ fn response(success: bool) -> Value {
 #[ignore = "requires INDEXER_STORAGE_TEST_ADMIN_URL for a local PostgreSQL role with CREATEDB"]
 async fn postgres_atomicity_and_dag() -> Result<()> {
     with_database(exercise).await
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn uint256_transfers_preserve_exact_dust_at_both_native_precisions() -> Result<()> {
+    for (decimals, scale) in [(8, 100_000_000_i64), (18, 1_000_000_000_000_000_000_i64)] {
+        with_database(async |pool| {
+            crate::migrate::migrator().run(pool).await?;
+            let store = Store::new(pool.clone(), decimals, 0, Arc::default());
+            let source = block("a", 1, &[], vec![deploy("d")]);
+            store
+                .index_block(
+                    &source,
+                    Some(report("a", "d", vec![call(), response(true)])),
+                    &HashSet::new(),
+                )
+                .await?;
+            let (raw, exact): (String, bool) = sqlx::query_as(
+                "SELECT amount_dust::text, amount_asi * $1::bigint = amount_dust
+                 FROM transfers WHERE deploy_id = 'd'",
+            )
+            .bind(scale)
+            .fetch_one(pool)
+            .await?;
+            ensure!(
+                raw == MAX_UINT && exact,
+                "inexact transfer at {decimals} decimals"
+            );
+            Ok(())
+        })
+        .await?;
+    }
+    Ok(())
 }
 
 pub(crate) async fn with_database(test: impl AsyncFnOnce(&PgPool) -> Result<()>) -> Result<()> {
@@ -125,7 +159,7 @@ async fn serve_api(
 
     let app = api::router(
         store.pool.clone(),
-        NodeClient::new("127.0.0.1", 1, 1, "classic", Duration::from_secs(1), 1024)?,
+        NodeClient::new("127.0.0.1", 1, 1, Duration::from_secs(1), 1024)?,
         Arc::new(Metrics::default()),
         &Config::from_env()?,
         diagnostics,

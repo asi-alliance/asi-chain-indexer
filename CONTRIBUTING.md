@@ -36,9 +36,9 @@ and atomicity checks.
 
 - Monetary values stay exact. Raw amounts are `uint256`-bounded and stored as
   `NUMERIC`. Never introduce floats, implicit rounding or lossy JSON numbers.
-- Keep both [wire profiles](protos/README.md) independently decodable. When
-  changing a definition, check field numbers and wire types, record its source
-  and exercise both profiles.
+- Preserve the [`uint256` gRPC schema](protos/README.md). When changing a
+  definition, check field numbers and wire types, record its source and
+  test the same schema with both 8 and 18 native token decimals.
 - Keep per-row token precision and historical values unchanged across writes and
   repairs.
 - Identify blocks by hash, keep every ordered DAG parent edge, and allow multiple

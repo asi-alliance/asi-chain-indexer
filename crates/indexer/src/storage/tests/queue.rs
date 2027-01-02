@@ -198,14 +198,7 @@ async fn observer(data: Arc<Observer>) -> Result<(NodeClient, JoinHandle<()>)> {
     let app = Router::new().route("/reporting/trace", route);
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     Ok((
-        NodeClient::new(
-            "127.0.0.1",
-            port,
-            port,
-            "uint256",
-            Duration::from_secs(3),
-            1024,
-        )?,
+        NodeClient::new("127.0.0.1", port, port, Duration::from_secs(3), 1024)?,
         server,
     ))
 }

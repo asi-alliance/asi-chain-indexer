@@ -17,13 +17,13 @@ cargo test --release --locked --package asi-chain-indexer
 target/release/asi-chain-indexer --help
 ```
 
-[`build.rs`](build.rs) runs `protoc` separately for the two
-[wire profiles](../../protos/README.md). Each descriptor set includes
-`DeployServiceV1.proto` and its imports. Set `PROTOC` to the compiler path or
-`PROTOC_INCLUDE` to an extra include directory if needed. Rebuild the binary
-after changing the definitions. At runtime, `NODE_PROTOCOL_PROFILE` selects
-`uint256` (default) or `classic`. Configure
-[token precision](../../docs/configuration.md#observer-and-protocol) separately.
+[`build.rs`](build.rs) runs `protoc` on
+[`DeployServiceV1.proto`](../../protos/uint256/DeployServiceV1.proto) and its
+imports. The binary embeds one [`uint256` descriptor set](../../protos/README.md).
+Set `PROTOC` to the compiler path or `PROTOC_INCLUDE` to an extra include
+directory if needed. Rebuild the binary after changing the definitions.
+Configure [token precision](../../docs/configuration.md#observer-and-protocol)
+at runtime. The same binary supports 8 and 18 decimals.
 
 ## Module map
 
@@ -31,7 +31,7 @@ after changing the definitions. At runtime, `NODE_PROTOCOL_PROFILE` selects
 | --- | --- |
 | `main`, `cli`, `config` | Command dispatch, settings, writer lock and service startup |
 | `sync` | Height traversal, prefetch, cursor advancement, restart, ancestor recovery |
-| `node` | gRPC/HTTP observer client, protocol profiles, native precision check |
+| `node` | gRPC/HTTP observer client, `uint256` decoding and native precision check |
 | `trace` | Replay report decoding and native transfer correlation |
 | `replay` | Durable transfer workers, retry scheduling, requeue and coverage reporting |
 | `storage` | Ordered transactions, lifecycle ledgers, finality, repair, genesis |
@@ -63,7 +63,7 @@ with `migrate upgrade`.
 
 ## Tests
 
-Unit and wire-profile tests run without external services. The ignored
+Unit and gRPC decoding tests run without external services. The ignored
 PostgreSQL tests create disposable databases for transactional DAG commits,
 replay, migrations and upgrades. Use a loopback address or Unix socket and a
 local role with `CREATEDB`.

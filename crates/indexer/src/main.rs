@@ -184,15 +184,8 @@ async fn run(command: cli::Command, alerts: alerts::Alerts) -> Result<()> {
                 != Some("1"),
         "native transfer backfill is required before startup"
     );
-    let node = node::NodeClient::new(
-        &cfg.host,
-        cfg.grpc,
-        cfg.http,
-        &cfg.protocol,
-        cfg.timeout,
-        cfg.grpc_limit,
-    )?
-    .with_metrics(metrics.clone());
+    let node = node::NodeClient::new(&cfg.host, cfg.grpc, cfg.http, cfg.timeout, cfg.grpc_limit)?
+        .with_metrics(metrics.clone());
     node.status().await.context(StartupFailure::Node)?;
     node.require_native_precision(cfg.decimals).await?;
     let services = tasks::Tasks {
@@ -255,7 +248,12 @@ async fn run(command: cli::Command, alerts: alerts::Alerts) -> Result<()> {
         "SYNC_CATCH_UP_PAGES must be between 1 and 16"
     );
     metrics.set_running(true);
-    tracing::info!(profile=%cfg.protocol,start=writer.store.start_height,configured_start=cfg.start,"standalone indexer started");
+    tracing::info!(
+        profile = config::NODE_PROTOCOL_PROFILE,
+        start = writer.store.start_height,
+        configured_start = cfg.start,
+        "standalone indexer started"
+    );
     jobs.spawn(sync_loop(writer, services, pages, Instant::now, sleep));
     let outcome = tokio::select! {
         signal=shutdown()=>signal,

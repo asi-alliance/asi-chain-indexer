@@ -48,7 +48,7 @@ jobs:
         run: |
           cargo fmt --all -- --check
           cargo clippy --locked --release --workspace --all-targets -- -D warnings
-      - name: Test wire profiles, runtime and PostgreSQL transactions
+      - name: Test uint256, runtime and PostgreSQL transactions
         env:
           INDEXER_STORAGE_TEST_ADMIN_URL: postgres://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres
         run: |

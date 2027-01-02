@@ -1,4 +1,4 @@
-use super::schema::Profile;
+use super::schema;
 use anyhow::{Context, Result, ensure};
 use prost::Message;
 use prost_reflect::{DynamicMessage, MessageDescriptor, MethodDescriptor, ReflectMessage, Value};
@@ -47,7 +47,6 @@ impl Decoder for NodeDecoder {
 
 #[derive(Clone)]
 pub(super) struct Rpc {
-    pub profile: Profile,
     pub channel: Channel,
     pub timeout: Duration,
     pub max_bytes: usize,
@@ -55,14 +54,11 @@ pub(super) struct Rpc {
 
 impl Rpc {
     fn request(
-        &self,
         name: &str,
         fields: &[(&str, Value)],
         timeout: Duration,
     ) -> Result<(MethodDescriptor, Request<DynamicMessage>, PathAndQuery)> {
-        let service = self
-            .profile
-            .pool()
+        let service = schema::pool()
             .get_service_by_name("casper.v1.DeployService")
             .context("node service descriptor missing")?;
         let method = service
@@ -74,9 +70,6 @@ impl Rpc {
             query
                 .try_set_field_by_name(field, value.clone())
                 .with_context(|| format!("{name}.{field}"))?;
-        }
-        if self.profile == Profile::Classic && matches!(name, "getBlock" | "lastFinalizedBlock") {
-            query.try_set_field_by_name("exactTransferAmounts", Value::Bool(true))?;
         }
         let path = format!("/{}/{name}", service.full_name()).parse()?;
         let mut request = Request::new(query);
@@ -108,7 +101,7 @@ impl Rpc {
         fields: &[(&str, Value)],
         timeout: Duration,
     ) -> Result<tonic::Response<DynamicMessage>> {
-        let (method, query, path) = self.request(name, fields, timeout)?;
+        let (method, query, path) = Self::request(name, fields, timeout)?;
         tokio::time::timeout(timeout, async {
             Ok(self
                 .client()
@@ -125,7 +118,7 @@ impl Rpc {
         name: &str,
         fields: &[(&str, Value)],
     ) -> Result<Streaming<DynamicMessage>> {
-        let (method, query, path) = self.request(name, fields, self.timeout)?;
+        let (method, query, path) = Self::request(name, fields, self.timeout)?;
         Ok(self
             .client()
             .await?
@@ -180,6 +173,7 @@ pub(super) fn missing(message: DynamicMessage) -> Result<super::MissingBlock> {
 
 #[cfg(test)]
 pub(super) mod tests {
+    mod precision;
     mod reuse;
 
     use super::*;
@@ -214,7 +208,11 @@ pub(super) mod tests {
         )
     }
 
-    struct GetBlock(Profile);
+    fn wire_message(name: &str) -> DynamicMessage {
+        DynamicMessage::new(schema::pool().get_message_by_name(name).unwrap())
+    }
+
+    struct GetBlock;
 
     impl UnaryService<DynamicMessage> for GetBlock {
         type Response = DynamicMessage;
@@ -224,31 +222,23 @@ pub(super) mod tests {
             let query = req.into_inner();
             let requested = query.get_field_by_name("hash");
             let hash = requested.as_deref().map_or("h1", |v| v.as_str().unwrap());
-            let flag = query
-                .get_field_by_name("exactTransferAmounts")
-                .and_then(|v| v.as_bool());
-            assert_eq!(flag, (self.0 == Profile::Classic).then_some(true));
-            let new = |name| DynamicMessage::new(self.0.pool().get_message_by_name(name).unwrap());
-            let mut light = new("casper.LightBlockInfo");
+            assert!(query.get_field_by_name("exactTransferAmounts").is_none());
+            assert!(query.unknown_fields().next().is_none());
+            let mut light = wire_message("casper.LightBlockInfo");
             light.set_field_by_name("blockHash", Value::String(hash.into()));
             light.set_field_by_name("blockNumber", Value::I64(1));
             light.set_field_by_name("deployCount", Value::I32(1));
-            let mut deploy = new("casper.DeployInfo");
+            let mut deploy = wire_message("casper.DeployInfo");
             deploy.set_field_by_name("sig", Value::String("d1".into()));
             deploy.set_field_by_name("deployer", Value::String("sender".into()));
-            let price = if self.0 == Profile::Classic {
-                Value::I64(123)
-            } else {
-                Value::String("123".into())
-            };
-            deploy.set_field_by_name("phloPrice", price);
+            deploy.set_field_by_name("phloPrice", Value::String("123".into()));
             if hash == "large" {
                 deploy.set_field_by_name("term", Value::String("x".repeat(5 * 1024 * 1024)));
             }
-            let mut block = new("casper.BlockInfo");
+            let mut block = wire_message("casper.BlockInfo");
             block.set_field_by_name("blockInfo", Value::Message(light));
             block.set_field_by_name("deploys", Value::List(vec![Value::Message(deploy)]));
-            let mut response = new(if requested.is_some() {
+            let mut response = wire_message(if requested.is_some() {
                 "casper.v1.BlockResponse"
             } else {
                 "casper.v1.LastFinalizedBlockResponse"
@@ -259,92 +249,78 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn grpc_loopback_sends_profile_specific_request_and_reads_exact_deploy_price() {
-        for (profile, name) in [(Profile::Classic, "classic"), (Profile::Uint256, "uint256")] {
-            let app = Router::new().route(
-                "/casper.v1.DeployService/getBlock",
-                post(move |req| async move {
-                    let codec = NodeCodec(
-                        profile
-                            .pool()
-                            .get_message_by_name("casper.BlockQuery")
-                            .unwrap(),
-                    );
-                    tonic::server::Grpc::new(codec)
-                        .unary(GetBlock(profile), req)
-                        .await
-                }),
-            );
-            let (port, server) = serve(app).await;
-            let metrics = std::sync::Arc::new(crate::metrics::Metrics::default());
-            let client = crate::node::NodeClient::new(
-                "127.0.0.1",
-                port,
-                port,
-                name,
-                Duration::from_secs(2),
-                1024 * 1024,
-            )
-            .unwrap()
-            .with_metrics(metrics.clone());
-            let block = client.block_details("test").await.unwrap();
-            assert_eq!(block["blockInfo"]["blockHash"], "test");
-            assert_eq!(block["deploys"][0]["phloPrice"], 123);
-            assert!(
-                metrics.encode().unwrap().lines().any(|line| line
+    async fn grpc_loopback_reads_exact_deploy_price_and_enforces_message_limit() {
+        let (port, server) = sync_mock().await;
+        let metrics = std::sync::Arc::new(crate::metrics::Metrics::default());
+        let client = crate::node::NodeClient::new(
+            "127.0.0.1",
+            port,
+            port,
+            Duration::from_secs(2),
+            1024 * 1024,
+        )
+        .unwrap()
+        .with_metrics(metrics.clone());
+        let block = client.block_details("test").await.unwrap();
+        assert_eq!(block["blockInfo"]["blockHash"], "test");
+        assert_eq!(block["deploys"][0]["phloPrice"], 123);
+        assert!(
+            metrics
+                .encode()
+                .unwrap()
+                .lines()
+                .any(|line| line
                     == "indexer_node_request_duration_seconds_count{request=\"block\"} 1")
-            );
-            let too_large = client.block_details("large").await.unwrap_err();
-            assert!(
-                too_large
-                    .chain()
-                    .filter_map(|e| e.downcast_ref::<Status>())
-                    .any(|s| s.code() == tonic::Code::OutOfRange
-                        || s.code() == tonic::Code::ResourceExhausted)
-            );
-            let larger = crate::node::NodeClient::new(
-                "127.0.0.1",
-                port,
-                port,
-                name,
-                Duration::from_secs(5),
-                6 * 1024 * 1024,
-            )
-            .unwrap();
-            assert_eq!(
-                larger.block_details("large").await.unwrap()["deploys"][0]["term"]
-                    .as_str()
-                    .unwrap()
-                    .len(),
-                5 * 1024 * 1024
-            );
-            server.abort();
-        }
+        );
+        let (header, deploys) = client.finalized_for_sync().await.unwrap();
+        let finalized = deploys.unwrap().into_block(&header).unwrap();
+        assert_eq!(finalized["deploys"][0]["phloPrice"], 123);
+        let too_large = client.block_details("large").await.unwrap_err();
+        assert!(
+            too_large
+                .chain()
+                .filter_map(|e| e.downcast_ref::<Status>())
+                .any(|s| s.code() == tonic::Code::OutOfRange
+                    || s.code() == tonic::Code::ResourceExhausted)
+        );
+        let larger = crate::node::NodeClient::new(
+            "127.0.0.1",
+            port,
+            port,
+            Duration::from_secs(5),
+            6 * 1024 * 1024,
+        )
+        .unwrap();
+        assert_eq!(
+            larger.block_details("large").await.unwrap()["deploys"][0]["term"]
+                .as_str()
+                .unwrap()
+                .len(),
+            5 * 1024 * 1024
+        );
+        server.abort();
     }
 
-    struct Pending(Profile, Option<usize>);
+    struct Pending(Option<usize>);
 
     impl UnaryService<DynamicMessage> for Pending {
         type Response = DynamicMessage;
         type Future = future::Ready<Result<Response<Self::Response>, Status>>;
 
         fn call(&mut self, _: Request<DynamicMessage>) -> Self::Future {
-            let new = |name| DynamicMessage::new(self.0.pool().get_message_by_name(name).unwrap());
-            let mut deploy = new("casper.DeployDataProto");
+            let mut deploy = wire_message("casper.DeployDataProto");
             deploy.set_field_by_name("sig", Value::Bytes(vec![0xab].into()));
             deploy.set_field_by_name("validAfterBlockNumber", Value::I64(120));
-            if self.0 == Profile::Uint256 {
-                deploy.set_field_by_name("phloPrice", Value::Bytes(vec![0; 32].into()));
-            }
-            let mut info = new("casper.PendingDeployInfo");
+            deploy.set_field_by_name("phloPrice", Value::Bytes(vec![0; 32].into()));
+            let mut info = wire_message("casper.PendingDeployInfo");
             info.set_field_by_name("deploy", Value::Message(deploy));
-            let mut payload = new("casper.PendingDeploysResponsePayload");
+            let mut payload = wire_message("casper.PendingDeploysResponsePayload");
             payload.set_field_by_name("deploys", Value::List(vec![Value::Message(info)]));
             payload.set_field_by_name("totalAvailable", Value::U32(1));
-            let mut message = new("casper.v1.PendingDeploysResponse");
+            let mut message = wire_message("casper.v1.PendingDeploysResponse");
             message.set_field_by_name("payload", Value::Message(payload));
             let mut response = Response::new(message);
-            if let Some(size) = self.1 {
+            if let Some(size) = self.0 {
                 let entry = serde_json::json!({"sig":"ab", "observation":{
                     "proposal_height":120, "observed_at_ms":chrono::Utc::now().timestamp_millis()
                 }});
@@ -361,51 +337,47 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn pending_rpc_keeps_the_signed_bound_separate_from_optional_evidence() {
-        for (profile, name) in [(Profile::Classic, "classic"), (Profile::Uint256, "uint256")] {
-            for (size, reason) in [
-                (None, "unknown"),
-                (Some(8192), "height"),
-                (Some(8193), "unknown"),
-            ] {
-                let app = Router::new().route(
-                    "/casper.v1.DeployService/getPendingDeploys",
-                    post(move |req| async move {
-                        let codec = NodeCodec(
-                            profile
-                                .pool()
-                                .get_message_by_name("casper.PendingDeploysQuery")
-                                .unwrap(),
-                        );
-                        tonic::server::Grpc::new(codec)
-                            .unary(Pending(profile, size), req)
-                            .await
-                    }),
-                );
-                let (port, server) = serve(app).await;
-                let client = crate::node::NodeClient::new(
-                    "127.0.0.1",
-                    port,
-                    port,
-                    name,
-                    Duration::from_secs(2),
-                    1024 * 1024,
-                )
-                .unwrap();
-                let result = client.pending_deploys(None, true).await;
-                let poll = crate::pending::merge(&mut [None], vec![result], true);
-                assert_eq!(poll.reachable, 1, "{name} metadata size {size:?}");
-                assert_eq!(poll.total_available, 1);
-                assert_eq!(poll.rows[0]["sig"], "ab");
-                assert_eq!(poll.rows[0]["isRejected"], false);
-                let bound = poll.rows[0]["validAfterBlockNumber"].as_i64();
-                let value =
-                    poll.view
-                        .describe("ab", bound, false, chrono::Utc::now().timestamp_millis());
-                assert_eq!(value["earliest_possible_height"], 121);
-                assert_eq!(value["coverage_complete"], true);
-                assert_eq!(value["defer_reason"], reason);
-                server.abort();
-            }
+        for (size, reason) in [
+            (None, "unknown"),
+            (Some(8192), "height"),
+            (Some(8193), "unknown"),
+        ] {
+            let app = Router::new().route(
+                "/casper.v1.DeployService/getPendingDeploys",
+                post(move |req| async move {
+                    let codec = NodeCodec(
+                        schema::pool()
+                            .get_message_by_name("casper.PendingDeploysQuery")
+                            .unwrap(),
+                    );
+                    tonic::server::Grpc::new(codec)
+                        .unary(Pending(size), req)
+                        .await
+                }),
+            );
+            let (port, server) = serve(app).await;
+            let client = crate::node::NodeClient::new(
+                "127.0.0.1",
+                port,
+                port,
+                Duration::from_secs(2),
+                1024 * 1024,
+            )
+            .unwrap();
+            let result = client.pending_deploys(None, true).await;
+            let poll = crate::pending::merge(&mut [None], vec![result], true);
+            assert_eq!(poll.reachable, 1, "metadata size {size:?}");
+            assert_eq!(poll.total_available, 1);
+            assert_eq!(poll.rows[0]["sig"], "ab");
+            assert_eq!(poll.rows[0]["isRejected"], false);
+            let bound = poll.rows[0]["validAfterBlockNumber"].as_i64();
+            let value =
+                poll.view
+                    .describe("ab", bound, false, chrono::Utc::now().timestamp_millis());
+            assert_eq!(value["earliest_possible_height"], 121);
+            assert_eq!(value["coverage_complete"], true);
+            assert_eq!(value["defer_reason"], reason);
+            server.abort();
         }
     }
 
@@ -431,14 +403,9 @@ pub(super) mod tests {
                     if end > 3 {
                         tokio::time::sleep(Duration::from_millis(20)).await;
                     }
-                    let new = |name| {
-                        DynamicMessage::new(
-                            Profile::Classic.pool().get_message_by_name(name).unwrap(),
-                        )
-                    };
-                    let mut reply = new("casper.v1.BlockInfoResponse");
+                    let mut reply = wire_message("casper.v1.BlockInfoResponse");
                     if end != 3 || height != 2 {
-                        let mut block = new("casper.LightBlockInfo");
+                        let mut block = wire_message("casper.LightBlockInfo");
                         block.set_field_by_name("blockNumber", Value::I64(height));
                         block.set_field_by_name("blockHash", Value::String(format!("h{height}")));
                         reply.set_field_by_name("blockInfo", Value::Message(block));
@@ -455,8 +422,7 @@ pub(super) mod tests {
             "/casper.v1.DeployService/getBlocksByHeights",
             post(|req| async move {
                 let codec = NodeCodec(
-                    Profile::Classic
-                        .pool()
+                    schema::pool()
                         .get_message_by_name("casper.BlocksQueryByHeight")
                         .unwrap(),
                 );
@@ -480,11 +446,8 @@ pub(super) mod tests {
             app = app.route(
                 &format!("/casper.v1.DeployService/{method}"),
                 post(move |req| async move {
-                    let profile = Profile::Classic;
-                    let codec = NodeCodec(profile.pool().get_message_by_name(query).unwrap());
-                    tonic::server::Grpc::new(codec)
-                        .unary(GetBlock(profile), req)
-                        .await
+                    let codec = NodeCodec(schema::pool().get_message_by_name(query).unwrap());
+                    tonic::server::Grpc::new(codec).unary(GetBlock, req).await
                 }),
             );
         }
@@ -498,7 +461,6 @@ pub(super) mod tests {
             "127.0.0.1",
             port,
             port,
-            "classic",
             Duration::from_millis(300),
             1024 * 1024,
         )

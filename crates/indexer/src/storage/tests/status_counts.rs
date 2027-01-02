@@ -23,7 +23,7 @@ async fn run(pool: &PgPool) -> Result<()> {
         let store = Store::new(pool.clone(), 18, 0, metrics.clone());
         let cfg = Config::from_env()?;
         let app = if enabled {
-            let node = NodeClient::new("127.0.0.1", 1, 1, "classic", Duration::from_secs(2), 1024)?;
+            let node = NodeClient::new("127.0.0.1", 1, 1, Duration::from_secs(2), 1024)?;
             api::router(db.clone(), node, metrics.clone(), &cfg, None)?
         } else {
             api::uncached_reads(db.clone(), metrics.clone(), cfg)?
