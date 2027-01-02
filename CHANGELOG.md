@@ -6,6 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.1] - 2027-01-02
+
+### Performance
+
+- [#53](https://github.com/asi-alliance/asi-chain-indexer/pull/53) reduces
+  PostgreSQL temporary writes for small `GET /api/transfers` pages. The query
+  counts matching transfers directly and fetches full rows after pagination.
+  It preserves exact totals, filters and ordering by deployment timestamp
+  and transfer ID. Large offsets can still use temporary files.
+
+Upgrading from v0.3.0 requires no migration or configuration changes.
+
 ## [0.3.0] - 2027-01-01
 
 **Upgrade from v0.2.0.** Stop the writer and replay workers, back up
@@ -188,7 +200,8 @@ at `38e6c716dbe240061a214a4497c4bb9ca9f306a2`.
 - Hasura v2.51.4 with numeric stringification enabled; metadata remains in
   `asi-chain-indexer`.
 
-[Unreleased]: https://github.com/asi-alliance/asi-chain-indexer/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/asi-alliance/asi-chain-indexer/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/asi-alliance/asi-chain-indexer/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/asi-alliance/asi-chain-indexer/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/asi-alliance/asi-chain-indexer/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/asi-alliance/asi-chain-indexer/releases/tag/v0.1.0
