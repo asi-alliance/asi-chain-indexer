@@ -1,8 +1,13 @@
 # Configuration reference
 
-All settings are read from the environment at process start. Values are validated
-before the writer touches the database; an invalid value stops the process with a
-message that names the setting.
+The tables give the defaults for the binary unless a service is named.
+Set variables in the process environment and restart the service after changes.
+The binary does not load `.env` itself.
+
+[Docker Compose](../docker-compose.yml) uses `.env` for substitution. Only
+variables listed in a service's `environment` reach that container. For other
+settings, such as `READ_CACHE_ENABLED` or `DATABASE_POOL_TIMEOUT`, add them to
+the service in a Compose override. Recreate the service to apply changes.
 
 Durations are in seconds and accept fractional values unless noted otherwise.
 Booleans accept `true`, `false`, `1`, `0`, `yes`, `no`, `on` and `off`
@@ -12,19 +17,20 @@ Booleans accept `true`, `false`, `1`, `0`, `yes`, `no`, `on` and `off`
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `NODE_HOST` | `localhost` | Observer host name or address |
-| `GRPC_PORT` | `40452` | Observer gRPC port used for blocks and deployments |
-| `HTTP_PORT` | `40453` | Observer HTTP port used for validators, replay reports and status |
-| `NODE_PROTOCOL_PROFILE` | `uint256` | Wire profile: `uint256` or `classic`. Must match the observer |
-| `NODE_TIMEOUT` | `30` | Per-request timeout |
-| `GRPC_MAX_RECEIVE_MESSAGE_BYTES` | `67108864` | gRPC message limit (64 MiB) |
+| `NODE_HOST` | `localhost` | Observer host name or address. Compose defaults to `host.docker.internal` when unset |
+| `GRPC_PORT` | `40452` | Observer gRPC port for status, blocks, deployments and finality |
+| `HTTP_PORT` | `40453` | Observer HTTP port for replay reports, availability, balances, validators and epochs |
+| `NODE_PROTOCOL_PROFILE` | `uint256` | [Wire profile](../protos/README.md) matching the observer, either `uint256` or `classic` |
+| `NODE_TIMEOUT` | `30` | Observer request timeout (minimum 0.001). `isFinalized`, availability and balance probes use at most 5 seconds |
+| `GRPC_MAX_RECEIVE_MESSAGE_BYTES` | `67108864` | gRPC message limit (64 MiB). Range 1–2147483647 bytes |
 | `TRACE_MAX_RESPONSE_BYTES` | `67108864` | HTTP replay body limit per report (64 MiB). Range 1–2147483647 bytes |
-| `NATIVE_TOKEN_DECIMALS` | `18` | Native amount precision. Checked against the observer at startup; use `8` for a legacy chain |
-| `DELAY_BEFORE_NODE` | `0.02` | Seconds to wait before fetching block details. If the writer reuses a body and needs a synchronous trace, it waits once before the trace instead. |
+| `NATIVE_TOKEN_DECIMALS` | `18` | Native amount precision (0–77), checked against the observer at startup |
+| `DELAY_BEFORE_NODE` | `0.02` | Nonnegative delay before fetching block details. If the writer reuses a body and needs a synchronous trace, it waits once before the trace instead. |
 
-The binary compiles both protobuf closures into the image. The profile is a
-runtime choice, but the configured native precision must agree with the observer
-or startup fails.
+Select the wire profile and token precision independently. When the observer's
+gRPC `status` includes a nonempty `nativeTokenName` or `nativeTokenSymbol`, the
+Indexer checks `nativeTokenDecimals`. When both are empty, it assumes 8 decimals.
+A mismatch with `NATIVE_TOKEN_DECIMALS` stops startup.
 
 ### Replay limits and timings
 
@@ -72,18 +78,18 @@ invalid reports.
 | Variable | Default | Description |
 | --- | --- | --- |
 | `DATABASE_URL` | `postgresql://indexer:indexer_pass@localhost:5432/asichain` | PostgreSQL connection string. A `postgresql+asyncpg://` prefix is accepted and normalized |
-| `DATABASE_POOL_SIZE` | `20` | Writer connection pool size |
-| `DATABASE_POOL_TIMEOUT` | `10` | Connection acquisition timeout |
-| `MIGRATION_STATEMENT_TIMEOUT_SECONDS` | `300` | Statement timeout for `migrate` commands only (1–86400) |
+| `DATABASE_POOL_SIZE` | `20` | Maximum pooled connections (minimum 1). The writer lock uses an additional session |
+| `DATABASE_POOL_TIMEOUT` | `10` | Connection acquisition timeout (minimum 0.01) |
+| `MIGRATION_STATEMENT_TIMEOUT_SECONDS` | `300` | Statement timeout for all `migrate` commands (1–86400 whole seconds) |
 
-Startup requires the schema baseline plus every forward migration released with
-the binary. The writer never migrates; use
-[`migrate`](../README.md#operations) before starting it. See
-[migrations](../migrations/README.md).
+Compose connects to `postgres:5432` on its internal network. Keep `DATABASE_URL`
+consistent with `POSTGRES_USER`, `POSTGRES_PASSWORD` and `POSTGRES_DB`. Changing
+`POSTGRES_PORT` changes the published host port only.
 
-Migration commands (`migrate status|upgrade|baseline`) require an explicit
-`DATABASE_URL`, use the session advisory lock `(14852,704)` and read
-`MIGRATION_STATEMENT_TIMEOUT_SECONDS` (default `300`, range 1–86400).
+Apply the [embedded migrations](../migrations/README.md#commands) before
+starting the writer. The migration commands require an explicit `DATABASE_URL`
+and use the session advisory lock `(14852,704)`. The writer validates its
+schema at startup and leaves migrations to the separate command.
 
 The writer takes a PostgreSQL session advisory lock (`14852,703`). A second
 writer on the same database is rejected, including one started for
@@ -113,48 +119,52 @@ Verify `SHOW statement_timeout` through the Hasura source, since a separate
 
 ## Network metrics rollup
 
-These variables configure the `metrics-cron` service. They are not read by the
-writer process.
+These settings apply to the `metrics-cron` service. Use whole numbers for the
+rollup intervals.
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `LOOKBACK_HOURS` | `720` | History covered by `network_metrics_buckets` (30 days) |
-| `BUCKET_SECONDS` | `300` | Bucket width |
-| `TPS_LOOKBACK_HOURS` | `720` | History covered by the per-second peak-TPS rollup |
-| `TPS_REBUILD_MINUTES` | `10` | Tail rebuilt on every peak-TPS refresh |
+| `LOOKBACK_HOURS` | `720` | History covered by `network_metrics_buckets` (0–87600 hours) |
+| `BUCKET_SECONDS` | `300` | Bucket width (60–86400 seconds) |
+| `TPS_LOOKBACK_HOURS` | `720` | History covered by the per-second peak-TPS rollup (0–87600 hours) |
+| `TPS_REBUILD_MINUTES` | `10` | Tail rebuilt on every peak-TPS refresh (1–1440 minutes) |
 | `STATEMENT_TIMEOUT_MS` | `120000` | Per-statement timeout for the refresh script |
 
 The script also accepts `PGCONNECT_TIMEOUT` (default `5`) and runs once at
 container start before `crond` schedules it every three minutes. The bucket
 refresh recomputes the configured lookback window on every run, aligned to the
-existing 300-second bucket grid, so late rows in older buckets and the live tail
-are counted; existing historical buckets can be rebuilt from raw tables with
-`scripts/rebuild-network-metrics-buckets.sh` (dry run by default; see
-[migrations](../migrations/README.md#rebuilding-existing-buckets)).
+existing bucket grid. Each run also refreshes peak TPS and the four
+[Explorer transaction counts](../migrations/README.md#transaction-tab-totals).
+For older data, [rebuild existing buckets](../migrations/README.md#rebuilding-existing-buckets)
+from raw tables.
 
 ## Sync and recovery
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `START_FROM_BLOCK` | `0` | First height to index on a fresh database, or `--start-from` on the command line |
-| `SYNC_INTERVAL` | `5` | Idle and retry pause in seconds, also used between groups of catch-up pages |
+| `START_FROM_BLOCK` | `0` | First height on a fresh database (minimum 0). `--start-from HEIGHT` overrides the setting. Restarts resume from the stored cursor |
+| `SYNC_INTERVAL` | `5` | Idle and retry pause, also used between groups of catch-up pages (minimum 0.001) |
 | `SYNC_CATCH_UP_PAGES` | `4` | Maximum consecutive pages before a full pause (1–16). Set to 1 to wait after every page. |
-| `BATCH_SIZE` | `100` | Heights requested per cycle (the Compose file uses `50`) |
-| `BLOCK_PREFETCH` | `2` | Bounded block prefetch window (maximum 16) |
-| `ANCESTOR_RECOVERY_STEPS` | `64` | Maximum ancestors walked by a single recovery pass |
-| `FINALITY_RECENT_HEIGHTS` | `64` | Recent window for the finality sweep |
+| `BATCH_SIZE` | `100` | Heights requested per cycle (minimum 1). Compose defaults to `50` |
+| `BLOCK_PREFETCH` | `2` | Extra concurrent block reads (0–16). The read window is `BLOCK_PREFETCH + 1` |
+| `ANCESTOR_RECOVERY_STEPS` | `64` | Maximum ancestors walked by a single recovery pass (minimum 1) |
+| `FINALITY_RECENT_HEIGHTS` | `64` | Recent window for the finality sweep (minimum 1) |
 | `TRUST_EMPTY_BLOCK_SUMMARIES` | `false` | Accept [complete empty summaries](#empty-block-summaries) only from a verified observer |
-| `MAINTENANCE_INTERVAL` | `60` | Validator, epoch and consensus refresh cadence while the cursor is idle |
-| `ENABLE_ASI_TRANSFER_EXTRACTION` | `true` | Derive confirmed native transfers from replay reports. When `false`, store source-derived `unverified` transfers from standard client terms without replay requests. Startup is refused while the upstream `native_transfer_backfill_required` marker is set |
+| `MAINTENANCE_INTERVAL` | `60` | Validator, epoch and consensus refresh cadence while the cursor is idle (minimum 1 second) |
+| `ENABLE_ASI_TRANSFER_EXTRACTION` | `true` | Derive confirmed native transfers from replay reports. When `false`, store [unverified requests](../README.md#unverified-transfers) from standard client terms without replay requests |
 | `TRANSFER_REPLAY_WORKERS` | `0` | Synchronous by default. Set 1–8 to schedule durable replay independently of block prefetch. Requires native extraction. |
 | `TRANSFER_REPLAY_BUDGET_BYTES` | `134217728` | Total retained response bytes divided equally among workers. At least one byte per worker, at most 2147483647 bytes. |
 | `TRANSFER_REPLAY_ATTEMPTS` | `5` | Maximum attempts per hash, including the first (1–100). |
 | `PENDING_DEPLOYS_NODES` | empty | Validator gRPC endpoints (`host:port`, comma-separated) whose deploy buffers form the pending view. Empty disables the poll |
 | `PENDING_DEPLOYS_DIAGNOSTICS` | `false` | Enable [pending height diagnostics](#pending-height-diagnostics) when pending nodes are configured |
-| `PENDING_DEPLOYS_INTERVAL` | `1` | Pending poll interval (maximum 10 when nodes are configured) |
-| `PENDING_DEPLOYS_TIMEOUT` | `0.5` | Pending poll request timeout; must not exceed the interval |
+| `PENDING_DEPLOYS_INTERVAL` | `1` | Poll interval (0.2–60 seconds, maximum 10 when nodes are configured) |
+| `PENDING_DEPLOYS_TIMEOUT` | `0.5` | Poll request timeout (0.001–30 seconds). Must fit the interval when nodes are configured |
 | `RETENTION_ALERT_BLOCKS` | `50` | Alert when the cursor comes this close to the observer retention floor |
 | `FAULT_TOLERANCE_THRESHOLD` | `0.67` | Consensus participation threshold for network statistics |
+
+With extraction enabled, the writer refuses to start while `indexer_state`
+contains `native_transfer_backfill_required=1`. Follow the
+[transfer repair procedure](#durable-transfer-replay) before restarting.
 
 ### Catch-up pacing
 
@@ -217,9 +227,9 @@ their normal handling.
 
 ## Durable transfer replay
 
-Apply the [forward migration](../migrations/README.md) before starting the new
-binary, even when keeping the default synchronous mode. To try the queue,
-start with one worker per Indexer and measure the observer's spare capacity.
+Apply the [forward migrations](../migrations/README.md#existing-database)
+before starting the new binary, even with synchronous replay. To try the
+queue, start with one worker and measure the observer's spare capacity.
 The [mixed workload](performance.md#durable-transfer-replay) also tests four workers.
 
 Each non-genesis block transaction includes a job keyed by block hash. Jobs
@@ -272,21 +282,28 @@ mode, disabling extraction, running `backfill-transfer-intents` or running
 `reindex-transfers`. The latter two commands also require a stopped writer.
 Use `reindex-transfers` with an observer that serves the required reports to
 verify previously indexed blocks. Repair preserves known missing history.
-If repair changes transfers outside the scheduled metrics lookback, run the
-[historical bucket rebuild](../migrations/README.md) for the repaired interval
+If repair changes transfers outside the scheduled metrics lookback,
+[rebuild the affected buckets](../migrations/README.md#rebuilding-existing-buckets)
 before relying on aggregated counts.
 
 ## HTTP API, metrics and cache
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `MONITORING_PORT` | `9090` | HTTP API and metrics listener |
-| `ENABLE_HEALTH_CHECK` | `true` | Serve `/health`, `/ready`, `/readiness`, `/status` and read endpoints |
-| `ENABLE_METRICS` | `true` | Serve `/metrics` and `/api/stats/network` |
+| `MONITORING_PORT` | `9090` | HTTP API and metrics listener on `0.0.0.0` |
+| `ENABLE_HEALTH_CHECK` | `true` | Start the shared HTTP listener even when `ENABLE_METRICS=false` |
+| `ENABLE_METRICS` | `true` | Start the shared HTTP listener even when `ENABLE_HEALTH_CHECK=false` |
 | `READ_CACHE_ENABLED` | `true` | Cache `/status` counts and transfer pages between blocks. Concurrent status requests share a count query until invalidation. Each request still reads the current cursor and replay coverage. |
-| `READ_CACHE_MAX_ENTRIES` | `256` | Read cache capacity |
-| `LOG_LEVEL` | `INFO` | Log level for the crate target |
-| `LOG_FORMAT` | `json` | `json` or plain text |
+| `READ_CACHE_MAX_ENTRIES` | `256` | Read cache capacity (minimum 1 even when caching is disabled) |
+| `LOG_LEVEL` | `info` | Log level for the crate target |
+| `RUST_LOG` | unset | A valid tracing filter overrides `LOG_LEVEL` |
+| `LOG_FORMAT` | `json` | `json` selects JSON. Other values select plain text |
+
+Either flag enables the full [HTTP API](../README.md#http-api), including
+`/metrics` and the health routes. Set both flags to `false` to disable the
+listener. In that case `--healthcheck` succeeds without making a request.
+Otherwise it probes `/health` on loopback with a three-second timeout. Use
+`/ready` to check database and observer availability.
 
 ### Pending height diagnostics
 
@@ -366,20 +383,20 @@ Alerts are delivered to a Mattermost incoming webhook and throttled per kind.
 | Variable | Default | Description |
 | --- | --- | --- |
 | `ALERTS_ENABLED` | `false` | Enable alert delivery |
-| `MATTERMOST_WEBHOOK_URL` | empty | Incoming webhook URL |
+| `MATTERMOST_WEBHOOK_URL` | empty | HTTP(S) incoming webhook URL, required when alerts are enabled |
 | `MATTERMOST_CHANNEL` | empty | Optional channel override |
 | `MATTERMOST_USERNAME` | `asi-indexer` | Webhook display name |
 | `ALERT_ENVIRONMENT` | `unknown` | Label included in alert text |
-| `ALERT_THROTTLE_SEC` | `3600` | Minimum interval between identical alerts |
-| `ALERT_TIMEOUT_SEC` | `5` | Webhook request timeout |
+| `ALERT_THROTTLE_SEC` | `3600` | Minimum interval per alert kind in whole seconds (minimum 0) |
+| `ALERT_TIMEOUT_SEC` | `5` | Webhook request timeout in whole seconds (minimum 1) |
 | `ALERT_MAX_TEXT_LEN` | `300` | Maximum alert text length (minimum 20) |
-| `ALERT_STORE_TIMEOUT_SEC` | `1.0` | Timeout for the alert-state database write |
-| `SYNC_STALL_THRESHOLD` | `3` | Consecutive failed sync cycles before `sync_stalled` |
-| `NODE_UNREACHABLE_CYCLES` | `3` | Failed observer observations before `node_unreachable` |
-| `CURSOR_STUCK_CYCLES` | `3` | Cycles without cursor movement while behind the tip |
+| `ALERT_STORE_TIMEOUT_SEC` | `1.0` | Positive timeout for the alert-state database write |
+| `SYNC_STALL_THRESHOLD` | `3` | Consecutive failed sync cycles before `sync_stalled` (minimum 1) |
+| `NODE_UNREACHABLE_CYCLES` | `3` | Failed observer observations before `node_unreachable` (minimum 1) |
+| `CURSOR_STUCK_CYCLES` | `3` | Cycles without cursor movement while behind the tip (minimum 1) |
 | `LAG_ALERT_BLOCKS` | `500` | Lag considered unhealthy |
 | `LAG_ALERT_CYCLES` | `60` | Lag samples retained for the trend test (minimum 2) |
-| `LAG_RECOVERY_RATIO` | `0.9` | Recovery ratio required to suppress `sync_falling_behind` |
+| `LAG_RECOVERY_RATIO` | `0.9` | Recovery ratio required to suppress `sync_falling_behind` (greater than 0 and at most 1) |
 
 ## Tests only
 

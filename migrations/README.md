@@ -1,8 +1,9 @@
 # Database schema and migrations
 
-This directory is the canonical home of the ASI Chain Indexer schema. It ships
-one baseline and forward-only revisions applied by the `asi-chain-indexer
-migrate` command.
+The Indexer owns its PostgreSQL schema. The `asi-chain-indexer migrate` command
+applies one baseline and forward-only revisions. Versions 0.3.0 and 0.3.1 both
+use revision `20270101210036`. Follow the [fresh database](#fresh-database)
+or [existing database](#existing-database) procedure for your installation.
 
 ## Files
 
@@ -37,8 +38,9 @@ file instead.
 
 ## How the runner works
 
-The binary embeds every file at build time and applies it with the sqlx
-migrator. There are no migration files to mount at runtime.
+The binary embeds the SQL files registered in
+[`migrate.rs`](../crates/indexer/src/migrate.rs) at build time and applies
+them with the sqlx migrator. No migration files need mounting at runtime.
 
 - Applied versions are recorded in `public._sqlx_migrations`.
 - Every file has a SHA-384 checksum. Editing an applied file makes `upgrade`
@@ -55,17 +57,13 @@ The writer validates the objects it uses at startup but never applies migrations
 
 ## Commands
 
-```sh
-asi-chain-indexer migrate status
-asi-chain-indexer migrate upgrade
-asi-chain-indexer migrate baseline
-```
+Set `DATABASE_URL` explicitly. Choose the command for the database state.
 
 | Command | Behavior |
 | --- | --- |
-| `status` | Prints the current version, pending versions, applied versions missing from the binary, modified applied files and dirty rows. |
-| `upgrade` | Applies pending migrations atomically. Refuses a non-empty database without migration history and tells the operator to baseline it. |
-| `baseline` | Verifies that the database matches the baseline catalog exactly, then records the baseline version without replaying SQL. Refuses an already tracked database or any mismatch. |
+| `asi-chain-indexer migrate status` | Reports the current and pending versions. Inspect the output for `missing`, `modified` or `dirty` versions even if the command exits successfully. |
+| `asi-chain-indexer migrate upgrade` | Applies each pending revision in its own transaction. Refuses an existing Indexer schema without migration history. |
+| `asi-chain-indexer migrate baseline` | Verifies the baseline catalog and records that version without replaying SQL. Refuses any mismatch or existing migration records. |
 
 ## Fresh database
 
@@ -83,51 +81,50 @@ DATABASE_URL=postgresql://indexer:indexer_pass@localhost:5432/asichain \
   asi-chain-indexer migrate upgrade
 ```
 
-PostgreSQL itself is no longer initialized from `docker-entrypoint-initdb.d`. The
-migration must own the version record, so a raw SQL mount would leave an untracked
-schema.
+Avoid mounting raw SQL in `docker-entrypoint-initdb.d`. The migrator needs
+to record the version and checksum for each applied revision.
 
 ## Existing database
 
-### Already managed by the Rust Indexer
+### Tracked database
 
-Back up PostgreSQL and verify a restore before the upgrade. Stop all writers
-and replay workers. Use the new binary to run `asi-chain-indexer migrate status`
-and check that applied versions have no missing or modified files. Run
-`asi-chain-indexer migrate upgrade`, then repeat `migrate status`. Expect
-`current: 20270101210036` and `pending: none`. Run the
-[deployment count check](#block-deployment-counts) and restart the new writer.
+Stop all writers and replay workers before applying migrations. Back up
+PostgreSQL and verify a restore. Use the new binary to run
+`asi-chain-indexer migrate status`. Resolve missing, modified or dirty versions
+before proceeding. Run `asi-chain-indexer migrate upgrade`, then repeat
+`migrate status`. Expect `current: 20270101210036` and `pending: none`. Run
+the [deployment count check](#block-deployment-counts) before restarting the writer.
 
 Each revision commits separately. If one fails, leave writers stopped,
 resolve the cause and retry the upgrade. Rollback requires the previous
 binary and its matching database backup. Do not baseline a tracked database.
 
-### Adopting a legacy database
+### Untracked database at the baseline
 
-A database that already has the historical 000–009 schema (including one managed
-by the Python Indexer's Alembic commands) is at the baseline level. To transfer
-ownership of future migrations to the Rust runner:
+An untracked database reports `current: unversioned` even if it already has
+tables. Only the exact schema produced by revisions 000–009 qualifies for
+`migrate baseline`. For an empty database use [`migrate upgrade`](#fresh-database).
 
-1. Back up the database and stop every writer, including the Python service.
-2. Run `asi-chain-indexer migrate baseline`. It compares the whole public catalog
-   with the embedded baseline profile. A mismatch lists the affected objects and
-   records nothing.
-3. Run `asi-chain-indexer migrate upgrade`. This applies the
-   [traversal limits](#block-traversal), [alias indexes](#transfer-alias-indexes),
-   [deployment count triggers](#block-deployment-counts) and
-   [ready replay index](#ready-replay-index) in order.
+1. Stop all writers, replay workers and other migration tools. Back up
+   PostgreSQL and verify a restore.
+2. Run `asi-chain-indexer migrate baseline`. It compares the public catalog
+   with the [embedded baseline](../crates/indexer/fixtures/schema-baseline.json).
+   On a mismatch it lists up to eight affected objects and records nothing.
+   Stop and reconcile the schema with its owning tool. Later revisions from
+   another tool cannot be adopted this way.
+3. After the runner records `20261212000000`, run
+   `asi-chain-indexer migrate upgrade` to apply all forward revisions. Allow
+   time for the [deployment count repair](#block-deployment-counts),
+   [transfer call scan](#transfer-alias-indexes) and
+   [replay queue lock](#ready-replay-index).
 4. Run `asi-chain-indexer migrate status` and confirm `current: 20270101210036`
-   with no pending versions.
-5. Start the Rust writer. The existing `alembic_version` table may stay; it is
-   ignored by the catalog comparison and never modified.
+   and `pending: none` with no missing, modified or dirty versions. Check
+   deployment counts before starting the new writer.
 
-Use one migration tool per database. After baselining, use the Rust migrator.
-Never run the Python Alembic `upgrade` and the Rust `upgrade` concurrently, and
-never run a bare `alembic stamp` on a database that the Rust runner tracks.
-
-`baseline` accepts only the exact baseline schema. It cannot adopt a database
-that already contains later revisions from another tool; those databases must be
-recreated or upgraded by their owning tool first.
+Use only the Indexer migrator from then on. Never run another migrator
+concurrently or stamp a version manually. An existing `alembic_version` table
+can stay in place. The catalog comparison ignores it and the runner leaves it
+unchanged.
 
 ## Block traversal
 
@@ -219,10 +216,10 @@ chunk is a separate statement. This revision blocks deployment writes during
 the change and needs no second scan of existing assignments.
 
 Upgrade the writer and schema together. Writers that expect the row trigger
-from revision `20261230160800` reject the new triggers at startup. The v0.3.0
-writer requires the statement triggers from revision `20270101210035`. For a
-rollback, restore the pre-upgrade backup with the matching writer. API and
-Hasura consumers keep the same `deployment_count` semantics.
+from revision `20261230160800` reject the new triggers at startup. Versions
+0.3.0 and 0.3.1 require the statement triggers from revision `20270101210035`.
+For a rollback, restore the pre-upgrade backup with the matching writer.
+API and Hasura consumers keep the same `deployment_count` semantics.
 
 Confirm `migrate status` reports no pending migrations and the check returns
 no rows in the selected range before restarting the writer. If the migration
@@ -348,25 +345,21 @@ drift again.
 2. Keep it forward-only and transaction-safe. Do not add `BEGIN` or `COMMIT`;
    sqlx wraps the file. Schema-qualify objects (`public.blocks`) and preserve
    exact monetary types.
-3. Update the startup validation in
+3. Register the revision in [`migrator()`](../crates/indexer/src/migrate.rs)
+   in version order and update the expected `current` version in
+   [CI](../.github/workflows/ci.yml).
+4. Update the startup validation in
    [`crates/indexer/src/schema.rs`](../crates/indexer/src/schema.rs) if the writer
    depends on new objects.
-4. Add or extend tests for an empty database and for an upgrade of the previous
+5. Add or extend tests for an empty database and for an upgrade of the previous
    version with representative data.
-5. Run `cargo test --release --locked -- --ignored` against a disposable
-   PostgreSQL before publishing.
+6. Run the [PostgreSQL checks](../CONTRIBUTING.md#before-opening-a-pull-request)
+   against a disposable instance before publishing.
 
 New revisions do not change `fixtures/schema-baseline.json`; it describes the
 baseline, not the current head. `baseline` remains available only for databases
 at the baseline level.
 
-## Historical context
-
-Revisions 000–009 and their Alembic wrapper remain in
-[asi-alliance/asi-chain-indexer-python](https://github.com/asi-alliance/asi-chain-indexer-python/tree/38e6c716dbe240061a214a4497c4bb9ca9f306a2/migrations)
-for the Python service. This repository no longer mirrors that chain. The
-baseline is the migration boundary; all future schema changes are reviewed and
-released here.
-
-Hasura metadata (tracked tables, relationships, permissions) is maintained in
-`asi-chain-indexer` and is outside this migration chain.
+Hasura metadata is separate from SQL migrations. Update
+[`scripts/full-init-hasura.sh`](../scripts/full-init-hasura.sh) when changes
+affect tracked tables, relationships or permissions.

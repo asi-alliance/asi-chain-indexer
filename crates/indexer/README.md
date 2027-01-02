@@ -8,7 +8,8 @@ start, API and operations. This file covers crate-level details.
 
 ## Build
 
-From the repository root:
+Use the [workspace toolchain](../../rust-toolchain.toml) and run these commands
+from the repository root.
 
 ```sh
 cargo build --release --locked --package asi-chain-indexer
@@ -16,21 +17,28 @@ cargo test --release --locked --package asi-chain-indexer
 target/release/asi-chain-indexer --help
 ```
 
-`build.rs` compiles `protos/` and `protos/uint256/` into descriptor sets with
-`protoc`. Both wire profiles are embedded; `NODE_PROTOCOL_PROFILE` selects one at
-runtime.
+[`build.rs`](build.rs) runs `protoc` separately for the two
+[wire profiles](../../protos/README.md). Each descriptor set includes
+`DeployServiceV1.proto` and its imports. Set `PROTOC` to the compiler path or
+`PROTOC_INCLUDE` to an extra include directory if needed. Rebuild the binary
+after changing the definitions. At runtime, `NODE_PROTOCOL_PROFILE` selects
+`uint256` (default) or `classic`. Configure
+[token precision](../../docs/configuration.md#observer-and-protocol) separately.
 
 ## Module map
 
 | Module | Responsibility |
 | --- | --- |
+| `main`, `cli`, `config` | Command dispatch, settings, writer lock and service startup |
 | `sync` | Height traversal, prefetch, cursor advancement, restart, ancestor recovery |
 | `node` | gRPC/HTTP observer client, protocol profiles, native precision check |
 | `trace` | Replay report decoding and native transfer correlation |
+| `replay` | Durable transfer workers, retry scheduling, requeue and coverage reporting |
 | `storage` | Ordered transactions, lifecycle ledgers, finality, repair, genesis |
 | `schema` | Startup validation and the structural catalog used by `migrate baseline` |
-| `migrate` | Embedded sqlx migrations: status, upgrade and baseline |
+| `migrate` | Embedded sqlx revisions and the `status`, `upgrade` and `baseline` commands |
 | `tasks` | Finality sweeps, validator/epoch/consensus maintenance, pending poll |
+| `pending` | Merging validator snapshots and pending deploy height diagnostics |
 | `api` | Read endpoints, readiness, status, Prometheus exposition |
 | `alerts` | Throttled Mattermost delivery and alert state |
 | `coverage` | Pruned and degraded block accounting |
@@ -38,44 +46,45 @@ runtime.
 
 ## Migrations
 
-The crate embeds `../../migrations` at build time and applies it with the sqlx
-migrator. The binary is the only migration artifact; the runtime image does not
-copy SQL files.
+[`src/migrate.rs`](src/migrate.rs) lists the SQL files embedded in the binary.
+The writer validates its schema at startup. To initialize a fresh database,
+run the migrator separately with an explicit `DATABASE_URL`.
 
 ```sh
 DATABASE_URL=postgresql://indexer:indexer_pass@localhost:5432/asichain \
   target/release/asi-chain-indexer migrate upgrade
 ```
 
-`migrate status` reports the current version, pending revisions, applied
-revisions missing from the binary, modified applied files and dirty rows.
-`migrate baseline` verifies the full public catalog against
-`fixtures/schema-baseline.json` and records the baseline on an existing database
-without replaying SQL. See [migrations/README.md](../../migrations/README.md).
+For an [existing database](../../migrations/README.md#existing-database), check
+`migrate status` before an upgrade. Use `migrate baseline` only for an untracked
+schema that matches [the baseline catalog](fixtures/schema-baseline.json).
+It records that revision without replaying SQL. Apply the remaining revisions
+with `migrate upgrade`.
 
 ## Tests
 
-Unit and wire-profile tests run without external services. The PostgreSQL
-transaction test and the migration tests create disposable databases, apply the
-embedded baseline, and exercise transactional DAG commits and the migration
-commands:
+Unit and wire-profile tests run without external services. The ignored
+PostgreSQL tests create disposable databases for transactional DAG commits,
+replay, migrations and upgrades. Use a loopback address or Unix socket and a
+local role with `CREATEDB`.
 
 ```sh
 INDEXER_STORAGE_TEST_ADMIN_URL=postgres://postgres@127.0.0.1:5432/postgres \
   cargo test --release --locked -- --ignored
 ```
 
-The admin URL must point at a loopback address or Unix socket and the role must
-have `CREATEDB`.
+The [performance guide](../../docs/performance.md) lists the separate opt-in
+benchmarks and their prerequisites.
 
 ## Container
 
-The image builds from the repository root so it can copy the workspace manifest,
-`protos/` and the crate:
+Use the repository root as the [Dockerfile](Dockerfile) build context so the
+builder can read the workspace manifest, lockfile, protocols, migrations and
+crate files.
 
 ```sh
 docker build -f crates/indexer/Dockerfile -t asi-chain-indexer-rust:local .
 ```
 
-The runtime stage contains only the compiled binary and runs as UID/GID 65532.
-Its health check calls `asi-chain-indexer --healthcheck`.
+The Debian runtime image copies only the compiled binary from the builder and
+runs as UID/GID 65532. Its health check calls `asi-chain-indexer --healthcheck`.

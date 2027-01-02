@@ -6,46 +6,59 @@ focused, describe the behavior it changes, and include the commands you ran.
 
 ## Before opening a pull request
 
+Use the [pinned Rust toolchain](rust-toolchain.toml), `protoc` and the standard
+protobuf includes. Run the same workspace checks as [CI](.github/workflows/ci.yml)
+from the repository root.
+
 ```sh
-cargo fmt -- --check
-cargo clippy --locked --release --all-targets -- -D warnings
-cargo test --locked --release
+cargo fmt --all -- --check
+cargo clippy --locked --release --workspace --all-targets -- -D warnings
+cargo test --locked --release --workspace
 ```
 
-For storage, lifecycle, protocol or schema changes, also run the PostgreSQL
-transaction and migration tests:
+For storage, lifecycle, protocol or schema changes, also run the transaction
+and migration tests. CI uses PostgreSQL 18.6. Use a local test instance with a
+role that has `CREATEDB`. The tests create and drop disposable databases.
+Keep them separate from retained data.
 
 ```sh
 INDEXER_STORAGE_TEST_ADMIN_URL=postgres://postgres@127.0.0.1:5432/postgres \
-  cargo test --locked --release -- --ignored
+  cargo test --locked --release --workspace -- --ignored
 ```
 
-The admin URL must be a local role with `CREATEDB`. Tests create and drop
-disposable databases; never point them at retained data.
+To replay an existing storage fixture, set
+`INDEXER_STORAGE_REFERENCE_FIXTURE` to the path of a JSON file for
+`storage::tests::postgres_atomicity_and_dag`. The test checks block outcomes
+and stored rows against the fixture. Unset the variable for the regular DAG
+and atomicity checks.
 
 ## Data and protocol invariants
 
 - Monetary values stay exact. Raw amounts are `uint256`-bounded and stored as
-  `NUMERIC`; never introduce floats, implicit rounding or lossy JSON numbers.
+  `NUMERIC`. Never introduce floats, implicit rounding or lossy JSON numbers.
+- Keep both [wire profiles](protos/README.md) independently decodable. When
+  changing a definition, check field numbers and wire types, record its source
+  and exercise both profiles.
 - Keep per-row token precision and historical values unchanged across writes and
   repairs.
 - Identify blocks by hash, keep every ordered DAG parent edge, and allow multiple
   siblings per height.
 - Pending, inclusion, execution and finality are separate states.
-- Native transfers come from validated, phase-marked execution reports. Missing
-  or incompatible reports must not become successful zero-transfer results.
+- Confirm native transfers only from validated, phase-marked execution reports.
+  A missing or incompatible report cannot establish a zero-transfer result.
+  Store source-derived transfer requests as [unverified](README.md#unverified-transfers).
 - Node access stays read-only. Do not add signing, funding, transfers, proposal
   calls or state deletion.
-- Preserve the schema contract in `migrations/`. This repository is the canonical
-  home of the schema: add a new forward-only revision, never edit an applied file
-  or the baseline, and update the startup validation when the writer depends on a
-  new object.
+- Add and register a [forward migration](migrations/README.md#forward-changes)
+  for schema changes. Keep the baseline and applied revisions intact. Update
+  startup validation when the writer depends on a new object.
 
 ## Documentation
 
-Update the README, `docs/configuration.md` or `migrations/README.md` when a change
-affects operators. Check links and claims against the code and configuration
-rather than another branch.
+For changes that affect operators, update the [README](README.md),
+[configuration reference](docs/configuration.md) or
+[migration guide](migrations/README.md) as appropriate. Check links and claims
+against the code and configuration on your branch.
 
 ## License
 

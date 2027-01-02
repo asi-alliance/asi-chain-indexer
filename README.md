@@ -10,21 +10,24 @@ A standalone Indexer for ASI Chain observers. One binary reads blocks, deploys
 and execution reports over gRPC and HTTP, commits them to the ASI Chain Indexer
 PostgreSQL schema in order, and serves the read API and Prometheus metrics.
 
-## Why this service
+## Replay benchmark
 
-On a deterministic backlog of **1,000 deployments carrying 50,000 successful
-transfers**, the Rust writer reached the committed cursor in **28.7 s** while the
-Python reference took **217.1 s** — **7.6× faster**, with **87% less peak memory**
-and **97% less process CPU time**.
+Two clients repeatedly read `GET /api/blocks?limit=5` while the Indexer
+processed a burst of 576 blocks, 544 deploys and 288 successful transfers.
+The table shows the median of three runs per mode, including the median
+of each run's HTTP p95.
 
-| Workload and service | Catch-up | Deploys/s | Transfers/s | Peak PSS |
+| Replay mode | Block read p95 | Time to block cursor | Time to complete transfers | Transfers/s |
 | --- | ---: | ---: | ---: | ---: |
-| 1,000 × 50 — Python | 217.09 s | 4.6 | 230 | 381.9 MiB |
-| 1,000 × 50 — Rust | **28.69 s** | **34.9** | **1,743** | **49.8 MiB** |
+| Synchronous (default) | 0.82 ms | 7.98 s | 8.00 s | 36.0 |
+| 1 worker | 0.98 ms | 1.15 s | 10.41 s | 27.7 |
+| 4 workers | 5.92 ms | 1.24 s | 2.78 s | 103.8 |
 
-Both services produced the same ledger rows and final cursor. Medians of three
-paired runs on identical fixtures; see [performance](docs/performance.md) for the
-method, all samples and caveats.
+One worker advanced the block cursor first. Four workers finished transfer
+processing fastest, with higher read latency. The [benchmark](docs/performance.md#burst-results)
+uses in-memory blocks, a local observer with an 8 ms replay delay and
+PostgreSQL 18.6. See [transfer page SQL measurements](docs/performance.md#transfer-pages)
+for the separate `GET /api/transfers` query.
 
 ## Architecture
 
@@ -38,12 +41,12 @@ method, all samples and caveats.
 │ asi-chain-indexer (this repository)                          │
 │                                                              │
 │  sync loop ─ prefetch ─ replay parser ─ ordered transactions │
-│  finality sweeps · validator/epoch/consensus maintenance      │
-│  transfer repair · REST API · Prometheus metrics · alerts     │
+│  finality sweeps · validator/epoch/consensus maintenance     │
+│  transfer repair · REST API · Prometheus metrics · alerts    │
 └───────────────────────────┬──────────────────────────────────┘
                             │ SQL
 ┌───────────────────────────▼──────────────────────────────────┐
-│ PostgreSQL 18.6 - Indexer schema baseline                    │
+│ PostgreSQL 18.6 · baseline and forward migrations            │
 └───────────────────────────┬──────────────────────────────────┘
                             │ tracked tables and functions
 ┌───────────────────────────▼──────────────────────────────────┐
@@ -51,32 +54,41 @@ method, all samples and caveats.
 └──────────────────────────────────────────────────────────────┘
 ```
 
-The service keeps pending, inclusion, execution and finality separate, stores
-every ordered DAG parent edge and allows multiple siblings per height. The
-durable cursor advances only after a complete height. Successful native
-movements come from validated, phase-marked execution reports, never from source
-text.
+The service identifies each block by hash, stores every ordered DAG parent
+edge and allows multiple siblings per height. The durable cursor advances
+only after a complete height. At the finalized tip the writer must account
+for the [exact finalized hash](docs/configuration.md#streaming-rules), even
+after a restart.
+
+Pending, inclusion, execution and finality are separate states. The writer
+uses validated, phase-marked execution reports to confirm native transfers.
+With [queued replay](docs/configuration.md#durable-transfer-replay), block
+and transfer coverage can advance at different rates.
 
 ## Quick start
 
-Requirements: Docker with Compose, network access to an observer's gRPC and HTTP
-ports.
+Use Docker with Compose and an observer reachable over gRPC and HTTP from
+the Indexer container. For an observer running on the Docker host, use
+`NODE_HOST=host.docker.internal` and make sure it listens on a reachable
+interface. Inside the container, `127.0.0.1` refers to the container itself.
+
+These commands start a fresh database. If you already have data, follow
+the [upgrade procedure](migrations/README.md#existing-database) first.
 
 ```sh
 cp .env.example .env
-# Set NODE_HOST, the ports and NATIVE_TOKEN_DECIMALS for your observer.
-docker compose up -d
+# Match NODE_HOST, ports, NODE_PROTOCOL_PROFILE and NATIVE_TOKEN_DECIMALS to the observer.
+docker compose up -d --build
+docker compose logs migrate
 
 curl http://localhost:9090/health
+curl http://localhost:9090/ready
 curl http://localhost:9090/status
 ```
 
-Compose applies the embedded schema baseline through the one-shot `migrate`
-service, then starts the Indexer once the migration succeeds. Check it with
-`docker compose logs migrate`; see [migrations](migrations/README.md) for the
-migration model.
-
-Useful follow-ups:
+The one-shot `migrate` service applies the embedded baseline and all pending
+revisions before the Indexer starts. Once `/ready` returns HTTP 200,
+inspect the logs, metrics and indexed blocks.
 
 ```sh
 docker compose logs -f indexer
@@ -125,8 +137,9 @@ changes to refresh metadata.
 
 ## Build from source
 
-The pinned toolchain is Rust 1.97.0. Building needs `protoc` because both wire
-profiles are compiled into the binary.
+The pinned toolchain is Rust 1.97.0. The [build script](crates/indexer/build.rs)
+uses `protoc` to embed the two [wire profiles](protos/README.md) as separate
+descriptor sets. Rebuild the binary after changing a definition.
 
 ```sh
 rustup show                     # rust-toolchain.toml selects 1.97.0
@@ -135,7 +148,7 @@ cargo build --release --locked
 cargo test --release --locked
 ```
 
-The binary is `target/release/asi-chain-indexer`:
+The examples below assume `target/release` is on your `PATH`.
 
 ```sh
 asi-chain-indexer --help
@@ -151,15 +164,15 @@ asi-chain-indexer backfill-finality --from-height 0 --to-height 1000 --dry-run
 asi-chain-indexer --healthcheck                    # container health probe
 ```
 
-The storage tests that need PostgreSQL are marked ignored. Point them at a local
-role with `CREATEDB`:
+The storage tests that need PostgreSQL create and drop disposable databases.
+Run them with a local role that has `CREATEDB`.
 
 ```sh
 INDEXER_STORAGE_TEST_ADMIN_URL=postgres://postgres@127.0.0.1:5432/postgres \
   cargo test --release --locked -- --ignored
 ```
 
-The image is built from the repository root:
+Build the image from the repository root.
 
 ```sh
 docker build -f crates/indexer/Dockerfile -t asi-chain-indexer-rust:local .
@@ -167,9 +180,9 @@ docker build -f crates/indexer/Dockerfile -t asi-chain-indexer-rust:local .
 
 ## Configuration
 
-Settings are environment variables validated at startup. The
-[configuration reference](docs/configuration.md) lists every variable, default
-and constraint. The settings operators change first:
+The binary validates its environment at startup. These are its defaults.
+Compose sets some values separately, including `NODE_HOST` and `DATABASE_URL`.
+See the [configuration reference](docs/configuration.md) for details.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
@@ -178,7 +191,7 @@ and constraint. The settings operators change first:
 | `NODE_PROTOCOL_PROFILE` | `uint256` | `uint256` or `classic` wire profile |
 | `NATIVE_TOKEN_DECIMALS` | `18` | Checked against the observer at startup |
 | `START_FROM_BLOCK` | `0` | First height on a fresh database |
-| `ENABLE_ASI_TRANSFER_EXTRACTION` | `true` | Derive confirmed native transfers from replay reports; when `false`, store source-derived `unverified` transfers instead |
+| `ENABLE_ASI_TRANSFER_EXTRACTION` | `true` | Confirm transfers from replay reports. Set to `false` to store [unverified requests](#unverified-transfers) from deployment terms |
 | `TRANSFER_REPLAY_WORKERS` | `0` | Keep synchronous extraction or use 1–8 workers for [durable replay](docs/configuration.md#durable-transfer-replay) |
 | `MONITORING_PORT` | `9090` | Read API and metrics listener |
 
@@ -195,19 +208,22 @@ Migration commands also read `MIGRATION_STATEMENT_TIMEOUT_SECONDS` (default
 | `GET /metrics` | Prometheus exposition |
 | `GET /api/stats/network` | Network summary, deployment mix and trailing rates |
 | `GET /api/blocks` | Paginated blocks |
-| `GET /api/blocks/search?q=` | Block search |
+| `GET /api/blocks/search?q=` | Block hash prefix search |
 | `GET /api/blocks/{height}` | Block by height |
 | `GET /api/deployments` | Paginated deployments, filterable by deployer and error flag |
-| `GET /api/deployments/search?q=` | Deployment search |
+| `GET /api/deployments/search?q=` | Search by deployment ID or deployer |
 | `GET /api/deployments/{id}` | Deployment by identifier |
 | `GET /api/pending-deploys/{sig}/height` | Optional [pending height diagnostics](docs/configuration.md#pending-height-diagnostics) for one signature |
-| `GET /api/transfers` | Paginated transfers, including unverified source-derived requests |
+| `GET /api/transfers` | Transfers matching optional `from` and `to` addresses, including unverified requests |
 | `GET /api/validators` | Current validator set |
 | `GET /api/address/{address}` | Balance for a vault address |
 | `GET /api/address/{address}/transfers` | Transfer history for a vault address |
 
-Pages use `page` (from 1) and `limit` (maximum 100). Amounts and integers above
-JavaScript's safe range are serialized as strings.
+Pages start at `page=1` with `limit=20` by default. The maximum limit is 100.
+Amounts are strings, as are row integers outside JavaScript's safe range.
+`GET /api/transfers` orders rows by deployment timestamp and then
+transfer ID, both descending. The total and rows share a database snapshot.
+Large offsets can still [use temporary files](docs/performance.md#transfer-pages).
 
 ### Block deployment counts
 
@@ -229,18 +245,15 @@ for existing databases.
 
 When `ENABLE_ASI_TRANSFER_EXTRACTION=false`, the writer does not fetch or decode
 replay reports for indexing. It still parses standard single-transfer terms from
-the Rust client and Wallet SDK (Rust profile, up to 8 KiB) using the block's
-recorded precision (18 decimals on Rust nodes) and stores matching requests in
-the existing `transfers` table with `status='unverified'` and exact amounts. The
-sender must match the deployer; errored deploys and malformed or unsupported
-terms are skipped. This needs no extra node requests.
+the Rust client and Wallet SDK (up to 8 KiB). It stores matching requests
+in `transfers` with `status='unverified'` and exact amounts at the block's
+recorded precision. The sender must match the deployer. The writer skips
+errored deploys and malformed or unsupported terms without extra node requests.
 
-Unverified rows are immediately available through the existing `/api/transfers`
-endpoint and Hasura `transfers` queries (including Explorer), which should show
-them as unverified rather than as confirmed movements. Balances and confirmed
-history remain based on finalized ledger state. When replay extraction is
-enabled, confirmed transfers keep `status='success'`; `reindex-transfers`
-replaces an unverified row when it confirms the corresponding movement.
+Clients of `/api/transfers` and Hasura `transfers` queries, including Explorer,
+should label these rows as unverified. They do not establish that funds moved.
+`reindex-transfers` replaces an unverified row with `status='success'` when
+it confirms the corresponding movement from a replay report.
 `network_metrics_buckets.transfers_count` counts unverified rows as well.
 
 For history already indexed while fallback storage was unavailable, run
@@ -252,20 +265,22 @@ backfilled timestamps.
 ## Operations
 
 **One writer per database.** The writer holds a PostgreSQL session advisory lock.
-Stop the Python writer before starting this service on the same database, and the
-reverse. `backfill-finality` intentionally runs without the writer lock.
+Drain the replay queue and stop the writer before running `reindex-transfers`
+or `backfill-transfer-intents`. Both commands take the same lock.
+`backfill-finality` and `requeue-transfer` run without it.
 
 **Restart and history.** A restart resumes the durable cursor. A later start
 height is accepted only when the observer confirms it and history is intentionally
-partial; otherwise the writer reports both heights and stops. Pruned bodies are
-recorded in the coverage ledger. By default HTTP 410 for a required replay stops
+partial. Otherwise the writer reports both heights and stops. The coverage ledger
+records pruned bodies. In synchronous mode, HTTP 410 for a required replay stops
 the writer so an operator can select an observer that still serves the history.
 
 **Optional transfer queue.** With workers enabled, each non-genesis block commits
 with its deployments, parent edges and replay job. Transfers can appear later.
-An unavailable replay delays its descendants while independent branches continue.
-Read `transfer_replay` in `GET /status` for the earliest unfinished height, stopped jobs
-and known history gaps. See the [recovery procedure](docs/configuration.md#durable-transfer-replay)
+HTTP 410 stops the affected job and delays its descendants while independent
+branches continue. Check `transfer_replay.complete_through` and
+`transfer_replay.partial` in `GET /status` for coverage gaps even after the
+queue drains. See the [recovery procedure](docs/configuration.md#durable-transfer-replay)
 and [mixed load measurements](docs/performance.md#durable-transfer-replay).
 
 **Replay limits.** The synchronous writer and transfer repair validate each replay before
@@ -283,12 +298,12 @@ batches and supports `--dry-run`. `reindex-transfers` rebuilds native transfer
 history atomically per block, preserves recorded precision and canonical deploy
 owners, and clears the upstream repair marker only after the whole pass succeeds.
 `backfill-transfer-intents` fills unverified source-derived transfers from stored
-terms without contacting an observer. Stop the writer first for both commands.
+terms without contacting an observer.
 
 **Schema.** The service validates the tables, views, column types, numeric
 capacity, rollup key and peak-TPS functions it uses. An incompatible database names
 the affected objects. Migrations are embedded in the binary and tracked in
-`public._sqlx_migrations`:
+`public._sqlx_migrations`.
 
 ```sh
 asi-chain-indexer migrate status     # current, pending, modified or dirty
@@ -296,9 +311,10 @@ asi-chain-indexer migrate upgrade    # apply pending revisions
 asi-chain-indexer migrate baseline   # record the baseline on an existing schema
 ```
 
-`upgrade` refuses a non-empty untracked database. `baseline` verifies the full
-catalog before recording anything, so an existing 000–009 database can switch to
-the Rust runner without replaying SQL. See [migrations](migrations/README.md).
+`upgrade` refuses a non-empty untracked database. `baseline` accepts only an
+untracked database matching the full baseline catalog. Run `upgrade` after
+adoption to apply forward revisions. For v0.3.1, expect `current: 20270101210036`
+and `pending: none`. See [migrations](migrations/README.md).
 
 ## Metrics
 
@@ -307,28 +323,42 @@ three minutes. It also saves the [four transaction tab totals](migrations/README
 in one `indexer_state` row for Explorer. Existing installations need the updated
 `scripts/refresh-network-metrics-once.sh` in the cron container.
 
-`network_metrics_buckets` covers thirty days by default and is
-the fast path for the Explorer's statistics query; an empty table falls back to
-a slower raw aggregation. See [migrations](migrations/README.md#network-metrics-rollup)
-for the refresh model and timeouts. After upgrading to the metrics refresh fix,
-existing buckets can be recomputed safely with
-`scripts/rebuild-network-metrics-buckets.sh` (dry run by default; pass
-`--apply` to commit).
+`network_metrics_buckets` covers thirty days by default. When the table is
+empty, Explorer falls back to a slower aggregation of raw data. See
+[migrations](migrations/README.md#network-metrics-rollup) for the refresh model
+and timeouts. To recompute existing buckets, run
+`scripts/rebuild-network-metrics-buckets.sh` for a dry run and pass
+`--apply` to commit the changes.
 
 | Metric | Measurement |
 | --- | --- |
 | `indexer_chain_deployments_per_second` | Stored deploy inclusions in the minute ending at the latest indexed non-genesis block timestamp |
 | `indexer_indexing_deployments_per_second` | Newly committed deploys in the last minute of wall time |
+| `indexer_http_request_duration_seconds` | Server latency histogram by endpoint, method and HTTP status |
+| `indexer_sync_lag_blocks` | Heights between the block cursor and the observed finalized tip |
+| `indexer_transfer_replay_lag_blocks` | Cursor heights from the earliest unfinished replay job |
 | `indexer_trace_bytes` | Histogram of replay body sizes, including rejected sizes |
 | `indexer_trace_oversized_total` / `indexer_trace_decode_failures_total` | Size limit rejections and invalid replay reports |
 | `indexer_block_stage_duration_seconds` | Per-stage latency including replay fetch, decode, pool wait and block transaction |
 | `process_cpu_seconds_total` | CPU seconds used by the Linux service process |
 | `process_resident_memory_bytes` | Current resident memory of the Linux service process |
 
-Catch-up throughput and chain TPS are different measurements: deployments are
-counted by their containing block timestamps, while transfer rows include
-confirmed movements and source-derived `unverified` requests when extraction is
-disabled.
+Chain TPS uses block timestamps. Catch-up throughput uses wall time.
+One deployment can carry multiple transfers, and transfer counts can include
+`unverified` requests.
+
+Estimate the server-side p95 in milliseconds for successful GET requests over
+five minutes with PromQL. The histogram groups requests by route, including
+all page sizes and filters. The [replay benchmark](#replay-benchmark) times
+one specific request from the client through receipt of the full response.
+
+```promql
+1000 * histogram_quantile(0.95,
+  sum by (le, endpoint) (
+    rate(indexer_http_request_duration_seconds_bucket{method="GET",status="200"}[5m])
+  )
+)
+```
 
 ## Compatibility
 
@@ -348,7 +378,7 @@ the same timeout. A `block_not_found` response means the block is unknown.
 The indexer checks support on each call, so observer upgrades and rollbacks
 need no indexer restart.
 
-Monetary values stay exact: raw amounts are `uint256`-bounded and stored as
+Raw amounts are bounded by `uint256` and stored as
 `NUMERIC`, with per-row token precision preserved. The service never signs,
 funds, transfers or mutates node state.
 
