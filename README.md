@@ -67,8 +67,9 @@ and transfer coverage can advance at different rates.
 
 ## Quick start
 
-Use Docker with Compose and an observer reachable over gRPC and HTTP from
-the Indexer container. For an observer running on the Docker host, use
+Use Docker with Compose and an observer that serves the
+[`uint256` gRPC schema](protos/README.md). Both gRPC and HTTP must be reachable
+from the Indexer container. For an observer running on the Docker host, use
 `NODE_HOST=host.docker.internal` and make sure it listens on a reachable
 interface. Inside the container, `127.0.0.1` refers to the container itself.
 
@@ -77,7 +78,7 @@ the [upgrade procedure](migrations/README.md#existing-database) first.
 
 ```sh
 cp .env.example .env
-# Match NODE_HOST, ports, NODE_PROTOCOL_PROFILE and NATIVE_TOKEN_DECIMALS to the observer.
+# In .env, match NODE_HOST, the ports and NATIVE_TOKEN_DECIMALS to the observer.
 docker compose up -d --build
 docker compose logs migrate
 
@@ -138,8 +139,8 @@ changes to refresh metadata.
 ## Build from source
 
 The pinned toolchain is Rust 1.97.0. The [build script](crates/indexer/build.rs)
-uses `protoc` to embed the two [wire profiles](protos/README.md) as separate
-descriptor sets. Rebuild the binary after changing a definition.
+uses `protoc` to compile the [`uint256` schema](protos/README.md) into one
+embedded descriptor set. Rebuild the binary after changing a definition.
 
 ```sh
 rustup show                     # rust-toolchain.toml selects 1.97.0
@@ -188,8 +189,8 @@ See the [configuration reference](docs/configuration.md) for details.
 | --- | --- | --- |
 | `DATABASE_URL` | local `asichain` database | PostgreSQL connection string |
 | `NODE_HOST` / `GRPC_PORT` / `HTTP_PORT` | `localhost` / `40452` / `40453` | Observer endpoints |
-| `NODE_PROTOCOL_PROFILE` | `uint256` | `uint256` or `classic` wire profile |
-| `NATIVE_TOKEN_DECIMALS` | `18` | Checked against the observer at startup |
+| `NODE_PROTOCOL_PROFILE` | `uint256` | Leave unset or set to `uint256`. The writer rejects other values |
+| `NATIVE_TOKEN_DECIMALS` | `18` | Match the observer's token precision. Both 8 and 18 decimals use the same schema |
 | `START_FROM_BLOCK` | `0` | First height on a fresh database |
 | `ENABLE_ASI_TRANSFER_EXTRACTION` | `true` | Confirm transfers from replay reports. Set to `false` to store [unverified requests](#unverified-transfers) from deployment terms |
 | `TRANSFER_REPLAY_WORKERS` | `0` | Keep synchronous extraction or use 1–8 workers for [durable replay](docs/configuration.md#durable-transfer-replay) |
@@ -366,9 +367,13 @@ one specific request from the client through receipt of the full response.
 | --- | --- |
 | Rust | 1.97.0 |
 | PostgreSQL | 18.6, schema baseline `20261212000000` plus forward migrations |
-| Wire profiles | `uint256` and `classic`, selected at runtime |
+| gRPC schema | [`uint256`](protos/README.md) for the observer and pending deploy validators |
 | Hasura | v2.51.4, with `HASURA_GRAPHQL_STRINGIFY_NUMERIC_TYPES=true` |
 | Node API | Read-only gRPC and HTTP |
+
+If you previously selected `classic`, follow the
+[upgrade steps](docs/configuration.md#upgrading-to-uint256) before replacing the
+writer. The protocol change requires no PostgreSQL migration.
 
 After a negative finality result or a failed block read, the indexer can check
 for a readable body with `GET /api/block/{hash}/availability`. A successful
@@ -386,7 +391,7 @@ funds, transfers or mutates node state.
 
 ```text
 crates/indexer/        Rust service, Dockerfile and service guide
-protos/                Vendored node protocol definitions (both profiles)
+protos/uint256/        Vendored node protocol definitions
 migrations/            Baseline and forward-only revisions, embedded by the runner
 scripts/               Network metrics, peak-TPS refresh and Hasura metadata
 docs/                  Configuration and performance references

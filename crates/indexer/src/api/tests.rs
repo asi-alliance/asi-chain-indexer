@@ -6,7 +6,7 @@ use tokio::sync::oneshot;
 fn app(capacity: usize) -> App {
     App {
         db: PgPoolOptions::new().connect_lazy_with(Default::default()),
-        node: NodeClient::new("127.0.0.1", 1, 1, "classic", Duration::from_secs(1), 1024).unwrap(),
+        node: NodeClient::new("127.0.0.1", 1, 1, Duration::from_secs(1), 1024).unwrap(),
         metrics: Arc::default(),
         config: Config::from_env().unwrap(),
         cache: Mutex::default(),

@@ -47,12 +47,8 @@ struct Observer {
     sibling_first: bool,
 }
 
-fn message(name: &str) -> DynamicMessage {
-    DynamicMessage::new(Profile::Classic.pool().get_message_by_name(name).unwrap())
-}
-
 fn light(hash: &str, h: i64) -> DynamicMessage {
-    let mut info = message("casper.LightBlockInfo");
+    let mut info = wire_message("casper.LightBlockInfo");
     info.set_field_by_name("blockHash", Value::String(hash.into()));
     info.set_field_by_name("blockNumber", Value::I64(h));
     info.set_field_by_name("blockSize", Value::String("500".into()));
@@ -69,7 +65,7 @@ impl UnaryService<DynamicMessage> for Observer {
     fn call(&mut self, req: Request<DynamicMessage>) -> Self::Future {
         let query = req.into_inner();
         let requested = query.get_field_by_name("hash");
-        let mut reply = message(if requested.is_some() {
+        let mut reply = wire_message(if requested.is_some() {
             "casper.v1.BlockResponse"
         } else {
             "casper.v1.LastFinalizedBlockResponse"
@@ -88,7 +84,7 @@ impl UnaryService<DynamicMessage> for Observer {
             let h = self.counts.tip.load(Relaxed);
             (format!("h{h}"), h)
         };
-        let mut block = message("casper.BlockInfo");
+        let mut block = wire_message("casper.BlockInfo");
         let mut info = light(&hash, h);
         if self.faults && h == 50 {
             info.set_field_by_name(
@@ -98,9 +94,10 @@ impl UnaryService<DynamicMessage> for Observer {
         }
         block.set_field_by_name("blockInfo", Value::Message(info));
         if h % 10 == 0 {
-            let mut deploy = message("casper.DeployInfo");
+            let mut deploy = wire_message("casper.DeployInfo");
             deploy.set_field_by_name("sig", Value::String(hash));
             deploy.set_field_by_name("deployer", Value::String("sender".into()));
+            deploy.set_field_by_name("phloPrice", Value::String("0".into()));
             block.set_field_by_name("deploys", Value::List(vec![Value::Message(deploy)]));
         }
         reply.set_field_by_name("blockInfo", Value::Message(block));
@@ -135,7 +132,7 @@ impl ServerStreamingService<DynamicMessage> for Observer {
                 break;
             }
             if self.sibling_first && h == 100 {
-                let mut sibling = message("casper.v1.BlockInfoResponse");
+                let mut sibling = wire_message("casper.v1.BlockInfoResponse");
                 sibling.set_field_by_name("blockInfo", Value::Message(light("s100", h)));
                 replies.push(Ok(sibling));
                 // Omit h100 on the first attempt and once more after restart.
@@ -143,13 +140,13 @@ impl ServerStreamingService<DynamicMessage> for Observer {
                     continue;
                 }
             }
-            let mut reply = message("casper.v1.BlockInfoResponse");
+            let mut reply = wire_message("casper.v1.BlockInfoResponse");
             reply.set_field_by_name("blockInfo", Value::Message(light(&format!("h{h}"), h)));
             replies.push(Ok(reply));
             if self.faults && h == 51 {
-                let mut sibling = message("casper.v1.BlockInfoResponse");
+                let mut sibling = wire_message("casper.v1.BlockInfoResponse");
                 if index == 3 {
-                    let mut absent = message("casper.v1.BlockUnavailableInfo");
+                    let mut absent = wire_message("casper.v1.BlockUnavailableInfo");
                     absent.set_field_by_name("hash", Value::Bytes(vec![0xff].into()));
                     absent.set_field_by_name("block_height", Value::I64(h));
                     sibling.set_field_by_name("unavailable", Value::Message(absent));
@@ -177,8 +174,7 @@ fn grpc(observer: Observer) -> Router {
             post(move |req| {
                 let service = service.clone();
                 async move {
-                    let codec =
-                        NodeCodec(Profile::Classic.pool().get_message_by_name(query).unwrap());
+                    let codec = NodeCodec(schema::pool().get_message_by_name(query).unwrap());
                     let mut grpc = tonic::server::Grpc::new(codec);
                     let counts = service.counts.clone();
                     counts
@@ -230,7 +226,7 @@ async fn trial(pool: &sqlx::PgPool, pages: usize, queued: bool, faults: bool) ->
     let app = http(counts.clone());
     let api = tokio::spawn(async move { axum::serve(listener, app).await });
     let metrics = Arc::new(Metrics::default());
-    let node = NodeClient::new("127.0.0.1", port, http_port, "classic", IDLE, 1024 * 1024)?
+    let node = NodeClient::new("127.0.0.1", port, http_port, IDLE, 1024 * 1024)?
         .with_metrics(metrics.clone());
     let cfg = Config {
         start: 1,
@@ -386,7 +382,7 @@ async fn finalized_sibling_cannot_be_skipped_after_restart_and_a_new_tip() -> Re
             sibling_first: true,
         }))
         .await;
-        let node = NodeClient::new("127.0.0.1", port, port, "classic", IDLE, 1024 * 1024)?;
+        let node = NodeClient::new("127.0.0.1", port, port, IDLE, 1024 * 1024)?;
         let metrics = Arc::new(Metrics::default());
         let cfg = Config {
             start: 97,

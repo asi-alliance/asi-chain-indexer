@@ -233,7 +233,7 @@ pub(crate) fn uncached_reads(
 ) -> anyhow::Result<Router> {
     let app = Arc::new(App {
         db,
-        node: NodeClient::new("127.0.0.1", 1, 1, "classic", Duration::from_secs(2), 1024)?,
+        node: NodeClient::new("127.0.0.1", 1, 1, Duration::from_secs(2), 1024)?,
         metrics,
         config,
         cache: Mutex::default(),

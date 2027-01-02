@@ -14,9 +14,10 @@ use std::{
     time::Instant,
 };
 
+const AMOUNT: &str = "18446744073709551617";
+
 #[derive(Clone)]
 struct Observer {
-    profile: Profile,
     mixed: bool,
     header_only: bool,
     bytes: Arc<AtomicUsize>,
@@ -29,17 +30,6 @@ fn id(n: i64) -> String {
 }
 
 impl Observer {
-    fn message(&self, name: &str) -> DynamicMessage {
-        DynamicMessage::new(self.profile.pool().get_message_by_name(name).unwrap())
-    }
-
-    fn amount(&self) -> Value {
-        match self.profile {
-            Profile::Classic => Value::I64(123),
-            Profile::Uint256 => Value::String("123".into()),
-        }
-    }
-
     fn light(&self, n: i64, summary: bool) -> DynamicMessage {
         // Two served siblings, one late ancestor, an empty merge and a
         // nonempty finalized head. The sparse summaries require full reads.
@@ -49,13 +39,13 @@ impl Observer {
         } else {
             vec![height - 1]
         };
-        let mut bond = self.message("casper.BondInfo");
+        let mut bond = wire_message("casper.BondInfo");
         bond.set_field_by_name("validator", Value::String("validator".into()));
-        bond.set_field_by_name("stake", self.amount());
-        let mut justification = self.message("casper.JustificationInfo");
+        bond.set_field_by_name("stake", Value::String(AMOUNT.into()));
+        let mut justification = wire_message("casper.JustificationInfo");
         justification.set_field_by_name("validator", Value::String("validator".into()));
         justification.set_field_by_name("latestBlockHash", Value::String(id(parents[0])));
-        let mut info = self.message("casper.LightBlockInfo");
+        let mut info = wire_message("casper.LightBlockInfo");
         for (field, value) in [
             ("blockHash", Value::String(id(n))),
             ("blockNumber", Value::I64(height)),
@@ -119,17 +109,17 @@ impl UnaryService<DynamicMessage> for Observer {
         if self.mixed && n == 3 && hash.is_some() {
             self.head_reads.fetch_add(1, Ordering::Relaxed);
         }
-        let mut block = self.message("casper.BlockInfo");
+        let mut block = wire_message("casper.BlockInfo");
         block.set_field_by_name("blockInfo", Value::Message(self.light(n, false)));
         if self.mixed && matches!(n, 1 | 3) && (hash.is_some() || !self.header_only) {
-            let mut d = self.message("casper.DeployInfo");
+            let mut d = wire_message("casper.DeployInfo");
             d.set_field_by_name("deployer", Value::String("sender".into()));
             d.set_field_by_name("sig", Value::String(format!("d{n}")));
-            d.set_field_by_name("phloPrice", self.amount());
+            d.set_field_by_name("phloPrice", Value::String(AMOUNT.into()));
             d.set_field_by_name("term", Value::String("Nil".into()));
             block.set_field_by_name("deploys", Value::List(vec![Value::Message(d)]));
         }
-        let mut reply = self.message(if hash.is_some() {
+        let mut reply = wire_message(if hash.is_some() {
             "casper.v1.BlockResponse"
         } else {
             "casper.v1.LastFinalizedBlockResponse"
@@ -163,7 +153,7 @@ impl ServerStreamingService<DynamicMessage> for Observer {
         let observer = self.clone();
         let replies = stream::iter(ids)
             .map(move |n| {
-                let mut reply = observer.message("casper.v1.BlockInfoResponse");
+                let mut reply = wire_message("casper.v1.BlockInfoResponse");
                 reply.set_field_by_name("blockInfo", Value::Message(observer.light(n, true)));
                 Ok(observer.count(reply))
             })
@@ -185,8 +175,7 @@ fn router(observer: &Observer) -> Router {
             post(move |req| {
                 let service = service.clone();
                 async move {
-                    let codec =
-                        NodeCodec(service.profile.pool().get_message_by_name(query).unwrap());
+                    let codec = NodeCodec(schema::pool().get_message_by_name(query).unwrap());
                     let mut grpc = tonic::server::Grpc::new(codec);
                     if name == "getBlocksByHeights" {
                         grpc.server_streaming(service, req).await
@@ -200,10 +189,10 @@ fn router(observer: &Observer) -> Router {
     app
 }
 
-async fn run(profile: &str, mixed: bool, reuse: bool) -> Result<Vec<serde_json::Value>> {
+async fn run(decimals: u32, mixed: bool, reuse: bool) -> Result<Vec<serde_json::Value>> {
     let mut rows = vec![];
     with_database(async |pool| {
-        rows = trial(pool, profile, mixed, reuse).await?;
+        rows = trial(pool, decimals, mixed, reuse).await?;
         Ok(())
     })
     .await?;
@@ -212,14 +201,13 @@ async fn run(profile: &str, mixed: bool, reuse: bool) -> Result<Vec<serde_json::
 
 async fn trial(
     pool: &sqlx::PgPool,
-    profile: &str,
+    decimals: u32,
     mixed: bool,
     reuse: bool,
 ) -> Result<Vec<serde_json::Value>> {
     let mut rows = vec![];
     crate::migrate::migrator().run(pool).await?;
     let observer = Observer {
-        profile: Profile::parse(profile)?,
         mixed,
         header_only: !reuse,
         reads: Arc::default(),
@@ -228,16 +216,10 @@ async fn trial(
     };
     let (port, server) = serve(router(&observer)).await;
     let metrics = Arc::new(Metrics::default());
-    let node = NodeClient::new(
-        "127.0.0.1",
-        port,
-        port,
-        profile,
-        Duration::from_secs(5),
-        1024 * 1024,
-    )?
-    .with_metrics(metrics.clone());
+    let node = NodeClient::new("127.0.0.1", port, port, Duration::from_secs(5), 1024 * 1024)?
+        .with_metrics(metrics.clone());
     let mut cfg = Config {
+        decimals,
         start: 1,
         batch: 50,
         delay: Duration::ZERO,
@@ -246,7 +228,8 @@ async fn trial(
         trust_empty_summaries: reuse,
         ..Config::from_env()?
     };
-    let store = Store::new(pool.clone(), 18, 1, metrics.clone()).with_replay_queue(true);
+    let store =
+        Store::new(pool.clone(), decimals as i32, 1, metrics.clone()).with_replay_queue(true);
     let mut writer = Sync::new(store.clone(), node.clone(), metrics.clone(), cfg.clone()).await?;
     let started = Instant::now();
     writer.cycle().await?;
@@ -266,7 +249,7 @@ async fn trial(
         ensure!(reads == if reuse { 0 } else { 50 });
         let peak = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
         eprintln!(
-            "{profile} reuse={reuse} reads={reads} protobuf_bytes={} elapsed={elapsed:?} {:?}",
+            "decimals={decimals} reuse={reuse} reads={reads} protobuf_bytes={} elapsed={elapsed:?} {:?}",
             observer.bytes.load(Ordering::Relaxed),
             peak.lines().find(|line| line.starts_with("VmHWM:"))
         );
@@ -274,6 +257,7 @@ async fn trial(
     writer.cycle().await?;
     ensure!(observer.reads.load(Ordering::Relaxed) == reads);
     ensure!(writer.observed_tip().unwrap().get("deploys").is_none());
+    let amount: serde_json::Value = serde_json::from_str(AMOUNT)?;
     for table in [
         "blocks",
         "deployments",
@@ -289,6 +273,14 @@ async fn trial(
             )).fetch_all(pool).await?;
         if table == "deployments" && mixed {
             ensure!(records.len() == 2);
+            ensure!(records.iter().all(|row| row["phlo_price"] == amount));
+        }
+        if matches!(table, "blocks" | "validator_bonds" | "validators") {
+            ensure!(!records.is_empty());
+            ensure!(records.iter().all(|row| row["token_decimals"] == decimals));
+        }
+        if table == "validator_bonds" {
+            ensure!(records.iter().all(|row| row["stake"] == amount));
         }
         rows.extend(records);
     }
@@ -302,7 +294,6 @@ async fn reused_finalized_deploys_wait_before_synchronous_trace() -> Result<()> 
     with_database(async |pool| {
         crate::migrate::migrator().run(pool).await?;
         let observer = Observer {
-            profile: Profile::Classic,
             mixed: true,
             header_only: false,
             reads: Arc::default(),
@@ -328,14 +319,7 @@ async fn reused_finalized_deploys_wait_before_synchronous_trace() -> Result<()> 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let http = listener.local_addr()?.port();
         let api = tokio::spawn(async move { axum::serve(listener, app).await });
-        let node = NodeClient::new(
-            "127.0.0.1",
-            grpc,
-            http,
-            "classic",
-            Duration::from_secs(5),
-            1024 * 1024,
-        )?;
+        let node = NodeClient::new("127.0.0.1", grpc, http, Duration::from_secs(5), 1024 * 1024)?;
         let delay = Duration::from_millis(300);
         let cfg = Config {
             start: 3,
@@ -365,14 +349,14 @@ async fn reused_finalized_deploys_wait_before_synchronous_trace() -> Result<()> 
 
 #[tokio::test]
 #[ignore = "requires a local PostgreSQL role with CREATEDB"]
-async fn reuse_matches_full_reads_in_both_profiles() -> Result<()> {
-    for profile in ["classic", "uint256"] {
+async fn reuse_matches_full_reads_at_both_token_precisions() -> Result<()> {
+    for decimals in [8, 18] {
         for mixed in [false, true] {
-            let full = run(profile, mixed, false).await?;
-            let reused = run(profile, mixed, true).await?;
+            let full = run(decimals, mixed, false).await?;
+            let reused = run(decimals, mixed, true).await?;
             ensure!(
                 full == reused,
-                "stored rows differ for {profile} mixed={mixed}"
+                "stored rows differ for decimals={decimals} mixed={mixed}"
             );
         }
     }

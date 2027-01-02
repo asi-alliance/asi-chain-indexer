@@ -20,23 +20,45 @@ Booleans accept `true`, `false`, `1`, `0`, `yes`, `no`, `on` and `off`
 | `NODE_HOST` | `localhost` | Observer host name or address. Compose defaults to `host.docker.internal` when unset |
 | `GRPC_PORT` | `40452` | Observer gRPC port for status, blocks, deployments and finality |
 | `HTTP_PORT` | `40453` | Observer HTTP port for replay reports, availability, balances, validators and epochs |
-| `NODE_PROTOCOL_PROFILE` | `uint256` | [Wire profile](../protos/README.md) matching the observer, either `uint256` or `classic` |
+| `NODE_PROTOCOL_PROFILE` | `uint256` | Leave unset or set to exactly `uint256`, the only supported [gRPC schema](../protos/README.md) |
 | `NODE_TIMEOUT` | `30` | Observer request timeout (minimum 0.001). `isFinalized`, availability and balance probes use at most 5 seconds |
 | `GRPC_MAX_RECEIVE_MESSAGE_BYTES` | `67108864` | gRPC message limit (64 MiB). Range 1–2147483647 bytes |
 | `TRACE_MAX_RESPONSE_BYTES` | `67108864` | HTTP replay body limit per report (64 MiB). Range 1–2147483647 bytes |
 | `NATIVE_TOKEN_DECIMALS` | `18` | Native amount precision (0–77), checked against the observer at startup |
 | `DELAY_BEFORE_NODE` | `0.02` | Nonnegative delay before fetching block details. If the writer reuses a body and needs a synchronous trace, it waits once before the trace instead. |
 
-Select the wire profile and token precision independently. When the observer
-uses the `uint256` gRPC layout, keep `NODE_PROTOCOL_PROFILE=uint256` for
-both 8 and 18 decimals. Set `NATIVE_TOKEN_DECIMALS=8` or
-`NATIVE_TOKEN_DECIMALS=18` to match the network. Use `classic` only for
-the older gRPC field layout.
+Token precision is independent of the `uint256` wire format. Both examples
+below use the same binary and gRPC schema.
+
+| Network precision | Setting | Raw units per token |
+| --- | --- | ---: |
+| 8 decimals | `NATIVE_TOKEN_DECIMALS=8` | `100000000` |
+| 18 decimals (default) | `NATIVE_TOKEN_DECIMALS=18` | `1000000000000000000` |
 
 At startup the Indexer checks `nativeTokenDecimals` from gRPC `status` when
 either `nativeTokenName` or `nativeTokenSymbol` is nonempty. When both are
 empty, it assumes 8 decimals. A mismatch with `NATIVE_TOKEN_DECIMALS` stops
-startup.
+startup. The writer preserves the precision recorded for historical rows.
+
+### Upgrading to uint256
+
+If you already use `uint256`, keep your settings. To upgrade a writer that
+used `NODE_PROTOCOL_PROFILE=classic`, follow these steps.
+
+1. Verify that the observer and any validators in `PENDING_DEPLOYS_NODES`
+   serve the [`uint256` monetary fields](../protos/README.md#uint256).
+   If a node still uses `int64` fields for stakes and phlo prices, select
+   a compatible endpoint on the same network before upgrading.
+2. Remove `NODE_PROTOCOL_PROFILE` from the process environment or set it to
+   `uint256`. Keep `NATIVE_TOKEN_DECIMALS` at the network's precision.
+3. Replace the writer. Check `/ready` and verify that
+   `indexer.last_indexed_block` in `/status` resumes from the stored cursor.
+   This change requires no PostgreSQL migration or reindexing.
+
+The writer rejects any other profile value at startup, including an empty
+string passed directly to the binary. The supplied Compose file substitutes
+`uint256` when the variable is unset or empty. The Indexer never retries
+with a different schema.
 
 ### Replay limits and timings
 
@@ -228,15 +250,14 @@ Conflicting heights for a hash stop the page. A different header, a missing
 list or an inconsistent deploy count falls back to `getBlock`. Required replay
 reports and the durable queue work the same way for reused blocks.
 
-Both wire profiles decode an absent `deployCount` as zero. Keep
+The decoder reads an absent `deployCount` as zero. Keep
 `TRUST_EMPTY_BLOCK_SUMMARIES=false` unless every observer behind the endpoint
 is verified to construct each served `LightBlockInfo` from the held body,
 count every deploy and return the same metadata as `getBlock`. This includes
 ordered parents, validator data, fault tolerance and per-hash finality.
 Verify that contract again before an upgrade or a switch to another observer.
 An incompatible observer can silently omit deployments and transfer history
-when this option is enabled. Selecting a wire profile alone gives no such
-guarantee.
+when this option is enabled, even if it uses the correct gRPC schema.
 
 With the option enabled, a complete non-genesis summary with zero deploys
 can replace a full read. Incomplete summaries still need a full read. Empty

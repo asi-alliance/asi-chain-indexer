@@ -1,7 +1,10 @@
 use anyhow::{Context, Result, anyhow, ensure};
 use std::env;
+use std::ffi::OsStr;
 use std::str::FromStr;
 use std::time::Duration;
+
+pub const NODE_PROTOCOL_PROFILE: &str = "uint256";
 
 #[derive(Clone)]
 pub struct Config {
@@ -11,7 +14,6 @@ pub struct Config {
     pub host: String,
     pub grpc: u16,
     pub http: u16,
-    pub protocol: String,
     pub timeout: Duration,
     pub grpc_limit: usize,
     pub trace_limit: usize,
@@ -96,8 +98,19 @@ fn endpoints(s: &str) -> Result<Vec<(String, u16)>> {
     Ok(nodes)
 }
 
+fn validate_protocol_profile(profile: Option<&OsStr>) -> Result<()> {
+    if let Some(value) = profile {
+        ensure!(
+            value == NODE_PROTOCOL_PROFILE,
+            "unsupported NODE_PROTOCOL_PROFILE {value:?}, expected {NODE_PROTOCOL_PROFILE} or unset"
+        );
+    }
+    Ok(())
+}
+
 impl Config {
     pub fn from_env() -> Result<Self> {
+        validate_protocol_profile(env::var_os("NODE_PROTOCOL_PROFILE").as_deref())?;
         let trace_limit = setting("TRACE_MAX_RESPONSE_BYTES", 64 * 1024 * 1024)?;
         let config = Self {
             database: setting(
@@ -110,7 +123,6 @@ impl Config {
             host: setting("NODE_HOST", "localhost".into())?,
             grpc: setting("GRPC_PORT", 40452)?,
             http: setting("HTTP_PORT", 40453)?,
-            protocol: setting("NODE_PROTOCOL_PROFILE", "uint256".to_owned())?,
             timeout: duration("NODE_TIMEOUT", 30., 0.001)?,
             grpc_limit: setting("GRPC_MAX_RECEIVE_MESSAGE_BYTES", 64 * 1024 * 1024)?,
             trace_limit,
@@ -131,10 +143,6 @@ impl Config {
             pending_interval: duration("PENDING_DEPLOYS_INTERVAL", 1., 0.2)?,
             pending_timeout: duration("PENDING_DEPLOYS_TIMEOUT", 0.5, 0.001)?,
         };
-        ensure!(
-            matches!(config.protocol.as_str(), "classic" | "uint256"),
-            "unknown NODE_PROTOCOL_PROFILE"
-        );
         ensure!(
             config.start >= 0
                 && config.batch > 0
@@ -169,5 +177,21 @@ impl Config {
             "TRANSFER_REPLAY_WORKERS requires ENABLE_ASI_TRANSFER_EXTRACTION"
         );
         Ok(config)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_uint256_or_an_unset_protocol_profile_is_accepted() {
+        validate_protocol_profile(None).unwrap();
+        validate_protocol_profile(Some(OsStr::new("uint256"))).unwrap();
+        for value in ["classic", "other", "", "UINT256", "uint256 "] {
+            let error = validate_protocol_profile(Some(OsStr::new(value))).unwrap_err();
+            assert!(error.to_string().contains("NODE_PROTOCOL_PROFILE"));
+            assert!(error.to_string().contains("uint256"));
+        }
     }
 }

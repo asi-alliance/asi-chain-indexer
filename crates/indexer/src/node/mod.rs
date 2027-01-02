@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail, ensure};
 use prost_reflect::Value as Wire;
 use reqwest::{Client, Url};
 use rpc::{Rpc, payload, take_value};
-use schema::{Profile, amount_number};
+use schema::amount_number;
 use serde_json::{Value, json};
 use std::{
     fmt,
@@ -36,7 +36,6 @@ pub struct HeightPage {
 // Keep the wire payload separate so idle and historical cycles can drop it
 // without expanding deploy terms and transfers into JSON.
 pub struct FinalizedDeploys {
-    profile: Profile,
     deploys: Vec<Wire>,
 }
 
@@ -49,7 +48,7 @@ impl FinalizedDeploys {
                 let Wire::Message(deploy) = d else {
                     bail!("invalid finalized deploy")
                 };
-                self.profile.normalize(deploy)
+                schema::normalize(deploy)
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(Value::Object(serde_json::Map::from_iter([
@@ -126,7 +125,6 @@ impl NodeClient {
         host: &str,
         grpc_port: u16,
         http_port: u16,
-        profile: &str,
         timeout: Duration,
         max_grpc_bytes: usize,
     ) -> Result<Self> {
@@ -155,7 +153,6 @@ impl NodeClient {
             .build()?;
         Ok(Self {
             rpc: Rpc {
-                profile: Profile::parse(profile)?,
                 channel,
                 timeout,
                 max_bytes: max_grpc_bytes,
@@ -210,7 +207,7 @@ impl NodeClient {
             other => other,
         });
         let response = self.rpc.unary(name, fields, self.rpc.timeout).await?;
-        self.rpc.profile.normalize(payload(response, key)?)
+        schema::normalize(payload(response, key)?)
     }
 
     pub async fn status(&self) -> Result<Value> {
@@ -291,11 +288,8 @@ impl NodeClient {
                     page.unavailable
                         .push(rpc::missing(payload(response, "unavailable")?)?);
                 } else {
-                    page.blocks.push(
-                        self.rpc
-                            .profile
-                            .normalize(payload(response, "blockInfo")?)?,
-                    );
+                    page.blocks
+                        .push(schema::normalize(payload(response, "blockInfo")?)?);
                 }
             }
             Ok(page)
@@ -313,11 +307,7 @@ impl NodeClient {
                 .await?;
             let mut blocks = Vec::new();
             while let Some(response) = stream.message().await? {
-                blocks.push(
-                    self.rpc
-                        .profile
-                        .normalize(payload(response, "blockInfo")?)?,
-                );
+                blocks.push(schema::normalize(payload(response, "blockInfo")?)?);
             }
             Ok(blocks)
         })
@@ -336,16 +326,13 @@ impl NodeClient {
             .unary("lastFinalizedBlock", &[], self.rpc.timeout)
             .await?;
         let mut block = payload(response, "blockInfo")?;
-        let profile = self.rpc.profile;
         // A legacy header-only response and an empty repeated field have
         // identical wire encodings. Neither proves an empty deploy list.
         let deploys = match block.take_field_by_name("deploys") {
-            Some(Wire::List(deploys)) if !deploys.is_empty() => {
-                Some(FinalizedDeploys { profile, deploys })
-            }
+            Some(Wire::List(deploys)) if !deploys.is_empty() => Some(FinalizedDeploys { deploys }),
             _ => None,
         };
-        Ok((profile.normalize(payload(block, "blockInfo")?)?, deploys))
+        Ok((schema::normalize(payload(block, "blockInfo")?)?, deploys))
     }
 
     pub async fn is_block_finalized(&self, hash: &str) -> Result<Option<bool>> {
@@ -538,7 +525,7 @@ impl NodeClient {
             )
             .await?;
         let (metadata, message, _) = response.into_parts();
-        let data = self.rpc.profile.normalize(payload(message, "payload")?)?;
+        let data = schema::normalize(payload(message, "payload")?)?;
         crate::pending::Snapshot::new(data, diagnostics.then_some(&metadata))
     }
 
